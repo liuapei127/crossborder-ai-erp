@@ -12,6 +12,7 @@ cross_border (跨境电商) for Group_LiuPeiyang
 
 - 项目 10 份完整资料包：[docs/跨境电商AI_ERP_10个资料包单HTML整合版_V1.3.html](./docs/跨境电商AI_ERP_10个资料包单HTML整合版_V1.3.html)
 - 全组与 AI 编程助手协作宪法（必读）：[AGENTS.md](./AGENTS.md)
+- **给 AI 读取的 Git 零冲突与仓库整洁规范（必读）**：[AI_GIT_RULES.md](./AI_GIT_RULES.md)
 - Hybrid RAG 知识库原文：[docs/业务名词.md](./docs/业务名词.md)、[docs/业务流程.md](./docs/业务流程.md)
 
 ---

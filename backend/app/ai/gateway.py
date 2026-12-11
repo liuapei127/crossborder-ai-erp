@@ -1,0 +1,321 @@
+from __future__ import annotations
+
+"""
+【组长核心底座】统一 AI Gateway（严格对齐资料包 07：AI 服务架构与接口协议）：
+- POST /api/ai/scenarios/{scenario_key} : 执行任意注册的 12 个 Agent
+- POST /api/ai/chat                     : 全局 Copilot（Agent 10 LangGraph 路由图）
+- GET  /api/ai/knowledge/search         : Hybrid RAG（BM25 + 向量 RRF）检索接口
+- GET  /api/ai/drafts                   : 查看待审批/已审批 AI 操作草稿
+- POST /api/ai/drafts/{id}/approve      : 人工审批草稿，恢复 LangGraph HITL 线程并调用确定性业务 API 落库
+- GET  /api/ai/traces                   : 查看全链路 AI 分析 Trace 记录
+- GET  /api/ai/registry                 : 查看已注册的 12 个 Agent 与白名单 Tool Registry
+"""
+
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
+import time
+import uuid
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import desc, select
+from sqlalchemy.orm import Session
+
+from app.ai.agents import register_all_agents_and_tools
+from app.ai.graphs import register_all_graphs
+from app.ai.graphs.replenishment_graph import resume_replenishment_graph
+from app.ai.rag.hybrid_rag import hybrid_rag
+from app.ai.registry import agent_registry, tool_registry
+from app.ai.schemas import AIScenarioResponse
+from app.core.audit import write_audit_log
+from app.core.config import settings
+from app.core.database import get_db
+from app.core.security import UserContext, get_current_user
+from app.domains.procurement.service import create_purchase_order
+from app.models.entities import AIActionDraft, AIAnalysis
+
+# Ensure all 5 members' tools + 12 Agents + 3 LangGraph workflows are registered
+register_all_agents_and_tools()
+register_all_graphs()
+
+router = APIRouter(prefix="/api/ai", tags=["[组长] 统一 AI Gateway · LangChain / LangGraph / RAG"])
+
+
+class ScenarioRunRequest(BaseModel):
+    sku_code: str | None = None
+    question: str | None = None
+    store_id: str | None = None
+    target_cover_days: int = 30
+    extra: dict = Field(default_factory=dict)
+
+
+class ChatRequest(BaseModel):
+    question: str = Field(min_length=1)
+    sku_code: str | None = None
+
+
+class DraftDecisionRequest(BaseModel):
+    approved: bool = True
+    note: str = ""
+
+
+def _record_trace(
+    db: Session,
+    *,
+    user: UserContext,
+    scenario: str,
+    input_payload: dict,
+    response: AIScenarioResponse,
+    latency_ms: int,
+) -> str:
+    trace_id = f"tr-{uuid.uuid4().hex[:12]}"
+    response.trace_id = trace_id
+    record = AIAnalysis(
+        id=f"aia-{uuid.uuid4().hex[:10]}",
+        trace_id=trace_id,
+        user_id=user.user_id,
+        scenario=scenario,
+        input_json=json.dumps(input_payload, ensure_ascii=False),
+        summary=response.summary,
+        response_json=response.model_dump_json(),
+        model_name=response.model_used,
+        prompt_version="v1.3",
+        latency_ms=latency_ms,
+        status="success" if response.success else "denied_or_failed",
+    )
+    db.add(record)
+    db.commit()
+    return trace_id
+
+
+@router.get("/registry")
+def get_ai_registry(_user: UserContext = Depends(get_current_user)):
+    chunk_count = hybrid_rag.ensure_indexed()
+    return {
+        "demo": True,
+        "qwen_enabled": settings.qwen_enabled,
+        "llm_model": settings.llm_model if settings.qwen_enabled else "deterministic-fallback",
+        "llm_base_url": settings.llm_base_url,
+        "rag_indexed_chunks": chunk_count,
+        "agents": agent_registry.list_metadata(),
+        "tools": tool_registry.list_metadata(),
+    }
+
+
+@router.post("/scenarios/{scenario_key}", response_model=AIScenarioResponse)
+def run_ai_scenario(
+    scenario_key: str,
+    body: ScenarioRunRequest,
+    db: Session = Depends(get_db),
+    user: UserContext = Depends(get_current_user),
+):
+    try:
+        agent = agent_registry.get(scenario_key)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    t0 = time.perf_counter()
+    params = body.model_dump(exclude_none=True)
+    if "extra" in params:
+        extra = params.pop("extra")
+        params.update(extra)
+
+    try:
+        resp: AIScenarioResponse = agent.handler(db=db, user=user, params=params)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    _record_trace(db, user=user, scenario=scenario_key, input_payload=params, response=resp, latency_ms=latency_ms)
+    return resp
+
+
+@router.post("/chat", response_model=AIScenarioResponse)
+def ai_copilot_chat(
+    body: ChatRequest,
+    db: Session = Depends(get_db),
+    user: UserContext = Depends(get_current_user),
+):
+    return run_ai_scenario(
+        "global_copilot",
+        ScenarioRunRequest(question=body.question, sku_code=body.sku_code),
+        db=db,
+        user=user,
+    )
+
+
+@router.get("/knowledge/search")
+def search_knowledge(
+    q: str = Query(min_length=1),
+    top_k: int = Query(default=4, ge=1, le=10),
+    _user: UserContext = Depends(get_current_user),
+):
+    result = hybrid_rag.search(q, top_k=top_k)
+    return {"demo": True, "query": q, **result}
+
+
+@router.get("/drafts")
+def list_ai_drafts(
+    status: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    _user: UserContext = Depends(get_current_user),
+):
+    stmt = select(AIActionDraft).order_by(desc(AIActionDraft.created_at))
+    if status:
+        stmt = stmt.where(AIActionDraft.status == status)
+    rows = db.execute(stmt).scalars().all()
+    return {
+        "demo": True,
+        "items": [
+            {
+                "id": d.id,
+                "action_type": d.action_type,
+                "title": d.title,
+                "status": d.status,
+                "request_key": d.request_key,
+                "graph_thread_id": d.graph_thread_id,
+                "payload": json.loads(d.payload_json),
+                "evidence": json.loads(d.evidence_json),
+                "created_by": d.created_by,
+                "approved_by": d.approved_by,
+                "executed_ref_id": d.executed_ref_id,
+                "expires_at": d.expires_at.isoformat(),
+                "created_at": d.created_at.isoformat(),
+            }
+            for d in rows
+        ],
+    }
+
+
+@router.post("/drafts/{draft_id}/approve")
+def approve_or_reject_draft(
+    draft_id: str,
+    body: DraftDecisionRequest,
+    db: Session = Depends(get_db),
+    user: UserContext = Depends(get_current_user),
+):
+    """
+    人工审批 AI 草稿：
+    1. 校验审批角色（仅 admin / buyer 可审批采购草稿）
+    2. 校验草稿状态与有效期，防止重复执行
+    3. 恢复 LangGraph HITL `interrupt()` 线程 (`Command(resume=...)`)
+    4. 若批准，则经确定性采购接口创建正式 PO 并写审计日志
+    """
+    try:
+        user.require_roles(["admin", "buyer"])
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    draft = db.get(AIActionDraft, draft_id)
+    if not draft:
+        raise HTTPException(status_code=404, detail=f"草稿不存在: {draft_id}")
+    if draft.status != "pending_approval":
+        raise HTTPException(status_code=400, detail=f"草稿当前状态为 {draft.status}，不可重复审批")
+
+    now = datetime.now(timezone.utc)
+    exp = draft.expires_at
+    if exp.tzinfo is None:
+        exp = exp.replace(tzinfo=timezone.utc)
+    if exp < now:
+        draft.status = "expired"
+        db.commit()
+        raise HTTPException(status_code=400, detail="草稿已过期，请重新生成")
+
+    # Resume paused LangGraph HITL thread if attached
+    graph_resume = None
+    if draft.graph_thread_id:
+        graph_resume = resume_replenishment_graph(
+            draft.graph_thread_id,
+            approved=body.approved,
+            approver_id=user.user_id,
+            note=body.note,
+        )
+
+    if not body.approved:
+        draft.status = "rejected"
+        draft.approved_by = user.user_id
+        write_audit_log(
+            db,
+            user_id=user.user_id,
+            action="ai.draft_reject",
+            resource_type="ai_action_draft",
+            resource_id=draft.id,
+            detail=body.note or "人工驳回草稿",
+        )
+        db.commit()
+        return {
+            "demo": True,
+            "draft_id": draft.id,
+            "status": draft.status,
+            "graph_resume": graph_resume,
+            "message": "已驳回草稿，未执行任何业务写入",
+        }
+
+    # Execute deterministic business action for approved purchase order draft
+    payload = json.loads(draft.payload_json)
+    executed_ref_id = None
+    if draft.action_type == "create_purchase_order":
+        po = create_purchase_order(
+            db,
+            user=user,
+            supplier_id=payload["supplier_id"],
+            warehouse_id=payload.get("warehouse_id", "wh-sz-cn"),
+            sku_id=payload["sku_id"],
+            ordered_qty=int(payload["ordered_qty"]),
+            unit_cost=Decimal(str(payload["unit_cost"])),
+            currency=payload.get("currency", "USD"),
+            status="approved",
+            source_draft_id=draft.id,
+        )
+        executed_ref_id = po.po_no
+
+    draft.status = "executed"
+    draft.approved_by = user.user_id
+    draft.executed_ref_id = executed_ref_id
+    write_audit_log(
+        db,
+        user_id=user.user_id,
+        action="ai.draft_approve_and_execute",
+        resource_type="ai_action_draft",
+        resource_id=draft.id,
+        detail=f"executed_ref={executed_ref_id}, note={body.note}",
+    )
+    db.commit()
+    return {
+        "demo": True,
+        "draft_id": draft.id,
+        "status": draft.status,
+        "executed_ref_id": executed_ref_id,
+        "graph_resume": graph_resume,
+        "message": f"审批通过！LangGraph 线程已恢复并生成正式采购单 {executed_ref_id}",
+    }
+
+
+@router.get("/traces")
+def list_ai_traces(
+    limit: int = Query(default=20, le=100),
+    db: Session = Depends(get_db),
+    _user: UserContext = Depends(get_current_user),
+):
+    rows = db.execute(select(AIAnalysis).order_by(desc(AIAnalysis.created_at)).limit(limit)).scalars().all()
+    return {
+        "demo": True,
+        "items": [
+            {
+                "id": r.id,
+                "trace_id": r.trace_id,
+                "user_id": r.user_id,
+                "scenario": r.scenario,
+                "summary": r.summary[:160],
+                "model_name": r.model_name,
+                "prompt_version": r.prompt_version,
+                "latency_ms": r.latency_ms,
+                "status": r.status,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in rows
+        ],
+    }

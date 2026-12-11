@@ -1,0 +1,335 @@
+from __future__ import annotations
+
+"""
+【组长核心 LangGraph #1】Agent 10 全局 ERP Copilot（意图路由 + 权限校验 + 混合 RAG + 跨模块白名单工具编排）
+图结构：
+  START -> classify_intent
+    ├─ (rag)  -> run_hybrid_rag -> synthesize_answer -> END
+    └─ (erp)  -> run_erp_tools  -> synthesize_answer -> END
+"""
+
+import re
+from datetime import date
+from typing import Any, Literal, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+from sqlalchemy.orm import Session
+
+from app.ai.llm import invoke_qwen_text
+from app.ai.rag.hybrid_rag import hybrid_rag
+from app.ai.registry import agent_registry, tool_registry
+from app.ai.schemas import AIScenarioResponse, EvidenceItem, FindingItem, GraphStepTrace, RecommendationItem
+from app.core.security import UserContext
+
+
+class CopilotState(TypedDict, total=False):
+    question: str
+    sku_code: str | None
+    store_hint: str | None
+    intent: Literal["knowledge_rag", "erp_cross_domain", "permission_denied"]
+    permission_error: str | None
+    tool_outputs: dict[str, Any]
+    rag_result: dict[str, Any]
+    evidence: list[dict[str, Any]]
+    findings: list[dict[str, Any]]
+    recommendations: list[dict[str, Any]]
+    graph_trace: list[dict[str, str]]
+    summary: str
+    model_used: str
+    confidence: float
+    limitations: list[str]
+
+
+def _extract_sku(question: str) -> str | None:
+    match = re.search(r"SKU-[A-Z0-9]+", question.upper())
+    return match.group(0) if match else None
+
+
+def build_copilot_graph(db: Session, user: UserContext):
+    def classify_intent(state: CopilotState) -> CopilotState:
+        q = state["question"]
+        q_lower = q.lower()
+        sku = state.get("sku_code") or _extract_sku(q)
+        trace = list(state.get("graph_trace", []))
+
+        # Explicit store scope check (e.g., US operator asking about UK store or UK-only SKU-A400)
+        if ("uk" in q_lower or "英国" in q or sku == "SKU-A400") and not user.can_access_store("store-amz-uk"):
+            msg = f"权限拒绝（403）：当前账号「{user.display_name}」仅授权访问店铺 {list(user.allowed_store_ids)}，无权查询英国站（store-amz-uk / SKU-A400）数据。"
+            trace.append({"node": "classify_intent", "status": "denied", "summary": "触发店铺数据权限拦截"})
+            return {"intent": "permission_denied", "permission_error": msg, "sku_code": sku, "graph_trace": trace}
+
+        # Decide between Knowledge RAG vs Live ERP Cross-Domain Tools
+        rag_keywords = ["是什么", "口径", "公式", "流程", "定义", "制度", "规范", "政策", "名词", "区别", "怎么算", "fba", "rma", "msku", "fnsku", "spu", "asin"]
+        erp_keywords = ["sku-", "利润", "广告", "acos", "库存", "断货", "补货", "退货", "退款", "销量", "延误", "eta", "订单", "下降", "异常"]
+        is_erp = bool(sku) or any(k in q_lower for k in erp_keywords)
+        is_rag = any(k in q_lower for k in rag_keywords) and not bool(sku)
+
+        intent: Literal["knowledge_rag", "erp_cross_domain"] = "knowledge_rag" if (is_rag and not is_erp) else "erp_cross_domain"
+        # Pure policy question not in ERP data (e.g. "公司差旅报销标准是什么？")
+        if any(k in q for k in ["差旅", "报销", "年假", "考勤", "晋升", "制度", "政策"]):
+            intent = "knowledge_rag"
+
+        trace.append({"node": "classify_intent", "status": "ok", "summary": f"路由至 {intent}（识别 SKU={sku or '全局'}）"})
+        return {"intent": intent, "sku_code": sku, "graph_trace": trace}
+
+    def run_hybrid_rag(state: CopilotState) -> CopilotState:
+        res = hybrid_rag.search(state["question"], top_k=4)
+        trace = list(state.get("graph_trace", []))
+        evidence: list[dict[str, Any]] = []
+        if res["found"]:
+            for h in res["hits"]:
+                evidence.append({
+                    "source_type": "rag_document",
+                    "source_id": h["chunk_id"],
+                    "metric": f"{h['source_file']} · {h['heading']}",
+                    "value": h["snippet"][:180],
+                    "calculation_note": f"BM25={h['bm25_score']}, Vec={h['vector_score']}, RRF={h['rrf_score']}",
+                })
+            trace.append({"node": "run_hybrid_rag", "status": "ok", "summary": f"BM25+向量混合检索命中 {len(res['hits'])} 条引用"})
+        else:
+            trace.append({"node": "run_hybrid_rag", "status": "refused", "summary": "知识库无相关依据，触发安全拒答"})
+        return {"rag_result": res, "evidence": evidence, "graph_trace": trace}
+
+    def run_erp_tools(state: CopilotState) -> CopilotState:
+        q = state["question"].lower()
+        sku = state.get("sku_code")
+        trace = list(state.get("graph_trace", []))
+        outputs: dict[str, Any] = {}
+        evidence: list[dict[str, Any]] = []
+        findings: list[dict[str, Any]] = []
+        recs: list[dict[str, Any]] = []
+
+        # Determine which whitelisted domain tools to invoke
+        called_tools: list[str] = []
+        if any(k in q for k in ["利润", "下降", "财务", "归因", "成本"]) or sku == "SKU-A100":
+            called_tools.extend(["get_profit_breakdown", "get_ad_metrics", "get_return_insights"])
+        if any(k in q for k in ["库存", "断货", "补货", "滞销", "库龄", "sku-"]):
+            called_tools.append("get_sku_inventory")
+        if any(k in q for k in ["广告", "acos", "roas"]):
+            called_tools.append("get_ad_metrics")
+        if any(k in q for k in ["退货", "退款", "售后"]):
+            called_tools.append("get_return_insights")
+        if any(k in q for k in ["延误", "eta", "物流"]):
+            called_tools.append("get_shipment_eta_risks")
+        if not called_tools:
+            called_tools = ["get_profit_breakdown", "get_sku_inventory", "get_ad_metrics"]
+
+        # Deduplicate while preserving order
+        seen: set[str] = set()
+        unique_tools = [t for t in called_tools if not (t in seen or seen.add(t))]
+
+        for tname in unique_tools:
+            kwargs = {"sku_code": sku} if sku else {}
+            res = tool_registry.invoke(tname, db=db, user=user, **kwargs)
+            outputs[tname] = res
+            trace.append({"node": f"tool:{tname}", "status": "ok", "summary": f"白名单工具 {tname} 返回权限过滤后的业务事实"})
+
+        # Extract grounded evidence & key findings
+        if "get_profit_breakdown" in outputs:
+            pb = outputs["get_profit_breakdown"]
+            for it in pb.get("items", [])[:3]:
+                evidence.append({
+                    "source_type": "domain_tool",
+                    "source_id": "get_profit_breakdown",
+                    "metric": f"{it['sku_code']} 贡献利润",
+                    "value": it["contribution_profit"],
+                    "currency": it["currency"],
+                    "time_range": pb.get("recent_range"),
+                    "calculation_note": f"环比={it['profit_delta']:+.2f}, 广告费变动={it['ad_spend_delta']:+.2f}, 退款变动={it['refund_delta']:+.2f}",
+                })
+                if it["profit_delta"] < 0:
+                    findings.append({
+                        "title": f"{it['sku_code']} 贡献利润环比下滑 {abs(it['profit_delta']):.2f} {it['currency']}",
+                        "severity": "high",
+                        "detail": f"收入变化 {it['revenue_delta']:+.2f}，但广告花费增加 {it['ad_spend_delta']:+.2f}、退款增加 {it['refund_delta']:+.2f} {it['currency']}。",
+                        "sku_code": it["sku_code"],
+                    })
+
+        if "get_ad_metrics" in outputs:
+            ad = outputs["get_ad_metrics"]
+            for it in ad.get("items", []):
+                if it.get("is_anomalous") or sku:
+                    evidence.append({
+                        "source_type": "domain_tool",
+                        "source_id": "get_ad_metrics",
+                        "metric": f"{it['sku_code']} 广告 ACOS",
+                        "value": f"{it['acos_pct']}%",
+                        "currency": it["currency"],
+                        "time_range": ad.get("date_range"),
+                        "calculation_note": f"花费={it['spend']} (前7天 {it['prev_spend']}), 归因销售={it['attributed_sales']}, 窗口={it['attribution_window']}",
+                    })
+
+        if "get_sku_inventory" in outputs:
+            inv = outputs["get_sku_inventory"]
+            for it in inv.get("items", [])[:4]:
+                evidence.append({
+                    "source_type": "domain_tool",
+                    "source_id": "get_sku_inventory",
+                    "metric": f"{it['sku_code']}@{it['warehouse_code']} 可用库存",
+                    "value": it["available"],
+                    "unit": "件",
+                    "time_range": inv.get("as_of"),
+                    "calculation_note": f"覆盖 {it['cover_days']} 天, 在途={it['inbound']}, 库龄={it['avg_age_days']}天",
+                })
+                if it["risk_tag"] == "stockout_critical":
+                    findings.append({
+                        "title": f"{it['sku_code']}@{it['warehouse_code']} 即将断货（仅剩 {it['cover_days']} 天）",
+                        "severity": "high",
+                        "detail": f"可用={it['available']}，日均销量={it['daily_sales_7d']}。",
+                        "sku_code": it["sku_code"],
+                    })
+                    recs.append({
+                        "action": f"对 {it['sku_code']} 发起 Agent 12 智能补货并生成待审批采购草稿",
+                        "priority": "P0",
+                        "rationale": f"当前可用库存覆盖天数（{it['cover_days']} 天）远低于采购交期",
+                        "requires_approval": True,
+                    })
+
+        if "get_return_insights" in outputs:
+            rma = outputs["get_return_insights"]
+            evidence.append({
+                "source_type": "domain_tool",
+                "source_id": "get_return_insights",
+                "metric": "退货原因分布",
+                "value": str(rma.get("category_distribution", {})),
+                "unit": f"共 {rma.get('sample_count', 0)} 单",
+            })
+
+        return {
+            "tool_outputs": outputs,
+            "evidence": evidence,
+            "findings": findings,
+            "recommendations": recs,
+            "graph_trace": trace,
+        }
+
+    def synthesize_answer(state: CopilotState) -> CopilotState:
+        trace = list(state.get("graph_trace", []))
+        intent = state["intent"]
+
+        if intent == "permission_denied":
+            return {
+                "summary": state["permission_error"] or "权限不足，拒绝访问。",
+                "model_used": "rbac-policy-guard",
+                "confidence": 1.0,
+                "limitations": ["服务端按用户角色与店铺范围强制隔离，不会静默返回 0 或泄露越权数据"],
+                "graph_trace": trace,
+            }
+
+        if intent == "knowledge_rag":
+            rag = state.get("rag_result", {})
+            if not rag.get("found"):
+                return {
+                    "summary": f"【演示数据 · 知识库拒答】未在当前跨境电商业务知识库（业务名词/业务流程文档）中找到与「{state['question']}」相关的可靠依据，按安全规范拒绝编造公司政策或规则。",
+                    "model_used": "rag-refusal-guard",
+                    "confidence": 0.95,
+                    "limitations": ["知识库无命中依据时严格拒答"],
+                    "graph_trace": trace,
+                }
+            hits = rag["hits"]
+            fallback = (
+                f"【演示数据 · Hybrid RAG 检索回答】根据知识库《{hits[0]['source_file']}》（{hits[0]['heading']}）等 {len(hits)} 处引用：\n"
+                + "\n".join(f"- [{h['chunk_id']}] {h['snippet'][:180]}..." for h in hits[:2])
+            )
+            summary, model_used = invoke_qwen_text(
+                "你是跨境电商 ERP 知识助手。仅根据提供的知识库检索片段回答用户问题，必须引用 chunk_id；如果片段不足以回答，必须明确说明缺少依据，严禁编造。",
+                f"用户问题：{state['question']}\n检索片段：{hits}",
+                fast=True,
+                fallback_text=fallback,
+            )
+            trace.append({"node": "synthesize_answer", "status": "ok", "summary": f"基于 RAG 引用生成回答 ({model_used})"})
+            return {
+                "summary": summary,
+                "model_used": model_used,
+                "confidence": 0.88,
+                "limitations": ["基于当前本地业务知识文档，正式生产规章以公司制度为准"],
+                "graph_trace": trace,
+            }
+
+        # ERP cross-domain synthesis
+        outputs = state.get("tool_outputs", {})
+        findings = state.get("findings", [])
+        if findings:
+            fallback_lines = [f"【演示数据 · 跨模块 Copilot 诊断】针对问题「{state['question']}」，已联调 {list(outputs.keys())}："]
+            for f in findings:
+                fallback_lines.append(f"• {f['title']}：{f['detail']}")
+            fallback_lines.append("注：贡献利润未计入头程、仓储及管理费，不等同于最终净利润；不同币种严格隔离展示。")
+            fallback = "\n".join(fallback_lines)
+        else:
+            fallback = f"【演示数据】已通过白名单工具 {list(outputs.keys())} 完成权限内数据检索，未发现严重异常，详情请查看下方结构化证据表。"
+
+        summary, model_used = invoke_qwen_text(
+            "你是跨境电商 AI ERP 全局 Copilot。你只能引用工具返回的数据做跨模块归因，绝不编造数字，不把贡献利润说成净利润，不跨币种相加，开头注明【演示数据】。",
+            f"用户问题：{state['question']}\n工具返回事实：{outputs}",
+            fast=False,
+            fallback_text=fallback,
+        )
+        trace.append({"node": "synthesize_answer", "status": "ok", "summary": f"完成跨模块证据综合 ({model_used})"})
+        return {
+            "summary": summary,
+            "model_used": model_used,
+            "confidence": 0.9,
+            "limitations": ["演示模拟数据；仅调用授权白名单只读工具，禁止任意 SQL 与直接写库"],
+            "graph_trace": trace,
+        }
+
+    def route_after_classify(state: CopilotState) -> str:
+        if state["intent"] == "permission_denied":
+            return "synthesize_answer"
+        if state["intent"] == "knowledge_rag":
+            return "run_hybrid_rag"
+        return "run_erp_tools"
+
+    builder = StateGraph(CopilotState)
+    builder.add_node("classify_intent", classify_intent)
+    builder.add_node("run_hybrid_rag", run_hybrid_rag)
+    builder.add_node("run_erp_tools", run_erp_tools)
+    builder.add_node("synthesize_answer", synthesize_answer)
+
+    builder.add_edge(START, "classify_intent")
+    builder.add_conditional_edges(
+        "classify_intent",
+        route_after_classify,
+        {
+            "run_hybrid_rag": "run_hybrid_rag",
+            "run_erp_tools": "run_erp_tools",
+            "synthesize_answer": "synthesize_answer",
+        },
+    )
+    builder.add_edge("run_hybrid_rag", "synthesize_answer")
+    builder.add_edge("run_erp_tools", "synthesize_answer")
+    builder.add_edge("synthesize_answer", END)
+    return builder.compile()
+
+
+@agent_registry.register(
+    scenario_key="global_copilot",
+    agent_id="Agent 10",
+    name="全局 ERP Copilot",
+    owner="leader",
+    priority="P0",
+    tech_stack=["LangGraph Router", "Hybrid RAG", "RBAC Tool Registry", "Qwen"],
+    description="自然语言意图路由，跨模块调用 A/B/C/D 白名单只读工具或混合 RAG 知识库，带证据与越权拦截",
+)
+def run_agent_10(db: Session, user: UserContext, params: dict) -> AIScenarioResponse:
+    question = (params.get("question") or "为什么 SKU-A100 近期贡献利润下降？").strip()
+    graph = build_copilot_graph(db, user)
+    final_state: CopilotState = graph.invoke({"question": question, "sku_code": params.get("sku_code"), "graph_trace": []})
+
+    is_denied = final_state.get("intent") == "permission_denied"
+    return AIScenarioResponse(
+        success=not is_denied,
+        scenario="global_copilot",
+        agent_id="Agent 10",
+        owner="leader",
+        summary=final_state.get("summary", ""),
+        findings=[FindingItem(**f) for f in final_state.get("findings", [])],
+        recommendations=[RecommendationItem(**r) for r in final_state.get("recommendations", [])],
+        evidence=[EvidenceItem(**e) for e in final_state.get("evidence", [])],
+        data_as_of=date.today().isoformat(),
+        confidence=final_state.get("confidence", 0.85),
+        requires_approval=any(r.get("requires_approval") for r in final_state.get("recommendations", [])),
+        limitations=final_state.get("limitations", []),
+        graph_trace=[GraphStepTrace(**g) for g in final_state.get("graph_trace", [])],
+        model_used=final_state.get("model_used", "deterministic-fallback"),
+    )

@@ -1,0 +1,65 @@
+from __future__ import annotations
+
+from typing import Any, Literal
+from pydantic import BaseModel, Field
+
+
+class EvidenceItem(BaseModel):
+    source_type: str  # erp_table | domain_tool | rag_document | formula
+    source_id: str
+    metric: str
+    value: Any
+    unit: str | None = None
+    currency: str | None = None
+    time_range: str | None = None
+    calculation_note: str | None = None
+
+
+class FindingItem(BaseModel):
+    title: str
+    severity: Literal["high", "medium", "low", "info"] = "info"
+    detail: str
+    sku_code: str | None = None
+
+
+class RecommendationItem(BaseModel):
+    action: str
+    priority: Literal["P0", "P1", "P2"] = "P1"
+    rationale: str
+    requires_approval: bool = False
+
+
+class GraphStepTrace(BaseModel):
+    node: str
+    status: str = "ok"
+    summary: str
+
+
+class DraftRef(BaseModel):
+    draft_id: str
+    action_type: str
+    status: str
+    title: str
+    request_key: str
+    graph_thread_id: str | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class AIScenarioResponse(BaseModel):
+    success: bool = True
+    demo: bool = True
+    scenario: str
+    agent_id: str
+    owner: str
+    summary: str
+    findings: list[FindingItem] = Field(default_factory=list)
+    recommendations: list[RecommendationItem] = Field(default_factory=list)
+    evidence: list[EvidenceItem] = Field(default_factory=list)
+    data_as_of: str
+    confidence: float = Field(ge=0.0, le=1.0, default=0.85)
+    requires_approval: bool = False
+    draft_ref: DraftRef | None = None
+    limitations: list[str] = Field(default_factory=list)
+    graph_trace: list[GraphStepTrace] = Field(default_factory=list)
+    model_used: str = "deterministic-fallback"
+    trace_id: str = ""

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Hard pre-push guard: prevents pushing directly to main/master from any tool or AI agent.
+
+while read local_ref local_sha remote_ref remote_sha; do
+  if [ "$remote_ref" = "refs/heads/main" ] || [ "$remote_ref" = "refs/heads/master" ]; then
+    echo "[GIT HOOK 拦截] 严禁直接 push 到 main/master 分支！请推送到你的 work/<姓名> 分支后在 Gitea 提 Pull Request。"
+    exit 1
+  fi
+done
+
+exit 0

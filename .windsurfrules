@@ -1,0 +1,7 @@
+# Windsurf / Trae 自动生效项目规则
+
+在编辑代码或执行 Git 操作前，必须先阅读仓库根目录的 `AI_GIT_RULES.md` 和 `AGENTS.md`（若存在 `.local-member.md` 则自动读取当前用户角色与分支）：
+1. 仅在个人专属分支 `work/<姓名>` 上工作，严禁直推 `main`、严禁 `git push -f` / `--force`、严禁 `git reset --hard`。
+2. 成员 A/B/C/D 严禁修改他人目录、公共文件（`models/`、`core/`、`main.py`、`App.tsx`、`layouts/`、`components/`）及依赖/锁文件（`package.json`、`pyproject.toml`、`uv.lock`、`pnpm-lock.yaml`）。
+3. 严禁提交 `.env`、`*.db`、`*.sqlite3`、`.venv/`、`node_modules/`、`dist/` 或临时脚本。
+4. 同步主分支用 `.\scripts\sync_main.ps1`，上传代码用 `.\scripts\safe_push.ps1 -Role <角色> -Message "<说明>"`；遇冲突立刻 `git merge --abort` 交给组长处理。

@@ -63,9 +63,12 @@ pnpm.cmd run dev
 
 ## 新手防冲突一键 Git 脚本（推荐全组使用）
 
-为了避免不熟悉 Git 误改他人文件或覆盖主分支，仓库内置了两个安全脚本：
+为了避免不熟悉 Git 误改他人文件或覆盖主分支，仓库内置了**全平台 AI 自动加载规则**（`AGENTS.md` / `CLAUDE.md` / `.cursor/rules/` / `.github/copilot-instructions.md` / `.windsurfrules`）与 **Git 底层硬拦截钩子**：
 
 ```powershell
+# 0. 克隆仓库后只需运行一次：启用 Git 防误推钩子 + 记住本机角色和分支（以后每次开新 AI 对话自动生效！）
+.\scripts\setup_git_hooks.ps1 -Role A -Branch work/luye
+
 # 1. 每天开工前：安全同步 main 最新代码到你的分支（遇冲突会自动回滚保护本地代码）
 .\scripts\sync_main.ps1
 

@@ -19,6 +19,7 @@ frontend/.vite/
 # Env & IDE
 .env
 .env.local
+.local-member.md
 .vscode/
 .idea/
 .DS_Store

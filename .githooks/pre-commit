@@ -1,0 +1,27 @@
+#!/bin/sh
+# Hard pre-commit guard: works on Windows Git Bash, macOS, and Linux.
+# Blocks direct commits on main, secret/db files, and unresolved Git conflict markers.
+
+branch=$(git rev-parse --abbrev-ref HEAD)
+if [ "$branch" = "main" ] || [ "$branch" = "master" ]; then
+  echo "[GIT HOOK 拦截] 严禁直接在 $branch 分支提交代码！请先切到你的 work/<姓名> 分支。"
+  exit 1
+fi
+
+staged=$(git diff --cached --name-only --diff-filter=ACM)
+for f in $staged; do
+  case "$f" in
+    .env|*/.env|*.db|*.sqlite3|backend/.venv/*|frontend/node_modules/*|frontend/dist/*)
+      echo "[GIT HOOK 拦截] 禁止提交敏感或本地构建文件：$f"
+      exit 1
+      ;;
+  esac
+done
+
+# Detect accidental Git conflict markers in staged code
+if git diff --cached -S "<<<<<<< " --name-only | grep -q .; then
+  echo "[GIT HOOK 拦截] 检测到未解决的冲突标记 (<<<<<<<)，禁止提交！请先清理冲突。"
+  exit 1
+fi
+
+exit 0

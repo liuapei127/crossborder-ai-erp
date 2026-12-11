@@ -67,12 +67,12 @@ pnpm.cmd run dev
 
 ```powershell
 # 0. 克隆仓库后只需运行一次：启用 Git 防误推钩子 + 记住本机角色和分支（以后每次开新 AI 对话自动生效！）
-.\scripts\setup_git_hooks.ps1 -Role A -Branch work/luye
+python scripts/git_helper.py setup --role A --branch work/luye
 
 # 1. 每天开工前：安全同步 main 最新代码到你的分支（遇冲突会自动回滚保护本地代码）
-.\scripts\sync_main.ps1
+python scripts/git_helper.py sync
 
 # 2. 开发完上传代码：自动检查是否越界改了他人目录/公共文件，绝不 force push，并生成提 PR 链接
-.\scripts\safe_push.ps1 -Role A -Message "feat(catalog): 完善商品与 Listing 管理"
-# Role 可选：leader | A | B | C | D
+python scripts/git_helper.py push --role A -m "feat(catalog): 完善商品与 Listing 管理"
+# role 可选：leader | A | B | C | D（跨 Windows/macOS/Linux 通用，不受 PowerShell 脚本策略限制）
 ```

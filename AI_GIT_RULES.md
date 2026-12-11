@@ -62,11 +62,11 @@
    - 改了前端代码必须运行：`cd frontend && pnpm.cmd run build`（零 TypeScript/Vite 报错才允许推送）。
 
 ### 阶段 3：安全上传代码（Safe Commit & Push）
-**Windows 环境（首选，自带越界拦截与防冲突保护）**：
-直接执行仓库内置脚本：
-```powershell
-.\scripts\safe_push.ps1 -Role <A|B|C|D|leader> -Message "<type>(<scope>): <清晰中文说明>"
+**跨平台通用安全上传命令（Windows / macOS / Linux 全支持，不受 PowerShell 权限策略限制，自带越界拦截与防冲突保护）**：
+```bash
+python scripts/git_helper.py push --role <A|B|C|D|leader> -m "<type>(<scope>): <清晰中文说明>"
 ```
+（同步 `main` 使用：`python scripts/git_helper.py sync`；首次克隆一次性初始化钩子与身份：`python scripts/git_helper.py setup --role <角色> --branch work/<姓名>`）
 
 **若在 macOS/Linux 或需手动分步执行，必须严格按以下 6 步操作**：
 1. 运行 `git status --short` 和 `git diff --stat`，**逐条核对所有变更文件**：

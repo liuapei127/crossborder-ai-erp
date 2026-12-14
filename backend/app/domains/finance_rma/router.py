@@ -27,7 +27,7 @@ from app.domains.inventory.service import post_return_inbound
 from app.models.entities import (
     CommercialInvoice, CustomerTicket, ExchangeRateVersion, FinancialTransaction, InventoryTransaction,
     PaymentRequest, ProductReview, PurchaseOrder, Refund, ReturnOrder, SalesOrder, SettlementBatch,
-    SKU, Supplier, Warehouse, utcnow,
+    SKU, Store, Supplier, Warehouse, utcnow,
 )
 
 router = APIRouter(prefix="/api/finance-rma", tags=["财务分析与售后逆向"])
@@ -469,6 +469,44 @@ def confirm_refund(refund_id: str, db: DB, user: Actor):
 def tickets(db: DB, user: Actor):
     stmt = visible(select(CustomerTicket), CustomerTicket, user).order_by(CustomerTicket.created_at.desc())
     return {"demo": True, "items": [fields(row) for row in db.scalars(stmt)]}
+
+
+class InboxMessage(Input):
+    store_id: str
+    subject: str = Field(min_length=1, max_length=200)
+    customer_message: str = Field(min_length=1, max_length=3000)
+    kind: Literal["mail", "feedback"] = "mail"
+
+
+class ReplyDraft(Input):
+    text: str = Field(min_length=1, max_length=3000)
+
+
+@router.post("/tickets")
+def receive_ticket(payload: InboxMessage, db: DB, user: Actor):
+    """只在当前演示库模拟来信，不向买家发送消息。"""
+    user.require_action("ops")
+    user.require_store_access(payload.store_id)
+    if db.get(Store, payload.store_id) is None:
+        raise HTTPException(404, "店铺不存在")
+    row = CustomerTicket(
+        id=new_id("ticket"), ticket_no=number("TKT-FB" if payload.kind == "feedback" else "TKT"),
+        store_id=payload.store_id, subject=payload.subject, customer_message=payload.customer_message,
+        status="evidence_pending",
+    )
+    db.add(row)
+    db.flush()
+    return commit(db, user, row, "rma.ticket.receive")
+
+
+@router.post("/tickets/{ticket_id}/reply-draft")
+def save_reply(ticket_id: str, payload: ReplyDraft, db: DB, user: Actor):
+    user.require_action("ops")
+    ticket = document(db, CustomerTicket, ticket_id, user, number_field=CustomerTicket.ticket_no, lock=True)
+    if ticket.status == "resolved":
+        raise HTTPException(409, "已办结的工单不可修改回复")
+    ticket.ai_reply_draft = payload.text
+    return commit(db, user, ticket, "rma.ticket.reply_draft")
 
 
 @router.post("/tickets/{ticket_id}/bind-order")

@@ -1,9 +1,9 @@
+import { ChartCard, Head, Metrics, Plot, Switch } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
 import {
   CheckCircle2,
   Link2,
   Lock,
-  Plus,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -28,8 +28,6 @@ import {
   CardHeader,
   CopyCode,
   CsvExportButton,
-  KpiCard,
-  ScopePopover,
   erpInputClass,
   erpSelectClass,
 } from "@/components/ui/primitives";
@@ -52,6 +50,7 @@ export function SalesWorkspace({
   const [warehouses, setWarehouses] = useState<any[]>([]);
 
   const [q, setQ] = useState(deepLink?.module === "sales" ? deepLink.refId ?? "" : "");
+  const [bucket,setBucket]=useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [reviewFilter, setReviewFilter] = useState("");
   const [storeFilter, setStoreFilter] = useState("");
@@ -91,7 +90,7 @@ export function SalesWorkspace({
     setLoading(true);
     setErr(null);
     try {
-      const qs = new URLSearchParams({ limit: "40" });
+      const qs = new URLSearchParams({ limit: "100" });
       if (q.trim()) qs.set("q", q.trim());
       if (statusFilter) qs.set("status", statusFilter);
       if (reviewFilter) qs.set("review_status", reviewFilter);
@@ -248,89 +247,74 @@ export function SalesWorkspace({
     }
   }
 
-  const frozenCount = orders.filter((o) => o.status === "frozen" || o.review_status === "frozen").length;
-  const pendingVerifyCount = orders.filter((o) => o.review_status === "pending_verify").length;
-  const mappingErrCount = orders.filter((o) => o.status === "mapping_exception").length;
 
+  const [site,setSite]=useState("USD");
+  const currencies=Array.from(new Set(orders.map(o=>o.currency))).sort().reverse();
+  const currency=currencies.includes(site)?site:currencies[0]||site;
+  const sample=orders.filter(o=>o.currency===currency);
+  const end=Date.parse(sample[0]?.order_date||"2026-12-11");
+  const status=(o:any)=>o.review_status==="frozen"||o.review_status==="pending_verify"||["frozen","mapping_exception","cancelled"].includes(o.status)?3:
+    o.status==="shipped"?1:o.status==="delivered"?0:["paid","partially_shipped"].includes(o.status)?2:-1;
+  // Quick filters refine the authorized order list and CSV together.
+  const buckets = [
+    {key:"",label:"授权订单",match:()=>true},
+    {key:"dispatch",label:"待完成发货",match:(o:any)=>status(o)===2},
+    {key:"verify",label:"待核收款",match:(o:any)=>o.status==="unpaid"||o.review_status==="pending_verify"},
+    {key:"exception",label:"异常与冻结",match:(o:any)=>o.review_status==="frozen"||["mapping_exception","frozen","cancelled"].includes(o.status)},
+  ];
+  const filteredOrders=orders.filter((buckets.find(b=>b.key===bucket)??buckets[0]).match);
+  const days=Array.from({length:7},(_,i)=>{
+    const name=new Date(end-(6-i)*86400000).toISOString().slice(0,10);
+    const all=sample.filter(o=>o.order_date===name);
+    const paid=all.filter(o=>status(o)>=0&&status(o)<3);
+    const sales=paid.reduce((sum,o)=>sum+o.total_amount,0);
+    const v=[0,1,2,3].map(k=>all.filter(o=>status(o)===k).length);
+    return {name,v,sales,count:paid.length};
+  });
+  const sums=[0,1,2,3].map(i=>days.reduce((n,d)=>n+d.v[i],0));
+  const weekly=[days.map(d=>d.sales),days.map(d=>d.count),days.map(d=>d.v[2]),days.map(d=>d.v[3])];
+  function beginImport(manual:boolean){
+    setImportForm(f=>({...f,store_id:stores.find(s=>s.currency===currency)?.id||stores[0]?.id||f.store_id,
+      platform_order_no:manual?"":"114-8899001-7766554"}));
+    setImportOpen(true);
+  }
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-bold text-[#171826]">销售中心 · 订单审核、异常冻结与分批发货</h1>
-            <Badge tone="amber">演示数据</Badge>
-            <ScopePopover title="销售订单防重与库存事务口径">
+    <div className="v214 sales">
+      <Head title="销售中心" sub="订单列表 · Amazon 自营店铺 · 全部数据与凭证均为本地演示" info={<>
               <p>1. 平台订单按 `(store_id, platform_order_no)` 唯一约束幂等防重，重复导入自动跳过。</p>
               <p>2. 未知 MSKU 自动落为 `mapping_exception` 待人工配对内部 SKU，绝不静默丢单。</p>
               <p>3. 冻结订单禁止发货；发货统一调用库存事务 `post_outbound` 并校验 `request_key` 幂等。</p>
-            </ScopePopover>
-          </div>
-          <p className="mt-1 text-xs text-[#64748B]">
-            支持运营与客服执行订单审核、异常地址冻结/解冻、MSKU 配对、收款确认及幂等分批出库
-          </p>
+        <p>按当前筛选结果最近 100 笔订单，取所选币种最后一个订单日起的近七天。未付款订单不计入有效订单。</p>
+      </>}>
+        {canOps && <><button onClick={()=>beginImport(true)}>手工建单</button>
+          <button className="bi-primary" onClick={()=>beginImport(false)}>模拟同步平台订单</button></>}
+      </Head>
+      <div className="vzBoard">
+        <Metrics items={["有效销售额","有效订单","待发货","异常冻结"].map((label,i)=>{
+          const total=weekly[i].reduce((a,b)=>a+b,0);
+          return {label,data:weekly[i],value:i?total+" 单":fmtMoney(total,currency),sub:[currency+" · 订单样本","近 7 天","含部分发货","含取消及待核"][i]};
+        })}/>
+        <div className="vzPair">
+          <ChartCard title="订单与销售趋势" sub="近 7 天 · 有效订单样本 · 左轴金额，右轴订单数"
+            actions={<Switch value={currency} options={currencies} onChange={setSite}/>}>
+            <Plot kind="trend" unit={currency} right="单" labels={["销售额","订单量"]} rows={days.map(d=>({
+              name:d.name,v:[d.sales,d.count],hint:d.name+"　"+fmtMoney(d.sales,currency)+" · "+d.count+" 单"
+            }))}/>
+          </ChartCard>
+          <ChartCard title="订单履约状态" sub="按下单日 · 全部样本 · 部分发货计入待发货">
+            <Plot kind="stack" unit="单" labels={["已妥投","运输中","待发货","异常冻结"]} palette={[1,0,2,3]}
+              rows={[{name:"合计",v:sums},...days.filter(d=>d.v.some(Boolean)).map(d=>({name:d.name.slice(-5),v:d.v}))]}/>
+          </ChartCard>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <CsvExportButton
-            filename="sales_orders.csv"
-            headers={["内部单号", "平台单号", "店铺", "日期", "币种", "总金额", "订单状态", "审核状态"]}
-            rows={orders.map((o) => [
-              o.order_no,
-              o.platform_order_no,
-              o.store_code,
-              o.order_date,
-              o.currency,
-              o.total_amount,
-              o.status,
-              o.review_status,
-            ])}
-          />
-          {canOps && (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => {
-                setImportForm((f) => ({ ...f, store_id: stores[0]?.id || "store-amz-us" }));
-                setImportOpen(true);
-              }}
-            >
-              <Plus className="h-3.5 w-3.5" />
-              导入平台订单
-            </Button>
-          )}
-          <Button size="sm" onClick={() => void runSalesAgent()} disabled={loadingAi}>
-            <Sparkles className="h-3.5 w-3.5" />
-            运行 Agent 04 · 销售异常诊断
-          </Button>
+        <details className="vzDetail"><summary>核对每日订单 · {currency}</summary>
+          {days.map(d=><p key={d.name}>{d.name} · {fmtMoney(d.sales,currency)} · 有效 {d.count} 单 · 待发货 {d.v[2]} 单</p>)}
+        </details>
+        <div className="v-strip" style={{justifyContent:"start",padding:2}}>
+          {buckets.map(({label,key,match})=>
+            <button key={label} className="rounded-lg px-3 py-1.5 aria-pressed:bg-indigo-50" aria-pressed={bucket===key}
+              onClick={()=>setBucket(key)}>{label}<b>{orders.filter(match).length}</b></button>)}
         </div>
       </div>
-
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <KpiCard label="当前列表可见订单" value={`${orders.length} 单`} sub="按店铺权限严格过滤" badge="授权站点" badgeTone="sky" />
-        <KpiCard
-          label="待核实 / 异常冻结单"
-          value={`${pendingVerifyCount + frozenCount} 单`}
-          sub={`待审 ${pendingVerifyCount} · 已冻结 ${frozenCount}`}
-          badge={pendingVerifyCount + frozenCount > 0 ? "需客服/运营核查" : "已清零"}
-          badgeTone={pendingVerifyCount + frozenCount > 0 ? "amber" : "emerald"}
-          accent={pendingVerifyCount + frozenCount > 0 ? "amber" : "default"}
-        />
-        <KpiCard
-          label="MSKU 未配对异常单"
-          value={`${mappingErrCount} 单`}
-          sub="配对内部 SKU 后方可收款发货"
-          badge={mappingErrCount > 0 ? "待配对" : "全部已映射"}
-          badgeTone={mappingErrCount > 0 ? "rose" : "emerald"}
-        />
-        <KpiCard
-          label="已付款待发订单"
-          value={`${orders.filter((o) => o.status === "paid" || o.status === "partially_shipped").length} 单`}
-          sub="支持分批出库与幂等重放"
-          badge="FBA / 本地仓"
-          badgeTone="indigo"
-        />
-      </div>
-
       {(aiResult || loadingAi) && (
         <AIPanel title="Agent 04 · 销售波动与异常订单诊断" result={aiResult} loading={loadingAi} error={null} />
       )}
@@ -345,6 +329,26 @@ export function SalesWorkspace({
 
       {/* Filter Bar */}
       <Card>
+        <CardHeader className="flex flex-wrap justify-between gap-2">订单列表<div className="flex gap-2">
+          <CsvExportButton
+            filename="sales_orders.csv"
+            headers={["内部单号", "平台单号", "店铺", "日期", "币种", "总金额", "订单状态", "审核状态"]}
+            rows={filteredOrders.map((o) => [
+              o.order_no,
+              o.platform_order_no,
+              o.store_code,
+              o.order_date,
+              o.currency,
+              o.total_amount,
+              o.status,
+              o.review_status,
+            ])}
+          />
+          <Button size="sm" onClick={() => void runSalesAgent()} disabled={loadingAi}>
+            <Sparkles className="h-3.5 w-3.5" />
+            运行 Agent 04 · 销售异常诊断
+          </Button>
+        </div></CardHeader>
         <CardContent className="flex flex-wrap items-center gap-2.5 p-3.5 text-xs">
           <select
             aria-label="店铺筛选"
@@ -427,7 +431,7 @@ export function SalesWorkspace({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {orders.map((o) => {
+              {filteredOrders.map((o) => {
                 const isFrozen = o.status === "frozen" || o.review_status === "frozen";
                 const canShip = canOps && !isFrozen && (o.status === "paid" || o.status === "partially_shipped");
                 return (

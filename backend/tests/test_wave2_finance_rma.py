@@ -292,3 +292,18 @@ def test_fx_version_invoice_lock_and_historical_profits():
     assert gbp["fx_version_no"] == "FX-GBP-USD-20261201"
     assert api(f"invoices/{gbp['id']}/transition", "fin_wu", {"action": "void"})["status"] == "voided"
     assert api("profit") == before
+
+
+def test_demo_inbox_scopes_and_reply_drafts():
+    message = {"store_id": US, "subject": "订单咨询", "customer_message": "请核实配送进度。"}
+    api("tickets", "us_ops", dict(message, store_id="store-amz-uk"), 403)
+    api("tickets", "wh_wang", message, 403)
+    api("tickets", "cs_amy", dict(message, subject="  "), 422)
+    ticket = api("tickets", "cs_amy", dict(message, kind="feedback"))
+    assert ticket["ticket_no"].startswith("TKT-FB-") and ticket["status"] == "evidence_pending"
+    path = "tickets/" + ticket["id"]
+    api("tickets/ticket-uk-1/reply-draft", "us_ops", {"text": "draft"}, 403)
+    saved = api(path + "/reply-draft", "cs_amy", {"text": "Checking delivery"})
+    assert saved["ai_reply_draft"] == "Checking delivery"
+    api(path + "/resolve", "cs_amy", {})
+    api(path + "/reply-draft", "cs_amy", {"text": "changed"}, 409)

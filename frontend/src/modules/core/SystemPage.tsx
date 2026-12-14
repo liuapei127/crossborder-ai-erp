@@ -1,5 +1,6 @@
+import { Head } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Plus, RefreshCw, Search, ShieldCheck, UserCog } from "lucide-react";
+import { CheckCircle2, RefreshCw, Search, ShieldCheck, UserCog } from "lucide-react";
 import {
   apiFetch,
   type AuditLogItem,
@@ -53,7 +54,7 @@ export function SystemPage({
   userVersion: number;
   onPermissionsChanged: () => void;
 }) {
-  const [tab, setTab] = useState<"users" | "roles" | "audit">("users");
+  const [tab, setTab] = useState<"users" | "roles" | "audit" | "scope" | "rules">("users");
   const [users, setUsers] = useState<DemoUser[]>([]);
   const [roles, setRoles] = useState<RolePermissionItem[]>([]);
   const [logs, setLogs] = useState<AuditLogItem[]>([]);
@@ -177,39 +178,46 @@ export function SystemPage({
     setRoles((prev) => prev.map((r) => (r.role === roleKey ? { ...r, ...patch } : r)));
   }
 
+  const [resetUser,setResetUser]=useState<DemoUser|null>(null);
+  const [password,setPassword]=useState("");
+  async function resetPassword(){
+    if(!resetUser||!password)return;
+    try{
+      await apiFetch("/api/system/users/"+resetUser.id,{method:"PATCH",body:JSON.stringify({password})});
+      setNotice("已更新 "+resetUser.username+" 的演示登录密码");
+      setResetUser(null);setPassword("");await loadAll();
+    }catch(e){setErr(e instanceof Error?e.message:String(e))}
+  }
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-bold text-[#171826]">系统管理 · 动态 RBAC 与安全审计</h1>
-            <Badge tone="amber">演示数据</Badge>
-          </div>
-          <p className="mt-1 text-xs text-[#64748B]">
-            管理 8 大岗位菜单/动作矩阵、员工店铺与仓库数据范围授权，以及全站业务与 AI 越权审计追踪
-          </p>
+    <div className="v214 system">
+      <Head title="系统管理" sub="组织、授权与审计 · 本地演示"/>
+      {resetUser&&<AccessibleModal title={"重置密码 · "+resetUser.username} onClose={()=>{setResetUser(null);setPassword("")}}>
+        <p>更改后请使用新密码登录，演示快捷登录可能失效。</p>
+        <input className={erpInputClass} type="password" autoComplete="new-password" placeholder="新密码" value={password} onChange={e=>setPassword(e.target.value)} maxLength={128}/>
+        {err&&<p role="alert">{err}</p>}
+        <Button disabled={!password.trim()} onClick={()=>void resetPassword()}>确认重置</Button>
+      </AccessibleModal>}
+      <SubTabs
+        active={tab}
+        onChange={setTab}
+        tabs={[
+          {key:"users",label:"员工账号管理"},{key:"roles",label:"角色与菜单权限"},
+          {key:"scope",label:"数据范围与店铺授权"},{key:"rules",label:"审批流与业务规则"},
+          {key:"audit",label:"全局审计日志"},
+        ]}
+      />
+
+      {err && <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">{err}</div>}
+      {notice && (
+        <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <span>{notice}</span>
         </div>
-        <div className="flex items-center gap-2">
-          <CsvExportButton
-            filename="system_audit_logs.csv"
-            headers={["时间", "操作人", "角色", "动作", "资源类型", "资源ID", "结果", "详情"]}
-            rows={logs.map((l) => [
-              l.created_at,
-              l.actor_name,
-              l.actor_role,
-              l.action,
-              l.resource_type,
-              l.resource_id,
-              l.result,
-              l.detail,
-            ])}
-            label="导出审计 CSV"
-          />
-          <Button variant="outline" size="sm" onClick={() => void loadAll()} disabled={loading}>
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            刷新
-          </Button>
-          {tab === "users" && (
+      )}
+
+      {tab==="users"&&<Card>
+        <CardHeader className="flex items-center justify-between">
+          <div>员工账号 · {users.length} 人<p className="text-xs">演示配置保存在本地数据库，权限范围在切换账号后重新加载。</p></div>
             <Button
               size="sm"
               onClick={() => {
@@ -224,32 +232,31 @@ export function SystemPage({
                 setCreatingUser(true);
               }}
             >
-              <Plus className="h-3.5 w-3.5" />
-              新增员工账号
+              新增演示员工
             </Button>
-          )}
-        </div>
-      </div>
-
-      <SubTabs
-        active={tab}
-        onChange={setTab}
-        tabs={[
-          { key: "users", label: "员工账号与数据范围", badge: users.length },
-          { key: "roles", label: "岗位动态 RBAC 矩阵", badge: roles.length },
-          { key: "audit", label: "安全与业务审计日志", badge: logs.length },
-        ]}
-      />
-
-      {err && <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">{err}</div>}
-      {notice && (
-        <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
-          <CheckCircle2 className="h-4 w-4 shrink-0" />
-          <span>{notice}</span>
-        </div>
-      )}
-
-      {tab === "users" && (
+        </CardHeader>
+        <CardContent>
+          <table className="min-w-[720px]">
+            <thead><tr>{["员工","账号","岗位","数据范围","状态","账号操作"].map(x=><th key={x}>{x}</th>)}</tr></thead>
+            <tbody>{users.map(u=><tr key={u.id}>
+              <td>{u.display_name.split("·")[0]}</td><td>{u.username}</td><td>{u.job_title||u.role}</td>
+              <td>{u.role==="warehouse"?u.allowed_warehouse_ids.replace("wh-sz-cn","SZ-CN"):u.allowed_store_ids==="*"?"全店铺":u.allowed_store_ids.replaceAll("store-amz-","AMZ-").toUpperCase()||"无"}</td>
+              <td><Badge tone={u.status==="disabled"?"rose":"emerald"}>{u.status==="disabled"?"停用":"正常"}</Badge></td>
+              <td><Button size="sm" disabled={u.id==="u-admin"} variant="outline" onClick={()=>void quickToggleStatus(u)}>{u.status==="disabled"?"启用":"停用"}</Button>
+              <Button size="sm" variant="outline" onClick={()=>setResetUser(u)}>重置密码</Button></td>
+            </tr>)}</tbody>
+          </table>
+        </CardContent>
+      </Card>}
+      {tab==="rules"&&<Card>
+        <CardHeader>审批流与业务规则<p className="text-xs">审批分工取自当前角色授权。更改权限请前往「角色与菜单权限」。</p></CardHeader>
+        <CardContent>
+          <table className="min-w-[620px]"><thead><tr><th>业务</th><th>发起岗位</th><th>复核或执行岗位</th><th>生效条件</th></tr></thead>
+          <tbody>{[["采购订单","purchase","final","审批通过后方可收货"],["请款与付款","final","refund","终审后由财务登记水单，审批与付款分离"],["广告变更","ads","final","草稿经终审生效"],["售后退款","ops","refund","核对原收、已退与在审占额"]].map(([name,first,last,note])=>
+            <tr key={name}><td>{name}</td>{[first,last].map(k=><td key={k}>{roles.filter(r=>r.allowed_actions.includes(k)).map(r=>r.title).join(" / ")||"未授权"}</td>)}<td>{note}</td></tr>)}</tbody></table>
+        </CardContent>
+      </Card>}
+      {tab==="scope" && (
         <Card>
           <CardHeader className="flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -443,6 +450,27 @@ export function SystemPage({
         </div>
       )}
 
+      {tab==="audit" && <div className="v-row">
+          <CsvExportButton
+            filename="system_audit_logs.csv"
+            headers={["时间", "操作人", "角色", "动作", "资源类型", "资源ID", "结果", "详情"]}
+            rows={logs.map((l) => [
+              l.created_at,
+              l.actor_name,
+              l.actor_role,
+              l.action,
+              l.resource_type,
+              l.resource_id,
+              l.result,
+              l.detail,
+            ])}
+            label="导出审计 CSV"
+          />
+          <Button variant="outline" size="sm" onClick={() => void loadAll()} disabled={loading}>
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            刷新
+          </Button>
+      </div>}
       {tab === "audit" && (
         <Card>
           <CardHeader className="flex flex-wrap items-center justify-between gap-2">

@@ -1,10 +1,10 @@
+import { Head, actor, Metrics, useWorkspace } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
 import {
   Archive,
   Calculator,
   CheckCircle2,
   Eye,
-  FilePlus,
   Layers,
   Plus,
   RefreshCw,
@@ -28,8 +28,6 @@ import {
   CardHeader,
   CopyCode,
   CsvExportButton,
-  KpiCard,
-  ScopePopover,
   SubTabs,
   erpInputClass,
   erpSelectClass,
@@ -181,7 +179,8 @@ export function CatalogPage({
 
   useEffect(() => {
     if (!deepLink || deepLink.module !== "catalog") return;
-    if (deepLink.refId?.startsWith("REV-")) {
+    if (deepLink.tab==="pricing" && !isAdsRole) setTab("pricing");
+    else if (deepLink.refId?.startsWith("REV-")) {
       setTab("reviews");
     } else if (deepLink.refId?.startsWith("SKU-")) {
       setSelectedSkuCode(deepLink.refId);
@@ -398,52 +397,32 @@ export function CatalogPage({
       ]
     : [
         { key: "master", label: "商品主档与建档", badge: skus.length },
-        { key: "specs", label: "属性规格与站点合规" },
-        { key: "listings", label: "多站点 Listing 与文案", badge: listings.length },
+        { key: "specs", label: "属性分类与品牌标签" },
+        { key: "listings", label: "多站点Listing与文案", badge: listings.length },
         ...(canViewCost ? [{ key: "quotes" as CatalogTab, label: "供应商报价版本", badge: quotes.length }] : []),
-        { key: "pricing", label: "促销与毛利试算" },
-        { key: "reviews", label: "差评与竞品快照", badge: reviews.length, alert: reviews.some((r) => r.rating <= 2) },
-        { key: "archive", label: "归档预检与状态" },
+        { key: "pricing", label: "促销活动试算" },
+        { key: "reviews", label: "竞品监控快照", badge: reviews.length, alert: reviews.some((r) => r.rating <= 2) },
+        { key: "archive", label: "归档与操作日志" },
       ];
 
+  const {go}=useWorkspace();
+  const [filter,setFilter]=useState("");
+  const pending=listings.filter(x=>["draft","pending","pending_approval"].includes(x.listing_status));
+  const quality=(x:any)=>Math.round(100*[x.title,x.brand,x.category,x.sku_code,x.sale_price,x.specs?.material,x.specs?.weight_g,x.specs?.box_cm?.length===3].filter(Boolean).length/8);
+  const createSku=()=>{
+    setSkuForm(prev=>({...prev,store_id:stores[0]?.id||"",currency:stores[0]?.currency||"USD"}));
+    setNewSkuOpen(true);
+  };
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-bold text-[#171826]">商品中心 & 多站点 Listing 映射</h1>
-            <Badge tone="amber">演示数据</Badge>
-            <ScopePopover title="主档与多平台映射口径说明">
+    <div className="v214 catalog">
+      <Head title="商品中心 & 多站点 Listing"
+        sub={<>商品建档、Agent 01 资料抽取、多站点独立 Listing、报价版本、促销试算与归档治理 · 演示数据 · {actor(profile)}</>}
+        info={<>
               <p>1. 内部 SKU (`skus.sku_code`) 为全站唯一业务主粒度；Amazon ASIN / MSKU 经 `listings` 表独立映射与版本迭代。</p>
               <p>2. 非成本授权岗位（运营、广告）自动隐藏采购底价与供应商报价页签，仅展示授权站点商品。</p>
               <p>3. 归档预检校验全局在售 Listing、库存余额与未结采购单，未授权依赖脱敏提示但不放行误归档。</p>
-            </ScopePopover>
-          </div>
-          <p className="mt-1 text-xs text-[#64748B]">
-            切换目标 SKU 可联动调用 Agent 01（资料生成）与 Agent 03（Listing 诊断优化），严格隔离各站点版本与成本权限
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs">
-            <span className="text-[#64748B]">当前选中 SKU:</span>
-            <select
-              aria-label="选择目标 SKU"
-              value={selectedSkuCode}
-              onChange={(e) => {
-                setSelectedSkuCode(e.target.value);
-                setPricingForm((p) => ({ ...p, sku_code: e.target.value }));
-              }}
-              className="font-mono font-semibold text-indigo-700 focus:outline-none cursor-pointer"
-            >
-              {skus.map((s) => (
-                <option key={s.id} value={s.sku_code}>
-                  {s.sku_code}
-                </option>
-              ))}
-            </select>
-          </div>
-
+        </>}
+        more={<>
           <CsvExportButton
             filename="catalog_skus.csv"
             headers={["SKU", "名称", "分类", "售价", "币种", ...(canViewCost ? ["采购成本"] : []), "安全库存", "MOQ"]}
@@ -458,14 +437,6 @@ export function CatalogPage({
               s.moq,
             ])}
           />
-
-          {!isAdsRole && (
-            <Button size="sm" variant="outline" onClick={() => setTab("pricing")}>
-              <Calculator className="h-3.5 w-3.5" />
-              定价与贡献利润测算
-            </Button>
-          )}
-
           <Button size="sm" variant="outline" onClick={() => void runAgent("listing_optimization")} disabled={loadingAi || !selectedSkuCode}>
             Agent 03 · Listing 优化 ({selectedSkuCode})
           </Button>
@@ -474,40 +445,20 @@ export function CatalogPage({
             <Sparkles className="h-3.5 w-3.5" />
             Agent 01 · 资料生成 ({selectedSkuCode})
           </Button>
-        </div>
-      </div>
-
-      {/* V2.13/V2.14 Unified KPI Row */}
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <KpiCard
-          label="可见内部 SKU 主档"
-          value={`${skus.length} 款`}
-          sub={`活跃 ${skus.filter((s) => s.status === "active").length} · 待核价 ${skus.filter((s) => s.status === "pending_cost").length}`}
-          badge="唯一主粒度"
-          badgeTone="indigo"
-        />
-        <KpiCard
-          label="已映射站点 Listing"
-          value={`${listings.length} 条`}
-          sub={`覆盖店铺：${stores.map((s) => s.store_code).join(", ") || "—"}`}
-          badge="独立版本"
-          badgeTone="sky"
-        />
-        <KpiCard
-          label={canViewCost ? "已选用供应商报价" : "成本隔离状态"}
-          value={canViewCost ? `${quotes.filter((q) => q.is_selected).length} 份生效` : "已脱敏保护"}
-          sub={canViewCost ? `历史报价共 ${quotes.length} 个版本` : "当前岗位仅展示销售价与运营字段"}
-          badge={canViewCost ? "采购核价" : "RBAC 字段级防护"}
-          badgeTone={canViewCost ? "emerald" : "amber"}
-        />
-        <KpiCard
-          label="授权站点买家评论"
-          value={`${reviews.length} 条`}
-          sub={`低星预警 (≤2★)：${reviews.filter((r) => r.rating <= 2).length} 条`}
-          badge={reviews.some((r) => r.rating <= 2) ? "需核查文案" : "正常"}
-          badgeTone={reviews.some((r) => r.rating <= 2) ? "rose" : "emerald"}
-        />
-      </div>
+              <Button size="sm" variant="outline" onClick={() => void loadAll()} disabled={loading}>
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+                刷新
+              </Button>
+        </>}>
+        {!isAdsRole && <button onClick={()=>setTab("pricing")}>定价与贡献利润测算</button>}
+        {canEditSku && !isAdsRole && <button className="bi-primary" onClick={createSku}>添加产品（建档查重）</button>}
+      </Head>
+      <Metrics plain items={[
+        {label:"授权 SKU 数",value:skus.length+" 个",sub:"含已归档 "+skus.filter(x=>x.status==="archived").length+" 个 · "+stores.map(x=>x.marketplace||x.currency).sort().reverse().join(" / "),data:skus.map(x=>Number(x.status==="active"))},
+        {label:"属性完整度均分",value:skus.length?Math.round(skus.reduce((n,x)=>n+quality(x),0)/skus.length)+"%":"—",sub:"未知尺寸/净重保持空值不编造",data:skus.map(quality),hint:"按标题、品牌、类目、编码、售价、材质、净重和包装尺寸核对"},
+        {label:"已映射 Listing 数",value:listings.length+" 条",sub:"按 SKU × 店铺独立维护版本",data:skus.map(x=>listingsBySku[x.id]?.length||0)},
+        {label:"待审 Listing 草稿",value:pending.length+" 条",sub:"审核通过后更新对应站点版本",data:skus.map(x=>pending.filter(y=>y.sku_id===x.id).length)}
+      ]}/>
 
       {(aiResult || loadingAi) && (
         <AIPanel title={`商品与 Listing AI 诊断（目标：${selectedSkuCode}）`} result={aiResult} loading={loadingAi} error={null} />
@@ -515,6 +466,21 @@ export function CatalogPage({
 
       <SubTabs active={tab} onChange={setTab} tabs={visibleTabs} ariaLabel="商品中心子页签" />
 
+      {tab !== "master" && <div className="v-row">当前选中 SKU <select
+              aria-label="选择目标 SKU"
+              value={selectedSkuCode}
+              onChange={(e) => {
+                setSelectedSkuCode(e.target.value);
+                setPricingForm((p) => ({ ...p, sku_code: e.target.value }));
+              }}
+              className="font-mono font-semibold text-indigo-700 focus:outline-none cursor-pointer"
+            >
+              {skus.map((s) => (
+                <option key={s.id} value={s.sku_code}>
+                  {s.sku_code}
+                </option>
+              ))}
+            </select></div>}
       {err && <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">{err}</div>}
       {notice && (
         <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
@@ -525,47 +491,25 @@ export function CatalogPage({
 
       {tab === "master" && (
         <Card>
-          <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-sm font-semibold text-[#171826]">内部 SKU 商品主档（点击行可切换当前 AI 目标 SKU）</span>
-            <div className="flex items-center gap-2">
-              <Button size="sm" variant="outline" onClick={() => void loadAll()} disabled={loading}>
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-                刷新
-              </Button>
-              {canEditSku && !isAdsRole && (
-                <Button
-                  size="sm"
-                  onClick={() => {
-                    setSkuForm((prev) => ({
-                      ...prev,
-                      store_id: stores[0]?.id || "",
-                      currency: stores[0]?.currency || "USD",
-                    }));
-                    setNewSkuOpen(true);
-                  }}
-                >
-                  <FilePlus className="h-3.5 w-3.5" />
-                  {canViewCost ? "新建 SKU 主档" : "提交新商品建档申请"}
-                </Button>
-              )}
-            </div>
+          <CardHeader>
+            内部 Product / SKU 主档（点击行切换 Agent 01 上下文）
+            <p className="text-xs">选中任意 SKU 即可由 Agent 01 读取供应商原文与缺失属性。</p>
           </CardHeader>
+          <div className="v-row">
+            <input style={{width:268}} aria-label="搜索商品" placeholder="搜索 SKU / 商品名 / 条码 / 类目" value={filter} onChange={e=>setFilter(e.target.value)} />
+            {canEditSku && !isAdsRole && <Button onClick={createSku}>添加产品（支持 Agent 01 文本抽取）</Button>}
+          </div>
           <CardContent className="overflow-x-auto p-0">
-            <table className="w-full min-w-[820px] text-left text-xs">
+            <table className="sku-table text-left text-xs">
               <thead className="bg-slate-50 text-[#64748B]">
                 <tr>
-                  <th className="px-4 py-2.5">内部 SKU</th>
-                  <th className="px-4 py-2.5">商品名称 / 分类</th>
-                  <th className="px-4 py-2.5">已映射多站点 Listing</th>
-                  {canViewCost && <th className="px-4 py-2.5 text-right">采购成本</th>}
-                  <th className="px-4 py-2.5 text-right">基准售价</th>
-                  <th className="px-4 py-2.5 text-right">安全库存 / MOQ</th>
-                  <th className="px-4 py-2.5">状态</th>
-                  {canEditSku && !isAdsRole && <th className="px-4 py-2.5 text-right">操作</th>}
+                  <th>SKU / 条码</th><th>商品名称 / 品牌类目</th><th>站点 / 币种</th>
+                  <th className="text-right">{canViewCost?"成本 / ":""}售价</th>
+                  <th>属性完整度</th><th>多站点 Listing</th><th>状态</th><th>操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {skus.map((s) => {
+                {skus.filter(x=>[x.sku_code,x.title,x.barcode,x.category,x.brand].join(" ").toLowerCase().includes(filter.trim().toLowerCase())).map((s) => {
                   const selected = s.sku_code === selectedSkuCode;
                   const mapped = listingsBySku[s.id] || [];
                   return (
@@ -578,6 +522,7 @@ export function CatalogPage({
                     >
                       <td className="px-4 py-3">
                         <CopyCode text={s.sku_code} className="text-indigo-700" />
+                        <small className="block text-slate-500">{s.barcode||"暂无条码"}</small>
                       </td>
                       <td className="px-4 py-3">
                         <div className="font-medium text-[#171826]">{s.title}</div>
@@ -585,6 +530,16 @@ export function CatalogPage({
                           {s.brand} · {s.category}
                         </div>
                       </td>
+                      <td>
+                        <div>{mapped.map(m=>m.marketplace).join(" / ")||"—"} · {s.currency}</div>
+                        {Object.entries(s.visible_compliance||{}).slice(0,2).map(([site,text])=>
+                          <div key={site} className="mt-1"><Badge tone={String(text).includes("已")?"emerald":"amber"}>{site} {String(text||"待核实")}</Badge></div>)}
+                      </td>
+                      <td className="text-right">
+                        {canViewCost && <>{s.unit_cost??"待核价"} / </>}<b>{s.sale_price??"—"}</b>
+                        <div className="text-slate-500">MOQ {s.moq} · 安全 {s.safety_stock}</div>
+                      </td>
+                      <td><progress className="block w-20 accent-indigo-600" max={100} value={quality(s)}/>{quality(s)}%</td>
                       <td className="px-4 py-3">
                         <div className="flex flex-wrap gap-1.5">
                           {mapped.length > 0 ? (
@@ -598,24 +553,13 @@ export function CatalogPage({
                                 }}
                                 className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-800 hover:border-indigo-300 hover:bg-indigo-50 cursor-pointer"
                               >
-                                {m.store_code} {m.version_label || "v1.0"}
+                                {m.store_code.replace("-MAIN","")} {m.version_label || "v1.0"}
                               </button>
                             ))
                           ) : (
                             <span className="text-[11px] text-[#64748B]">未映射站点</span>
                           )}
                         </div>
-                      </td>
-                      {canViewCost && (
-                        <td className="px-4 py-3 text-right font-medium text-slate-800 tabular-nums">
-                          {s.unit_cost !== null ? fmtMoney(s.unit_cost, s.currency || "USD") : "待核价"}
-                        </td>
-                      )}
-                      <td className="px-4 py-3 text-right font-semibold text-[#171826] tabular-nums">
-                        {s.sale_price !== null ? fmtMoney(s.sale_price, s.currency || "USD") : "—"}
-                      </td>
-                      <td className="px-4 py-3 text-right tabular-nums">
-                        {s.safety_stock} / {s.moq}
                       </td>
                       <td className="px-4 py-3">
                         <Badge
@@ -626,8 +570,9 @@ export function CatalogPage({
                           {s.status === "active" ? "在售活跃" : s.status === "pending_cost" ? "待补成本" : "已归档"}
                         </Badge>
                       </td>
-                      {canEditSku && !isAdsRole && (
-                        <td className="px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
+                        <td className="px-4 py-3 text-left" onClick={(e) => e.stopPropagation()}>
+                        <div className="flex flex-wrap gap-1">
+                          {canEditSku && !isAdsRole && (
                           <Button
                             size="sm"
                             variant="outline"
@@ -642,10 +587,11 @@ export function CatalogPage({
                               });
                             }}
                           >
-                            编辑
-                          </Button>
-                        </td>
-                      )}
+                            校订属性
+                          </Button>)}
+                          {mapped[0] && <Button size="sm" variant="outline" onClick={()=>openListingDrawer(mapped[0])}>看 Listing</Button>}
+                          {profile?.allowed_modules.includes("inventory") && <Button size="sm" variant="outline" onClick={()=>go("inventory","balances",s.sku_code)}>库存/经营</Button>}
+                        </div></td>
                     </tr>
                   );
                 })}

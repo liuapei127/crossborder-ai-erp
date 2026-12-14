@@ -1,3 +1,4 @@
+import { ChartCard, Head, Metrics, Delta, Plot, Ring, Switch } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
 import {
   CheckCircle2,
@@ -6,7 +7,6 @@ import {
   Plus,
   RefreshCw,
   ShieldAlert,
-  Sparkles,
 } from "lucide-react";
 import {
   apiFetch,
@@ -27,14 +27,12 @@ import {
   CardHeader,
   CopyCode,
   CsvExportButton,
-  KpiCard,
   PillSwitch,
-  ScopePopover,
   SubTabs,
   erpInputClass,
   erpSelectClass,
 } from "@/components/ui/primitives";
-import { DonutBreakdownChart, DualAxisTrendChart } from "@/components/ui/charts";
+import { DonutBreakdownChart } from "@/components/ui/charts";
 import { AIPanel } from "@/components/ai/AIPanel";
 
 type AdsTab =
@@ -141,13 +139,17 @@ export function AdsWorkspace({
         allowedStores.some((s) => s.id === storeId) ? storeId : allowedStores[0]?.id || "store-amz-us";
       if (effectiveStore !== storeId) setStoreId(effectiveStore);
 
-      const [skuRes, lstRes, dRes, cRes, bRes] = await Promise.all([
+      const [skuRes, lstRes, dRes, cRes, bRes,history,places] = await Promise.all([
         apiFetch<{ items: any[] }>("/api/catalog/skus").catch(() => ({ items: [] })),
         apiFetch<{ items: any[] }>(`/api/catalog/listings?store_id=${effectiveStore}`).catch(() => ({ items: [] })),
         apiFetch<any>(`/api/sales-ads/ads/dashboard?store_id=${effectiveStore}&ad_type=${adType}&days=${days}`),
         apiFetch<{ items: any[] }>(`/api/sales-ads/ads/campaigns?store_id=${effectiveStore}&ad_type=ALL`),
         apiFetch<{ drafts: any[]; batches: any[] }>(`/api/sales-ads/ads/billing?store_id=${effectiveStore}`),
+        days===30 ? null : apiFetch<any>("/api/sales-ads/ads/dashboard?store_id="+effectiveStore+"&ad_type="+adType+"&days="+(days===7?14:30)),
+        apiFetch<any>("/api/sales-ads/ads/placements-assets?store_id="+effectiveStore+"&ad_type="+adType),
       ]);
+      setPlacements(places.placements??[]);
+      setHistory(history?.daily_series??[]);
       setSkus(skuRes.items || []);
       setListings(lstRes.items || []);
       setDashData(dRes);
@@ -416,46 +418,18 @@ export function AdsWorkspace({
   const currency = group?.currency || "USD";
   const dailySeries = (dashData?.daily_series || []).filter((d: any) => !group || d.currency === group.currency);
 
-  const chartPoints = dailySeries.map((d: any) => ({
-    label: d.date,
-    barValue: Number(d.attributed_sales || 0),
-    barSecondary: Number(d.spend || 0),
-    lineValue:
-      rightAxis === "ACOS"
-        ? d.acos_pct !== null && d.acos_pct !== undefined
-          ? Number(d.acos_pct)
-          : null
-        : d.tacos_pct !== null && d.tacos_pct !== undefined
-          ? Number(d.tacos_pct)
-          : null,
-  }));
-
-  const pendingDraftCount = billingData.drafts.filter((d) => d.status === "pending_approval").length;
-
-  return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-bold text-[#171826]">全链路广告中心（8 维治理工作台）</h1>
-            <Badge tone="amber">演示数据</Badge>
-            <ScopePopover title="广告指标聚合与防误判红线">
-              <p>1. ACOS = SUM(spend) / SUM(attributed_sales)，ROAS = SUM(attributed_sales) / SUM(spend)，必须先按同店铺、同币种、同归因窗口聚合再求比。</p>
-              <p>2. 小样本保护红线：点击不足 10 次的词禁止批量否词或自动降价。</p>
-              <p>3. 广告预算、否词、分时绑定均只出 AIActionDraft 草稿，经终审批准后落库。</p>
-            </ScopePopover>
-          </div>
-          <p className="mt-1 text-xs text-[#64748B]">
-            覆盖 SP/SB/SD 投放总览、库存联动规则、三胶囊词表、168 小时分时热力图、素材库、站外归因与账单对账
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            aria-label="选择广告店铺"
-            value={storeId}
-            onChange={(e) => {
-              setStoreId(e.target.value);
+  const [mix,setMix]=useState("花费占比");
+  const [history,setHistory]=useState<any[]>([]);
+  const [placements,setPlacements]=useState<any[]>([]);
+  const previous=history.filter(x=>x.currency===currency && x.date<dailySeries[0]?.date).slice(-days);
+  const sum=(key:string)=>previous.reduce((n,d)=>n+Number(d[key]||0),0);
+  const prior=[sum("spend"),sum("attributed_sales"),sum("spend")/sum("attributed_sales")*100,sum("spend")/sum("total_store_sales")*100];
+  const split=mix==="广告位"?placements.map(x=>({label:x.placement,value:x.spend})):
+    campaigns.filter(c=>c.spend>0&&(adType==="ALL"||c.ad_type===adType)).map(c=>({label:c.campaign_name,value:c.spend}));
+  const axis=rightAxis==="ACOS"?"acos_pct":"tacos_pct";
+  const breakdown=split.reduce((n,d)=>n+Number(d.value),0);
+  const switchStore=(id:string)=>{
+              setStoreId(id);
               setKwSkuFilter("");
               setSelectedKwIds([]);
               setKwRows([]);
@@ -463,39 +437,118 @@ export function AdsWorkspace({
               setDaypartData(null);
               setBillingData({ drafts: [], batches: [] });
               setNotice(null);
-            }}
-            className={erpSelectClass}
-          >
-            {stores.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.store_code} ({s.marketplace} · {s.currency})
-              </option>
-            ))}
-          </select>
+    setDashData(null);setHistory([]);setPlacements([]);
+  };
+  const pendingDraftCount = billingData.drafts.filter((d) => d.status === "pending_approval").length;
 
+  return (
+    <div className="v214 ads">
+      <Head title="广告中心" sub="7d_click · 本地投放演示 · 变更需人工审批" info={<>
+              <p>1. ACOS = SUM(spend) / SUM(attributed_sales)，ROAS = SUM(attributed_sales) / SUM(spend)，必须先按同店铺、同币种、同归因窗口聚合再求比。</p>
+              <p>2. 小样本保护红线：点击不足 10 次的词禁止批量否词或自动降价。</p>
+              <p>3. 广告预算、否词、分时绑定均只出 AIActionDraft 草稿，经终审批准后落库。</p>
+        <p>活动及广告位分布按接口的近 7 天快照展示。环比基期缺失时保留空值。</p>
+      </>}>
+        <button className="bi-ai" onClick={()=>void runAdAgent()} disabled={loadingAi}>✦ Agent 05 诊断</button>
+        {canWriteAds&&<button className="bi-primary" onClick={()=>setNewCampOpen(true)}>新建广告活动</button>}
+      </Head>
+      {(aiResult || loadingAi) && (
+        <AIPanel title="Agent 05 · 广告词效与库存联动诊断" result={aiResult} loading={loadingAi} error={null} />
+      )}
+
+      <SubTabs
+        active={tab}
+        onChange={setTab}
+        ariaLabel="广告中心 8 页签"
+        tabs={[
+          { key: "dashboard", label: "仪表盘与 TACOS" },
+          { key: "campaigns", label: "活动管理与新建", badge: campaigns.length },
+          { key: "keywords", label: "关键词与搜索词" },
+          { key: "dayparting", label: "分时调价与预算" },
+          { key: "rules", label: "自动化规则" },
+          { key: "assets", label: "广告位与素材库" },
+          { key: "offsite", label: "站外引流与社媒" },
+          {
+            key: "billing",
+            label: "广告审批与账单对账",
+            badge: pendingDraftCount || undefined,
+            alert: pendingDraftCount > 0,
+          },
+        ]}
+      />
+
+      <div className="v-filters">
+        <label>店铺 / 站点<select aria-label="选择广告店铺" value={storeId} onChange={e=>switchStore(e.target.value)}>
+          {stores.map(s=><option key={s.id} value={s.id}>{s.store_code.replace("-MAIN","")}</option>)}
+        </select></label>
+        <label>币种<select value={storeId} onChange={e=>switchStore(e.target.value)}>
+          {stores.map(s=><option key={s.id} value={s.id}>{s.currency}</option>)}
+        </select></label>
+        <label>广告类型
           <select
             aria-label="选择广告类型"
             value={adType}
             onChange={(e) => setAdType(e.target.value as "SP" | "SB" | "SD" | "ALL")}
             className={erpSelectClass}
           >
-            <option value="SP">SP 商品推广</option>
-            <option value="SB">SB 品牌推广</option>
-            <option value="SD">SD 展示型推广</option>
-            <option value="ALL">全类型汇总 (ALL)</option>
-          </select>
-
+          <option value="ALL">全部</option><option>SP</option><option>SB</option><option>SD</option>
+        </select></label>
+        <label>时间窗口
           <select
             aria-label="统计周期"
             value={days}
             onChange={(e) => setDays(Number(e.target.value) as 7 | 14 | 30)}
             className={erpSelectClass}
           >
-            <option value={7}>近 7 天 (7d_click)</option>
+            <option value={7}>近 7 天</option>
             <option value={14}>近 14 天</option>
             <option value={30}>近 30 天</option>
           </select>
+        </label>
+      </div>
+      {err && <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">{err}</div>}
+      {notice && (
+        <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <span>{notice}</span>
+        </div>
+      )}
 
+      {tab === "dashboard" && (
+        <div className="vzBoard">
+          <Metrics items={["总花费","归因销售额","ACOS","TACOS"].map((label,i)=>{
+            const key=["spend","attributed_sales","acos_pct","tacos_pct"][i];
+            const cur=group?.[key],base=prior[i];
+            return {label,value:i<2?fmtMoney(cur,currency):fmtPct(cur,i===2?1:2),
+              data:dailySeries.map((d:any)=>d[key]),sub:<Delta value={previous.length===days&&cur!=null&&base>0?(cur/base-1)*100:null} bad={i!==1}/>};
+          })}/>
+          <div className="v-strip">{[["ROAS",group?.roas],["CPC",group?.cpc],["CTR",fmtPct(group?.ctr_pct,2)],["CVR",fmtPct(group?.cvr_pct,2)],["CPA",group?.cpa],["全店销售额",fmtMoney(group?.total_store_sales,currency)]].map(([k,v])=>
+            <span key={k}>{k} <b>{v??"—"}</b></span>)}</div>
+          <div className="vzPair">
+            <ChartCard title="投放效率趋势" sub={"近 "+days+" 天 · 左轴 "+currency+"，右轴 %"}
+              actions={<Switch options={["右轴：ACOS","右轴：TACOS"]} value={"右轴："+rightAxis} onChange={v=>setRightAxis(v.includes("TACOS")?"TACOS":"ACOS")}/>}>
+              <Plot kind="trend" labels={["总花费","归因销售额",rightAxis]} palette={[0,1,2]} bars tacos={rightAxis==="TACOS"} right="%" unit={currency}
+                rows={dailySeries.map((d:any)=>({name:d.date,v:[d.spend,d.attributed_sales,d[axis]],hint:[d.date,"花费 "+fmtMoney(d.spend,currency),"归因销售额 "+fmtMoney(d.attributed_sales,currency),rightAxis+" "+fmtPct(d[axis],2)].join("\n")}))}/>
+            </ChartCard>
+            <ChartCard title="花费分布" sub={(stores.find(s=>s.id===storeId)?.marketplace||"")+" · "+adType+" · 近 7 天"}
+              actions={<Switch value={mix} options={["花费占比","广告位"]} onChange={setMix}/>}>
+              <Ring items={split} center={(currency==="GBP"?"£":"$")+breakdown.toFixed(2)} caption="总花费"/>
+            </ChartCard>
+          </div>
+          <details className="vzDetail"><summary>核对每日投放明细 · {currency}</summary>
+            {dailySeries.map((d:any)=><p key={d.date}>{d.date} · 花费 {fmtMoney(d.spend,currency)} · 归因销售额 {fmtMoney(d.attributed_sales,currency)} · {rightAxis} {fmtPct(d[axis],2)}</p>)}
+          </details>
+        </div>
+      )}
+
+      {tab === "campaigns" && (
+        <Card>
+          <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-sm font-semibold text-[#171826]">广告活动列表（SP / SB / SD · 实时联动 FBA 可售覆盖天数）</div>
+              <div className="text-xs text-[#64748B]">点击行切换当前选中活动；预算变更进入人工审批草稿队列</div>
+            </div>
+            <div className="flex items-center gap-2">
           <CsvExportButton
             filename="ads_campaigns.csv"
             headers={["活动名称", "类型", "SKU", "日预算", "花费", "归因销售额", "ACOS(%)", "ROAS", "FBA可售天数"]}
@@ -511,141 +564,6 @@ export function AdsWorkspace({
               c.fba_cover_days,
             ])}
           />
-
-          <Button size="sm" onClick={() => void runAdAgent()} disabled={loadingAi}>
-            <Sparkles className="h-3.5 w-3.5" />
-            运行 Agent 05 · 广告投放诊断
-          </Button>
-        </div>
-      </div>
-
-      {(aiResult || loadingAi) && (
-        <AIPanel title="Agent 05 · 广告词效与库存联动诊断" result={aiResult} loading={loadingAi} error={null} />
-      )}
-
-      <SubTabs
-        active={tab}
-        onChange={setTab}
-        ariaLabel="广告中心 8 页签"
-        tabs={[
-          { key: "dashboard", label: "投放总览与趋势" },
-          { key: "campaigns", label: "广告活动管理", badge: campaigns.length },
-          { key: "keywords", label: "关键词与搜索词" },
-          { key: "dayparting", label: "分时策略 (168h)" },
-          { key: "rules", label: "自动化规则引擎" },
-          { key: "assets", label: "广告位与创意素材" },
-          { key: "offsite", label: "站外推广与红人" },
-          {
-            key: "billing",
-            label: "账单对账与草稿审批",
-            badge: pendingDraftCount || undefined,
-            alert: pendingDraftCount > 0,
-          },
-        ]}
-      />
-
-      {err && <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">{err}</div>}
-      {notice && (
-        <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
-          <CheckCircle2 className="h-4 w-4 shrink-0" />
-          <span>{notice}</span>
-        </div>
-      )}
-
-      {tab === "dashboard" && (
-        <div className="space-y-4">
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-            <KpiCard
-              label="广告总花费 (Spend)"
-              value={group ? fmtMoney(group.spend, currency) : "—"}
-              sub={dashData?.date_range || "—"}
-              badge={`${adType} · ${group?.attribution_window || "7d_click"}`}
-              badgeTone="indigo"
-            />
-            <KpiCard
-              label="广告归因销售额 (Sales)"
-              value={group ? fmtMoney(group.attributed_sales, currency) : "—"}
-              sub={`广告出单 ${group?.orders ?? 0} 单`}
-              badge={currency}
-              badgeTone="sky"
-            />
-            <KpiCard
-              label="综合 ACOS"
-              value={group ? fmtPct(group.acos_pct) : "—"}
-              sub="SUM(spend) / SUM(attributed_sales)"
-              badge={group && (group.acos_pct ?? 0) > 40 ? "高于40%警戒线" : "健康区间"}
-              badgeTone={group && (group.acos_pct ?? 0) > 40 ? "rose" : "emerald"}
-              accent={group && (group.acos_pct ?? 0) > 40 ? "rose" : "emerald"}
-            />
-            <KpiCard
-              label="综合 TACOS（占全店销售比）"
-              value={group ? fmtPct(group.tacos_pct, 2) : "—"}
-              sub={group ? `自然销售额 ${fmtMoney(group.organic_sales, currency)}` : "—"}
-              badge="自然流协同"
-              badgeTone="emerald"
-            />
-          </div>
-
-          {/* V2.14 §四.4: 6-Column Equal Grid Secondary Metrics Bar with Fine Vertical Dividers */}
-          <Card>
-            <CardContent className="grid grid-cols-2 divide-y divide-slate-100 p-0 text-xs sm:grid-cols-3 sm:divide-y-0 lg:grid-cols-6 lg:divide-x">
-              {[
-                { k: "ROAS (投产比)", v: group?.roas !== null && group?.roas !== undefined ? String(group.roas) : "—" },
-                { k: "CPC (单次点击成本)", v: group?.cpc !== null && group?.cpc !== undefined ? fmtMoney(group.cpc, currency) : "—" },
-                { k: "CTR (点击率)", v: fmtPct(group?.ctr_pct, 2) },
-                { k: "CVR (广告转化率)", v: fmtPct(group?.cvr_pct, 2) },
-                { k: "CPA (单均获客成本)", v: group?.cpa !== null && group?.cpa !== undefined ? fmtMoney(group.cpa, currency) : "—" },
-                { k: "全店总销售额", v: group ? fmtMoney(group.total_store_sales, currency) : "—" },
-              ].map((m) => (
-                <div key={m.k} className="px-4 py-3">
-                  <div className="text-[11px] text-[#64748B]">{m.k}</div>
-                  <div className="mt-1 text-sm font-bold text-[#171826] tabular-nums">{m.v}</div>
-                </div>
-              ))}
-            </CardContent>
-          </Card>
-
-          {/* V2.14 §四.5: Dual-Axis Trend Chart with Right-Axis ACOS (0-60%) / TACOS (0-3%) Toggle */}
-          <Card>
-            <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="text-sm font-semibold text-[#171826]">投放效率趋势（双轴联动 · 支持小数值 TACOS 独立放大刻度）</div>
-                <div className="text-xs text-[#64748B]">
-                  右轴支持在 ACOS（基准 0–60%）与 TACOS（基准 0–3%，超范围自动扩轴）间独立切换
-                </div>
-              </div>
-              <PillSwitch
-                ariaLabel="趋势图右轴指标切换"
-                value={rightAxis}
-                onChange={setRightAxis}
-                options={[
-                  { key: "ACOS", label: "右轴：ACOS (0–60%)" },
-                  { key: "TACOS", label: "右轴：TACOS (0–3%)" },
-                ]}
-              />
-            </CardHeader>
-            <CardContent>
-              <DualAxisTrendChart
-                data={chartPoints}
-                barLabel="归因销售额"
-                barSecondaryLabel="广告花费"
-                lineLabel={rightAxis}
-                currency={currency}
-                rightMaxPreset={rightAxis === "ACOS" ? 60 : 3}
-              />
-            </CardContent>
-          </Card>
-        </div>
-      )}
-
-      {tab === "campaigns" && (
-        <Card>
-          <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <div className="text-sm font-semibold text-[#171826]">广告活动列表（SP / SB / SD · 实时联动 FBA 可售覆盖天数）</div>
-              <div className="text-xs text-[#64748B]">点击行切换当前选中活动；预算变更进入人工审批草稿队列</div>
-            </div>
-            <div className="flex items-center gap-2">
               <Button size="sm" variant="outline" onClick={() => void loadBase()} disabled={loading}>
                 <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
                 刷新

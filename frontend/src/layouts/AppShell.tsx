@@ -1,23 +1,23 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
-  ArrowRight, Box, FileText, LayoutGrid, ListEnd, PanelLeft, RotateCcw,
-  Search, ShieldCheck, Sparkles, Target, Truck, Wallet, type LucideIcon,
+  ArrowRight, PanelLeft, RotateCcw, Search, Sparkles,
 } from "lucide-react";
 import { BOSS_AGENT_KEYS, apiFetch, type DemoUser, type NavModuleKey, type UserProfile } from "@/lib/api";
 import { AccessibleModal } from "@/components/ui/primitives";
+import { WorkspaceContext } from "@/components/ui/Workspace";
 import "./shell.css";
 
 export type NavKey = NavModuleKey;
-const sections: { title: string; items: [NavKey, string, LucideIcon][] }[] = [
+const sections: { title: string; items: [NavKey, string, ReactNode][] }[] = [
   { title: "经营管理", items: [
-    ["dashboard", "经营驾驶舱", LayoutGrid], ["catalog", "商品中心", Box],
-    ["procurement", "采购供应链", ListEnd], ["sales", "销售中心", FileText], ["ads", "广告中心", Target],
+    ["dashboard", "经营驾驶舱", <><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></>], ["catalog", "商品中心", <><path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9"/></>],
+    ["procurement", "采购供应链", <><path d="M4 7h16M4 12h16M4 17h10"/><path d="m17 15 3 2-3 2"/></>], ["sales", "销售中心", <><path d="M5 4h14v17H5z"/><path d="M8 8h8M8 12h8M8 16h5"/></>], ["ads", "广告中心", <><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4.5"/><path d="m12 12 6-6"/></>],
   ] },
   { title: "履约与财务", items: [
-    ["inventory", "库存仓储", Box], ["logistics", "物流履约", Truck],
-    ["finance", "财务中心", Wallet], ["rma", "售后中心", RotateCcw],
+    ["inventory", "库存仓储", <><path d="M3 8 12 3l9 5v11l-9 3-9-3z"/><path d="M3 8l9 5 9-5M12 13v9"/></>], ["logistics", "物流履约", <><path d="M3 6h11v11H3zM14 10h4l3 3v4h-7z"/><circle cx="7" cy="19" r="1.5"/><circle cx="18" cy="19" r="1.5"/></>],
+    ["finance", "财务中心", <><path d="M12 2v20M17 6.5c0-1.5-1.8-2.5-5-2.5S7 5 7 6.5 8.8 9 12 9s5 1 5 2.5S15.2 14 12 14s-5 1-5 2.5S8.8 19 12 19s5-1 5-2.5"/></>], ["rma", "售后中心", <><path d="M4 12a8 8 0 1 0 2.3-5.6L4 8.5"/><path d="M4 4v4.5h4.5M12 8v4l3 2"/></>],
   ] },
-  { title: "智能协作", items: [["ai_workbench", "AI 工作台", Sparkles], ["system", "系统管理", ShieldCheck]] },
+  { title: "智能协作", items: [["ai_workbench", "AI 工作台", <><path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="m19 15 .9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z"/></>], ["system", "系统管理", <><path d="M12 3 3 7v5q0 6 9 10 9-4 9-10V7zM8 12l3 3 5-6"/></>]] },
 ];
 
 type Navigate = (key: NavKey, tab?: string, ref?: string) => void;
@@ -123,9 +123,9 @@ export function AppShell({
     return () => window.removeEventListener("keydown", shortcut);
   }, []);
 
-  function navButton([key, label, Icon]: [NavKey, string, LucideIcon]) {
+  function navButton([key, label, icon]: [NavKey, string, ReactNode]) {
     return <button key={key} title={label} aria-label={label} aria-current={key === activeNav ? "page" : undefined}
-      onClick={() => onSelectNav(key)}><Icon size={18} strokeWidth={1.75} /><span>{label}</span></button>;
+      onClick={() => onSelectNav(key)}><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{icon}</svg><span>{label}</span></button>;
   }
 
   return <div className={collapsed ? "aether compact" : "aether"}>
@@ -174,7 +174,9 @@ export function AppShell({
         </div>
       </header>
       <nav className="ae-mobile" aria-label="移动端业务导航">{items.map(navButton)}</nav>
-      <main className="ae-content">{children}</main>
+      <main className="ae-content">
+        <WorkspaceContext.Provider value={{user:profile,go:onNavigate}}>{children}</WorkspaceContext.Provider>
+      </main>
     </div>
     {searching && profile && <GlobalSearch profile={profile} close={() => setSearching(false)} navigate={onNavigate}/>}
   </div>;

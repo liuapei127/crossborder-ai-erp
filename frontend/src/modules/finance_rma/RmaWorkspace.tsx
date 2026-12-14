@@ -1,12 +1,12 @@
+import { Inbox, ShieldAlert, Package, MessageSquareText } from "lucide-react";
+import { Head, ChartCard, Plot, Ring } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
   Link2,
   Plus,
-  RefreshCw,
   ShieldCheck,
-  Sparkles,
   Star,
 } from "lucide-react";
 import {
@@ -27,15 +27,13 @@ import {
   CopyCode,
   CsvExportButton,
   PillSwitch,
-  ScopePopover,
   SubTabs,
   erpInputClass,
   erpSelectClass,
 } from "@/components/ui/primitives";
-import { DonutBreakdownChart, HorizontalCompareChart } from "@/components/ui/charts";
 import { AIPanel } from "@/components/ai/AIPanel";
 
-type RmaTab = "returns" | "refunds" | "tickets" | "reviews";
+type RmaTab = "messages" | "feedback" | "templates" | "returns" | "refunds" | "tickets" | "reviews";
 
 const REASON_LABELS: Record<string, string> = {
   size_mismatch: "尺寸不符 (size_mismatch)",
@@ -62,7 +60,7 @@ export function RmaWorkspace({
   const canApply = canOps || canRefund;
   const canWarehouseQc = !profile || ["admin", "warehouse"].includes(profile.role);
 
-  const [tab, setTab] = useState<RmaTab>("returns");
+  const [tab, setTab] = useState<RmaTab>(profile?.role==="finance"?"refunds":"tickets");
   const [overview, setOverview] = useState<any | null>(null);
   const [returns, setReturns] = useState<any[]>([]);
   const [refunds, setRefunds] = useState<any[]>([]);
@@ -362,25 +360,69 @@ export function RmaWorkspace({
   const remainingAmt = Number(rfSummary?.remaining_refundable ?? 0);
   const overDiff = Number.isFinite(typedAmt) && rfSummary ? typedAmt - remainingAmt : 0;
 
+  const [inbox,setInbox]=useState(false);
+  const [draft,setDraft]=useState("");
+  const [language,setLanguage]=useState("en");
+  const [selected,select]=useState("");
+  const [queue,setQueue]=useState("");
+  const [stats,setStats]=useState(false);
+  const [saving,setSaving]=useState(false);
+  const [mail,setMail]=useState({kind:"mail",store_id:"",subject:"",customer_message:""});
+  const [stores,setStores]=useState<any[]>([]);
+  useEffect(()=>{
+    if(canOps)apiFetch<{items:any[]}>("/api/catalog/stores").then(d=>setStores(d.items)).catch(e=>setErr(e.message));
+  },[canOps]);
+  const feedback=tickets.filter(t=>t.ticket_no.startsWith("TKT-FB-"));
+  const ticketsShown=(tab==="feedback"?feedback:tickets).filter(t=>!queue||t.status===queue);
+  const active=ticketsShown.find(t=>t.id===selected)||ticketsShown[0];
+  useEffect(()=>{setDraft(active?.ai_reply_draft||"")},[active?.id,active?.ai_reply_draft]);
+  useEffect(()=>{
+    if(deepLink?.refId)select(tickets.find(t=>t.ticket_no===deepLink.refId)?.id||"");
+  },[tickets,deepLink]);
+  const reasons=Object.entries(reasonCounts).sort((a,b)=>b[1]-a[1]);
+  const reasonTotal=reasons.reduce((n,[,v])=>n+v,0);
+  const names:Record<string,string>={open:"跟进中",evidence_pending:"待取证",authorized:"待收货",received:"已收货",inspected:"已质检",resolved:"已办结",requested:"已申请"};
+  const statusSlices=Object.entries(statusCounts).map(([k,value])=>({label:names[k]||k,value}));
+  const templates:Record<string,string[]>={en:["Thank you for reaching out. Could you confirm your order number?","We are checking the shipment and will update you shortly."],zh:["感谢来信，请提供订单号便于核实。","我们正在核实发货进度，会尽快回复。"],de:["Vielen Dank. Bitte teilen Sie uns Ihre Bestellnummer mit.","Wir prüfen den Versandstatus und melden uns bei Ihnen."]};
+  async function saveMessage(reply:boolean){
+    setSaving(true); setErr(null);
+    try{
+      const saved=await apiFetch<any>("/api/finance-rma/tickets"+(reply?"/"+active.id+"/reply-draft":""),{method:"POST",body:JSON.stringify(reply?{text:draft}:mail)});
+      setNotice(reply?"草稿已保存，未向买家发送":"已收到模拟来信 · "+saved.ticket_no);
+      if(!reply){setInbox(false);setQueue("");setTab(mail.kind==="feedback"?"feedback":"tickets");select(saved.id);}
+      await loadAll();
+    }catch(e){setErr(e instanceof Error?e.message:String(e))}finally{setSaving(false)}
+  }
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-bold text-[#171826]">售后中心 · RMA 逆向质检、工单取证与退款内控</h1>
-            <Badge tone="amber">演示数据</Badge>
-            <ScopePopover title="退货隔离与订单共享退款上限规则">
+    <div className="v214 rma" aria-busy={loading}>
+      <Head title="售后与客服中心">
+        <button className="bi-primary" onClick={()=>void runRmaAgent()} disabled={loadingAi}>✦ Agent 09 售后洞察</button>
+        {canOps&&<button disabled={loading} onClick={()=>{setMail({kind:"mail",store_id:stores[0]?.id||"",subject:"",customer_message:""});setInbox(true)}}>＋ 模拟接收买家来信</button>}
+        {canApply&&(
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  const defaultOrd = shippedOrders[0];
+                  setRefundModalOpen(true);
+                  if (defaultOrd) void loadOrderRefundable(defaultOrd.id, false);
+                }}
+              >
+                申请仅退款（例外路径）
+              </Button>
+        )}
+      </Head>
+      <div className="v-strip">
+        {["待处理","待取证","待质检","待退款","商品评论","Feedback"].map((name,i)=><button key={name}
+          onClick={()=>{setTab((["tickets","tickets","returns","refunds","reviews","feedback"] as RmaTab[])[i]);setQueue(i===1?"evidence_pending":"")}}>
+          {[<Inbox size={15}/>,<ShieldAlert size={15}/>,<Package size={15}/>,null,<MessageSquareText size={15}/>][i]}{name} <b>{[openTicketsCount,statusCounts.evidence_pending??0,returns.filter(r=>r.status==="received"&&!r.qc_by).length,refunds.filter(r=>!["refunded","rejected","confirmed"].includes(r.status)).length,reviews.length,feedback.length][i]}</b>
+        </button>)}
+        <button className="v-link" onClick={()=>setStats(!stats)}>统计详情 {stats?"⌃":"⌄"}</button>
+      </div>
+      {stats && <Card>
               <p>1. 普通退货未收货质检前严禁申请退款；次品进入 `damaged` 隔离池，绝不混入可用库存。</p>
               <p>2. 同一张订单的普通退货退款与仅退款共享 `原收 - 已退 - 在审占额` 上限，实时拦截超退。</p>
               <p>3. 财务审批并确认模拟退款后，单次幂等写入资金流水并联动扣减 SKU 贡献利润。</p>
-            </ScopePopover>
-          </div>
-          <p className="mt-1 text-xs text-[#64748B]">
-            串联客诉工单、退货授权、仓库良品/次品隔离、订单可退余额重算与财务退款终审
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
           <CsvExportButton
             filename="rma_returns.csv"
             headers={["退货单号", "订单ID", "SKU", "申请数量", "已收数量", "良品", "次品", "原因分类", "状态"]}
@@ -396,8 +438,37 @@ export function RmaWorkspace({
               r.status,
             ])}
           />
-          {canApply && (
-            <>
+        <Button variant="outline" onClick={()=>void loadAll()}>刷新</Button>
+      </Card>}
+      {inbox && <AccessibleModal title="模拟接收买家来信" onClose={()=>setInbox(false)}>
+        <div className="grid gap-3">
+          <select aria-label="店铺" value={mail.store_id} onChange={e=>setMail({...mail,store_id:e.target.value})}>{stores.map(x=><option value={x.id} key={x.id}>{x.store_code}</option>)}</select>
+          <select aria-label="来信类型" value={mail.kind} onChange={e=>setMail({...mail,kind:e.target.value})}><option value="mail">客服邮件</option><option value="feedback">Feedback</option></select>
+          <input placeholder="主题" maxLength={200} value={mail.subject} onChange={e=>setMail({...mail,subject:e.target.value})}/>
+          <textarea placeholder="买家留言" maxLength={3000} value={mail.customer_message} onChange={e=>setMail({...mail,customer_message:e.target.value})}/>
+          {err&&<p role="alert">{err}</p>}
+          <Button disabled={saving||!mail.subject.trim()||!mail.customer_message.trim()||!mail.store_id} onClick={()=>void saveMessage(false)}>接收来信</Button>
+        </div>
+      </AccessibleModal>}
+      {(aiResult || loadingAi) && (
+        <AIPanel title="Agent 09 · 售后退货高频原因聚类与改进建议" result={aiResult} loading={loadingAi} error={null} />
+      )}
+
+      <SubTabs active={tab==="refunds"?"returns":tab} onChange={key=>{setQueue("");setTab(key)}} ariaLabel="售后与客服中心子页签"
+        tabs={[{key:"tickets",label:"客服工单与邮件"},{key:"messages",label:"多语言消息中心"},{key:"returns",label:"RMA退货与仅退款"},{key:"reviews",label:"商品评论分析"},{key:"feedback",label:"Feedback管理"},{key:"templates",label:"邮件模板与统计"}]}/>
+      {tab==="tickets"&&<div className="vzPair" style={{marginBottom:18}}>
+        <ChartCard title="退货与客诉原因" sub={"授权范围 · "+reasonTotal+" 条记录 · 每张单据按主因计一次"}>
+          <Plot kind="bar" unit="%" labels={["记录占比"]} rows={reasons.map(([k,n],i)=>({name:REASON_LABELS[k]?.split(" (")[0].replace("买家无理由退回","改变主意")||k,v:[n*100/reasonTotal],color:[0,1,3,2,4][i%5],hint:(REASON_LABELS[k]||k)+" · "+n+" 条"}))}/>
+          <details className="vzDetail"><summary>查看原因明细</summary>{reasons.map(([k,v])=><p key={k}>{REASON_LABELS[k]||k} · {v} 条</p>)}</details>
+        </ChartCard>
+        <ChartCard title="工单与 RMA 状态" sub="授权范围 · 按当前状态计数">
+          <Ring items={statusSlices} center={String(statusSlices.reduce((n,x)=>n+x.value,0))} caption="条记录"/>
+        </ChartCard>
+      </div>}
+      {(tab==="returns"||tab==="refunds")&&<div className="v-row">
+        <button className={"v-button "+(tab==="returns"?"active":"")} onClick={()=>setTab("returns")}>退货单管理 (RMA)</button>
+        <button className={"v-button "+(tab==="refunds"?"active":"")} onClick={()=>setTab("refunds")}>退款审批与记账</button>
+        {canApply&&(
               <Button
                 size="sm"
                 variant="outline"
@@ -410,87 +481,8 @@ export function RmaWorkspace({
                 <Plus className="h-3.5 w-3.5" />
                 发起退货申请
               </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  const defaultOrd = shippedOrders[0];
-                  setRefundModalOpen(true);
-                  if (defaultOrd) void loadOrderRefundable(defaultOrd.id, false);
-                }}
-              >
-                申请仅退款（例外路径）
-              </Button>
-            </>
-          )}
-          <Button size="sm" onClick={() => void runRmaAgent()} disabled={loadingAi}>
-            <Sparkles className="h-3.5 w-3.5" />
-            运行 Agent 09 · 退货原因聚类洞察
-          </Button>
-        </div>
-      </div>
-
-      {/* V2.14 §四.4: 7-Col Return Reason Horizontal Bar + 5-Col Ticket & RMA Status Ring Chart */}
-      <div className="grid gap-4 lg:grid-cols-12">
-        <Card className="lg:col-span-7">
-          <CardHeader className="flex items-center justify-between">
-            <span className="text-sm font-semibold text-[#171826]">退货与客诉根因分布（按授权站点统计）</span>
-            <Badge tone="indigo">联动商品文案与包装改进</Badge>
-          </CardHeader>
-          <CardContent>
-            <HorizontalCompareChart
-              primaryLegend="退货单笔数"
-              rows={Object.entries(reasonCounts).map(([reason, cnt]) => ({
-                id: reason,
-                label: REASON_LABELS[reason] || reason,
-                primary: cnt,
-                unit: " 单",
-                status: reason === "size_mismatch" || reason === "quality_defect" ? "danger" : "warn",
-              }))}
-            />
-          </CardContent>
-        </Card>
-
-        <Card className="lg:col-span-5">
-          <CardHeader className="flex items-center justify-between">
-            <span className="text-sm font-semibold text-[#171826]">工单与 RMA 状态分布</span>
-            <Button size="sm" variant="ghost" onClick={() => void loadAll()} disabled={loading}>
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            </Button>
-          </CardHeader>
-          <CardContent>
-            <DonutBreakdownChart
-              centerTitle="售后总单量"
-              unit="单"
-              slices={Object.entries(statusCounts).map(([st, cnt], idx) => ({
-                label: st,
-                value: cnt,
-                color: ["#4F46E5", "#F59E0B", "#10B981", "#E11D48", "#0EA5E9", "#64748B"][idx % 6],
-              }))}
-            />
-          </CardContent>
-        </Card>
-      </div>
-
-      {(aiResult || loadingAi) && (
-        <AIPanel title="Agent 09 · 售后退货高频原因聚类与改进建议" result={aiResult} loading={loadingAi} error={null} />
-      )}
-
-      <SubTabs
-        active={tab}
-        onChange={setTab}
-        ariaLabel="售后中心子页签"
-        tabs={[
-          { key: "returns", label: "退货单管理 (RMA)", badge: returns.length },
-          {
-            key: "refunds",
-            label: "退款审批与记账",
-            badge: refunds.filter((r) => r.status !== "refunded" && r.status !== "rejected").length || undefined,
-          },
-          { key: "tickets", label: "客服工单与邮件", badge: openTicketsCount || undefined, alert: openTicketsCount > 0 },
-          { key: "reviews", label: "授权站点评论", badge: reviews.length },
-        ]}
-      />
+        )}
+      </div>}
 
       {err && <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">{err}</div>}
       {notice && (
@@ -661,33 +653,39 @@ export function RmaWorkspace({
         </Card>
       )}
 
-      {tab === "tickets" && (
+      {["tickets","feedback","messages"].includes(tab)&&<div className="grid gap-3 lg:grid-cols-[232px_minmax(0,1fr)]">
         <Card>
-          <CardHeader className="flex items-center justify-between">
-            <span className="text-sm font-semibold text-[#171826]">买家客服工单与无单退件取证</span>
-            <Badge tone="amber">办结工单同步消除顶栏待办红点</Badge>
+          <CardHeader className="flex flex-wrap items-center justify-between gap-1">工单队列
+            <select value={queue} aria-label="工单状态" onChange={e=>setQueue(e.target.value)}>
+              <option value="">全部工单 ({tickets.length})</option>
+              {["open","evidence_pending","resolved"].map(k=><option key={k} value={k}>{names[k]}</option>)}
+            </select>
           </CardHeader>
-          <CardContent className="space-y-2.5 text-xs">
-            {tickets.map((t) => (
-              <div
-                key={t.id}
-                className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3.5 ${
-                  deepLink?.refId === t.ticket_no ? "border-indigo-300 bg-indigo-50/40" : "border-slate-200"
-                }`}
-              >
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <CopyCode text={t.ticket_no} />
-                    <Badge tone={t.status === "resolved" ? "emerald" : t.order_id ? "indigo" : "rose"}>
-                      {t.status === "resolved" ? "已办结" : t.order_id ? "已关联原单" : "无单包裹待取证"}
-                    </Badge>
-                    <span className="font-semibold text-[#171826]">{t.subject}</span>
-                  </div>
-                  <p className="text-[#4A4D63]">买家留言：{t.customer_message}</p>
-                  {t.ai_reply_draft && (
-                    <p className="text-[11px] text-indigo-700">AI 建议回复：{t.ai_reply_draft}</p>
-                  )}
-                </div>
+          {ticketsShown.map(t=><button key={t.id} onClick={()=>select(t.id)} aria-pressed={active?.id===t.id} className="mb-2 grid w-full gap-1 rounded-xl border border-slate-100 p-3 text-left text-xs aria-pressed:border-indigo-400">
+            <b className="text-indigo-700">{t.ticket_no}</b>{t.subject}<small>{t.sku_code} · {names[t.status]||t.status}</small>
+          </button>)}
+          {!ticketsShown.length&&<p>当前没有匹配记录</p>}
+        </Card>
+        {active&&<Card>
+          <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+            <div>{active.subject}　<Badge tone="emerald">{names[active.status]||active.status}</Badge>
+              <p className="text-xs">{active.ticket_no} · {active.store_id}</p></div>
+            {tab!=="messages"&&<Button variant="outline" onClick={()=>setTab("messages")}>多语言会话 ↗</Button>}
+          </CardHeader>
+          <div className="grid gap-4 border-t border-slate-200 pt-4 sm:grid-cols-[2fr_1fr]">
+            <div className="space-y-3">
+              <b>买家会话</b><p className="rounded-xl bg-slate-50 p-4">{active.customer_message}</p>
+              {tab==="messages"&&<div className="v-row">
+                <select aria-label="回复语言" value={language} onChange={e=>setLanguage(e.target.value)}>{Object.keys(templates).map(k=><option key={k}>{k}</option>)}</select>
+                {templates[language].map((text,i)=><button className="v-button" key={text} onClick={()=>setDraft(text)}>{i?"物流进度":"索取订单"}</button>)}
+              </div>}
+              <textarea className="w-full" rows={4} maxLength={3000} aria-label="回复草稿" value={draft} onChange={e=>setDraft(e.target.value)} readOnly={!canOps||active.status==="resolved"}/>
+              {canOps&&active.status!=="resolved"&&<Button disabled={saving||!draft.trim()} onClick={()=>void saveMessage(true)}>保存回复草稿</Button>}
+            </div>
+            <aside className="space-y-3 border-l border-slate-100 pl-4">
+              <b>关联订单</b><p>{orders.find(o=>o.id===active.order_id)?.order_no||active.order_id||"无单包裹待取证"}</p>
+              <p>{active.sku_code}</p>
+              {[active].map(t=><div key={t.id}>
                 {canOps && t.status !== "resolved" && (
                   <div className="flex items-center gap-2">
                     {!t.order_id && (
@@ -709,12 +707,17 @@ export function RmaWorkspace({
                     </Button>
                   </div>
                 )}
-              </div>
-            ))}
-          </CardContent>
-        </Card>
-      )}
-
+              </div>)}
+            </aside>
+          </div>
+        </Card>}
+      </div>}
+      {tab==="templates"&&<Card>
+        <CardHeader>邮件模板与统计 · 已办结 {tickets.length-openTicketsCount} / {tickets.length}</CardHeader>
+        {Object.entries(templates).map(([lang,lines])=><div key={lang} className="border-t border-slate-200 py-3"><b>{lang}</b>
+          {lines.map(t=><p className="my-2" key={t}>{t}　<button className="v-link" onClick={()=>{setDraft(t);setLanguage(lang);setTab("messages")}}>使用模板</button></p>)}
+        </div>)}
+      </Card>}
       {tab === "reviews" && (
         <Card>
           <CardHeader>

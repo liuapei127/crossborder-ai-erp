@@ -1,5 +1,6 @@
+import { Head, actor, Metrics, Bars } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Lock, RefreshCw, Send, Sparkles, Truck } from "lucide-react";
+import { CheckCircle2, Lock, RefreshCw, Send, Truck } from "lucide-react";
 import {
   apiFetch,
   fmtMoney,
@@ -16,10 +17,8 @@ import {
   CardHeader,
   CopyCode,
   CsvExportButton,
-  KpiCard,
-  ScopePopover,
+  SubTabs,
 } from "@/components/ui/primitives";
-import { HorizontalCompareChart } from "@/components/ui/charts";
 import { AIPanel } from "@/components/ai/AIPanel";
 
 export function LogisticsWorkspace({
@@ -110,27 +109,33 @@ export function LogisticsWorkspace({
   const pendingPlans: any[] = overview?.pending_plans || [];
   const pendingParcels: any[] = overview?.pending_rma_parcels || [];
   const etaChart: any[] = overview?.eta_vs_stockout_chart || [];
-  const delayedCount = shipments.filter((s) => s.status === "delayed" || s.eta_pending).length;
 
+  const [tab,setTab]=useState("overview");
+  const [carrier,setCarrier]=useState("");
+  const [sku,setSku]=useState("");
+  const [query,setQuery]=useState("");
+  const [units,setUnits]=useState(1);
+  useEffect(()=>{
+    if(deepLink?.refId?.startsWith("SKU-"))setSku(deepLink.refId);
+    if(deepLink?.refId?.startsWith("FRT-") && canViewMoney)setTab("bills");
+  },[deepLink,canViewMoney]);
+  const filtered=shipments.filter(x=>(!carrier||x.carrier===carrier)&&(!sku||x.sku_code===sku)&&
+    [x.sku_code,x.shipment_no,x.carrier,x.tracking_no].join(" ").toLowerCase().includes(query.toLowerCase().trim()));
+  const chart=etaChart.filter(x=>filtered.some(r=>r.id===x.id));
+  const worst=[...chart].sort((a,b)=>(b.stockout_gap_days??-1)-(a.stockout_gap_days??-1))[0];
+  const transit=filtered.filter(s=>s.shipment_type==="fba_inbound"&&!["received","delivered"].includes(s.status));
+  const late=filtered.filter(s=>s.delay_days>0||s.eta_pending);
+  const carriers=Array.from(new Set(shipments.map(s=>s.carrier).filter(Boolean)));
+  const tabs=[{key:"overview",label:"头程与履约总览"},{key:"plans",label:"发货计划与路线"},{key:"tracking",label:"轨迹跟踪与异常"},
+    ...(canViewMoney?[{key:"rates",label:"运费试算与渠道"},{key:"carriers",label:"承运商与时效"},{key:"bills",label:"物流费用与对账"}]:[])];
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-bold text-[#171826]">物流履约 · 头程追踪、发运协同与运费对账</h1>
-            <Badge tone="amber">演示数据</Badge>
-            <ScopePopover title="四段物流单据与分段在途口径">
+    <div className="v214 logistics">
+      <Head title="物流履约" sub={(canViewMoney?"四段单据分列、渠道试算、发货计划、轨迹异常、承运商画像与物流费用对账":"发货计划、轨迹异常与待收退货包裹")+" · 演示数据 · "+actor(profile)}
+        info={<>
               <p>1. 调拨计划、头程货件、尾程发货与退货包裹四段单据严格分列追溯。</p>
               <p>2. 含期初 FBA 头程与库存调拨发出的货件（例如 SKU-A300 美西仓在途可由两笔 40 件分段货件构成）。</p>
               <p>3. 缺失预计到达日期时显式标记为「待确认 ETA」，绝不静默当作准时到达。</p>
-            </ScopePopover>
-          </div>
-          <p className="mt-1 text-xs text-[#64748B]">
-            实时联动库存调拨发运、FBA 头程 ETA 断货空窗预警，以及承运商头程账单财务对账
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
+        </>} more={<>
           <CsvExportButton
             filename="logistics_shipments.csv"
             headers={["货件号", "类型", "SKU", "仓库", "数量", "承运商", "计划ETA", "预计ETA", "状态"]}
@@ -150,56 +155,18 @@ export function LogisticsWorkspace({
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             刷新
           </Button>
-          <Button size="sm" onClick={() => void runEtaAgent()} disabled={loadingAi}>
-            <Sparkles className="h-3.5 w-3.5" />
-            运行 Agent 07 · 物流 ETA 延误分析
-          </Button>
-        </div>
-      </div>
-
-      {/* V2.13/V2.14 Unified KPI Cards */}
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <KpiCard
-          label="待打包发运调拨计划"
-          value={`${pendingPlans.length} 票`}
-          sub="含国内仓待锁库与待装柜计划"
-          badge="国内发仓"
-          badgeTone="indigo"
-        />
-        <KpiCard
-          label="授权可见头程与履约运单"
-          value={`${shipments.length} 票`}
-          sub="含 FBA 头程与销售尾程出库单"
-          badge="全链路追踪"
-          badgeTone="sky"
-        />
-        <KpiCard
-          label="延误或 ETA 待确认货件"
-          value={`${delayedCount} 票`}
-          sub="缺失 ETA 自动降置信度预警"
-          badge={delayedCount > 0 ? "存在延误风险" : "准点"}
-          badgeTone={delayedCount > 0 ? "rose" : "emerald"}
-          accent={delayedCount > 0 ? "rose" : "default"}
-        />
-        {canViewMoney ? (
-          <KpiCard
-            label="承运商运费账单对账"
-            value={`${bills.length} 票`}
-            sub={`待入账：${bills.filter((b) => b.status !== "booked").length} 票（美/英分币种）`}
-            badge="财务对账"
-            badgeTone="amber"
-          />
-        ) : (
-          <KpiCard
-            label="待收退货质检包裹"
-            value={`${pendingParcels.length} 包`}
-            sub="已授权待国内仓开箱清点"
-            badge="逆向收货"
-            badgeTone="amber"
-          />
-        )}
-      </div>
-
+        </>}>
+        <button onClick={()=>setTab(canViewMoney?"rates":"plans")}>{canViewMoney?"运费试算与渠道":"发货计划与路线"}</button>
+        <button className="bi-primary" onClick={()=>void runEtaAgent()} disabled={loadingAi}>✦ Agent 07 ETA 诊断</button>
+      </Head>
+      <Metrics plain items={[
+        {label:"在途头程票数",value:transit.length+" 票",sub:"在途 "+transit.reduce((n,x)=>n+x.qty,0)+" 件 · 不含采购工厂待收",data:transit.map(x=>x.qty)},
+        {label:"延误 / 异常票数",value:late.length+" 票",sub:late[0]?late[0].shipment_no+" ("+(late[0].eta_pending?"待确认":late[0].delay_days+"天")+")":"暂无延误",data:filtered.map(x=>x.delay_days)},
+        {label:"最大断货空窗",value:worst?.stockout_gap_days==null?"待确认":worst.stockout_gap_days.toFixed(1)+" 天",sub:worst?worst.sku_code+" · "+worst.shipment_no+"（可售覆盖 "+(worst.cover_days??"—")+" 天）":"当前无可计算样本"},
+        canViewMoney?{label:"待核物流账单数",value:bills.filter(b=>!b.booked_at).length+" 票",sub:"已登记总账单 "+bills.length+" 票",data:bills.map(b=>b.total_amount)}:
+          {label:"待收包裹",value:pendingParcels.length+" 票",sub:"仅授权仓库"}
+      ]}/>
+      <SubTabs active={tab} onChange={setTab} tabs={tabs} ariaLabel="物流履约子页签"/>
       {(aiResult || loadingAi) && (
         <AIPanel title="Agent 07 · 头程物流延误与断货空窗风控" result={aiResult} loading={loadingAi} error={null} />
       )}
@@ -212,40 +179,40 @@ export function LogisticsWorkspace({
         </div>
       )}
 
-      {/* V2.14 §四.2: Compact Offline SVG Chart for Head-Haul ETA vs Stockout Window */}
-      {etaChart.length > 0 && (
-        <Card>
-          <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <div className="text-sm font-semibold text-[#171826]">头程货件履约距到港天数 vs FBA 现货覆盖空窗分布图</div>
-              <div className="text-xs text-[#64748B]">当头程距到港天数超过现货可售天数时产生断货空窗；缺 ETA 标为待确认</div>
-            </div>
-            <Badge tone="rose">红条 = 存在断货空窗或缺失 ETA</Badge>
-          </CardHeader>
-          <CardContent>
-            <HorizontalCompareChart
-              primaryLegend="预计距到仓天数 (days_until_eta)"
-              secondaryLegend="目的仓现货可售天数 (cover_days)"
-              rows={etaChart.map((row) => ({
-                id: row.id,
-                label: `${row.shipment_no} · ${row.sku_code}`,
-                subLabel: `${row.carrier} · ${row.qty} 件 → ${row.warehouse_code}`,
-                primary: row.eta_days !== null && row.eta_days !== undefined ? Math.max(1, row.eta_days) : 18,
-                secondary: row.cover_days ?? 0,
-                unit: " 天",
-                status: row.eta_pending || (row.stockout_gap_days ?? 0) > 0 ? "danger" : "ok",
-                note: row.eta_pending
-                  ? "ETA 待确认"
-                  : (row.stockout_gap_days ?? 0) > 0
-                    ? `预计断货空窗 ${row.stockout_gap_days} 天`
-                    : "预计不断货衔接",
-              }))}
-            />
-          </CardContent>
-        </Card>
-      )}
 
-      {/* Warehouse Actionable Cards (Ensures wh_wang has rich SZ-CN logistics workbench) */}
+      {tab==="overview" && <>
+        <Bars title="头程货件履约与断货空窗" sub="天 · 按在途货件的预计抵达日与现有库存计算" labels={["预计抵达天数","断货空窗"]} alert="存在空窗" red
+          rows={chart.map(d=>({name:d.sku_code?.replace("SKU-","")||d.shipment_no,v:[d.eta_days,d.stockout_gap_days],hint:d.shipment_no+" · "+(d.eta_days==null?"ETA 待确认":"预计 "+d.eta_days+" 天到达 · 空窗 "+(d.stockout_gap_days??"待确认")+" 天")}))}/>
+        <div className="v-filters">
+          <select aria-label="选择单据" value={tab} onChange={e=>setTab(e.target.value)}><option value="overview">全部四段单据</option><option value="plans">发货计划 / 退货包裹</option><option value="tracking">运输货件</option></select>
+          <select aria-label="承运商" value={carrier} onChange={e=>setCarrier(e.target.value)}><option value="">全部承运商</option>{carriers.map(c=><option key={c}>{c}</option>)}</select>
+          <select aria-label="选择物流 SKU" value={sku} onChange={e=>setSku(e.target.value)}><option value="">全部 SKU</option>{Array.from(new Set(shipments.map(x=>x.sku_code))).map(c=><option key={c}>{c}</option>)}</select>
+          <input placeholder="搜索单号 / SKU / 承运商" value={query} onChange={e=>setQuery(e.target.value)}/>
+          <button onClick={()=>{setSku("");setCarrier("");setQuery("")}}>清空筛选</button>
+        </div>
+        {worst?.stockout_gap_days>0&&<Card className="flex flex-wrap items-center justify-between gap-2">
+          <div><b className="text-[15px]">高危断货空窗预警 · {worst.shipment_no} （{worst.sku_code} → {worst.warehouse_code}）</b>
+            <p className="text-xs text-slate-500">延误 {worst.delay_days??"—"} 天，预计 {worst.eta_days??"待确认"} 天到货，空窗 {worst.stockout_gap_days} 天</p></div>
+          <Button onClick={()=>setTab("tracking")}>进入轨迹与异常详情</Button>
+        </Card>}
+      </>}
+      {tab==="rates"&&canViewMoney&&<Card>
+        <CardHeader>运费试算与渠道</CardHeader>
+        <label>试算件数 <input type="number" value={units} min="1" onChange={e=>setUnits(Math.max(1,Math.floor(Number(e.target.value))))}/></label>
+        <p className="my-3 text-slate-500">按同渠道历史报价与件数等比例估算，不含查验等附加费。</p>
+        {bills.map(b=><p key={b.id} className="border-t border-slate-200 py-3">{b.channel_code} · {b.carrier} · 报价 {fmtMoney(b.quote_amount,b.currency)} / {b.qty} 件　<b>{b.qty>0?fmtMoney(units*b.quote_amount/b.qty,b.currency):"待报价"}</b></p>)}
+        {!bills.length&&"暂无历史报价"}
+      </Card>}
+      {tab==="carriers"&&canViewMoney&&<Card><CardHeader>承运商与时效</CardHeader>
+        {carriers.map(c=>{
+          const list=shipments.filter(x=>x.carrier===c);
+          return <p key={c} className="border-t border-slate-200 py-3"><b>{c}</b> · {list.length} 票 · 延误 {list.filter(x=>x.delay_days>0).length} 票 · ETA 待确认 {list.filter(x=>x.eta_pending).length} 票</p>
+        })}
+        {!carriers.length&&"暂无承运记录"}
+      </Card>}
+      {(tab==="plans"||(!canViewMoney&&tab==="overview"))&&(
+
+
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader className="flex items-center justify-between">
@@ -315,9 +282,9 @@ export function LogisticsWorkspace({
           </CardContent>
         </Card>
       </div>
-
+      )}
       {/* Carrier Freight Bills Reconciliation (Strictly hidden when !canViewMoney) */}
-      {canViewMoney && (
+      {canViewMoney && tab==="bills" && (
         <Card>
           <CardHeader className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -385,7 +352,7 @@ export function LogisticsWorkspace({
       )}
 
       {/* Shipments Table */}
-      <Card>
+      {(tab==="tracking"||tab==="overview")&&<Card>
         <CardHeader className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Truck className="h-4 w-4 text-indigo-600" />
@@ -406,7 +373,7 @@ export function LogisticsWorkspace({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {shipments.map((s) => (
+              {(tab==="tracking"?shipments:filtered).map((s) => (
                 <tr key={s.id} className="hover:bg-slate-50/70">
                   <td className="px-4 py-3">
                     <CopyCode text={s.shipment_no} />
@@ -433,7 +400,7 @@ export function LogisticsWorkspace({
             </tbody>
           </table>
         </CardContent>
-      </Card>
+      </Card>}
     </div>
   );
 }

@@ -1,0 +1,145 @@
+.v214 { color:#182440; line-height:1.55; min-width:0 }
+.v214>.bi-head { position:relative; z-index:12 }
+.v214 .bi-actions>button { white-space:nowrap; display:inline-flex; align-items:center; gap:5px }
+.v214 .bi-head .bi-more button { color:#354462; background:transparent; border:0; box-shadow:none }
+.v214 .bi-head .bi-more button:hover { background:#eef1ff }
+.v214>nav,.v214 .v-tabs { display:flex; gap:14px; overflow-x:auto; border-bottom:1px solid #bbc7dfab; margin:4px 0 16px; scrollbar-width:thin }
+.v214>nav>button,.v214 .v-tabs>button { flex:none; height:41px; padding:9px 5px; font-size:13px; line-height:1.45; font-weight:500; color:#364361; border:none; border-bottom:3px solid transparent; background:none }
+.v214>nav>button:is(:hover,[aria-current]),.v214 .v-tabs>button:is(:hover,[aria-current]) { color:#403bbd; border-color:#514dda; font-weight:680 }
+.v214:is(.catalog,.inventory,.finance,.logistics,.rma)>nav { gap:3px }
+.v214>nav>button>span+span { display:none }
+.v214 .v-card { border:1px solid #ffffffec; border-radius:15px; box-shadow:0 5px 24px #25367508; background:#ffffffe6; padding:18px 20px; min-width:0 }
+.v214 .v-card-head { border:0; padding:0; margin-bottom:12px; font-size:15px; color:#172644; line-height:1.5; font-weight:650 }
+.v214 .v-card-head>.text-sm,.v214 .v-card-head>div>.text-sm { font-size:15px; color:#172644; font-weight:650 }
+.v214 .v-card-head .text-xs:not(button):not(.rounded-md) { font-size:12px; color:#60718a; margin-top:3px; font-weight:400 }
+.v214 .v-card-body { padding:0; min-width:0 }
+.v214 table { width:100%; font-size:12px; color:#334561; line-height:1.55; border:1px solid #dfe6f1; border-radius:9px; border-spacing:0; border-collapse:separate; overflow:hidden }
+.v214 table thead { background:#f1f4fa; color:#46577a }
+.v214 th { font-weight:600; padding:11px 10px; white-space:nowrap; text-align:left }
+.v214 td { border-top:1px solid #e7ecf6; padding:11px 10px; vertical-align:middle; overflow-wrap:anywhere }
+.v214 :is(td,th).text-right { text-align:right }
+.v214 tbody tr:nth-child(even):not([class*="bg-indigo"]) { background:#fafbfd }
+.v214 tbody tr:hover { background:#f2f5ff!important }
+.v214 .v-btn { font-weight:550; font-size:13px; line-height:1.4; padding:7px 12px; height:auto; min-height:34px; border-radius:7px; box-shadow:none }
+.v214 .v-btn.bg-indigo-600 { background:#514dda }
+.v214 .v-btn.border-slate-200 { border-color:#cad6ef; color:#344562 }
+.v214 .v-btn:hover { filter:brightness(.96) }
+.v214 table .v-btn { font-size:12px; padding:5px 8px; min-height:30px }
+.v214 :is(input:not([type=checkbox],[type=radio],[type=range]),select,textarea) { background:white; color:#243555; border:1px solid #cad6eb; border-radius:7px; min-height:35px; font-size:12.5px; padding:6px 10px; max-width:100% }
+.v214 :is(input,textarea)::placeholder { color:#617292 }
+.v214 .vzPlain { margin-bottom:14px }
+.v214 .vzPlain .vzKpi { padding:15px 18px; min-height:114px; border-color:#e6eaf5; justify-content:flex-start; gap:5px; background:#fffffff0 }
+.v214 .vzPlain .vzKpi strong { font-size:24px!important }
+.v214 .vzPlain .vzKpi small { font-size:12px; line-height:1.55 }
+.v214 .vzPlain .vzSpark { top:38%; bottom:auto }
+.vzCompare { display:grid; grid-template-columns:minmax(0,1fr) 242px; align-items:center; gap:28px; margin-top:6px }
+.vzCompare .vzLegend { margin:0 0 8px }
+.vzCompare aside { border-left:1px solid #dce4ef; padding:15px 20px; font-size:12px; color:#516484 }
+.vzCompare aside div { display:flex; justify-content:space-between; margin:6px 0; font-size:13px }
+.vzCompare aside strong { color:#cb3152 }
+.vzHint { position:fixed; z-index:200; max-width:236px; white-space:pre-line; pointer-events:none; background:#1e2947f5; color:white; padding:9px 13px; border-radius:8px; box-shadow:0 4px 16px #26334d2b; font:12px/1.7 "Segoe UI","Microsoft YaHei",sans-serif }
+.vzDonut svg { max-height:202px }
+.v214 .vzPlot:has(.vzLegend) { margin:0 }
+.v214>.v-card,.v214>section,.v214>.v-notice,.v214>.vzCard { margin-bottom:16px }
+.v-filters,.v-row { display:flex; align-items:center; flex-wrap:wrap; gap:9px; margin-bottom:14px }
+.v-filters label { display:inline-flex; align-items:center; gap:7px; color:#445674; font-weight:550; font-size:12px }
+.v214 .v-filters select { font-weight:400; min-width:105px }
+.v214 .v-filters button,.v214 .v-button { font-size:13px; line-height:1.4; font-weight:550; padding:7px 12px; min-height:34px; background:#ffffffde; color:#344562; border:1px solid #cad6ef; border-radius:7px }
+.v214 .v-button:hover { border-color:#7676ee }
+.v214 .v-button.active { background:#514dda; color:white; border-color:#514dda }
+.v214 .v-strip { display:flex; gap:8px; flex-wrap:wrap; padding:11px 14px; border-radius:12px; background:#ffffffa8; border:1px solid #fffd; align-items:center; justify-content:space-between; color:#526381; font-size:12px }
+.v214 .v-strip b { color:#192a4b; margin-left:6px; font-size:14px }
+.v214 [role=dialog] { line-height:1.5 }
+.v214>div:has(>table),.v214 .v-card-body:has(>table) { overflow:auto }
+.v214 .v-link { font-size:12px; color:#4744c7; font-weight:550 }
+.v214 .v-link:hover { text-decoration:underline }
+@media(max-width:980px) {
+  .vzCompare { grid-template-columns:minmax(0,1fr); gap:6px }
+  .vzCompare aside { border-left:0; border-top:1px solid #dce4ef }
+}
+@media(max-width:600px) {
+  .v214 .v-card { padding:14px 12px }
+  .v214 .bi-actions>button { font-size:12px; padding-inline:7px }
+  .v214 .vzPlain .vzKpi { padding:12px }
+  .v214 .v-card-head { flex-wrap:wrap; gap:6px }
+  .v214 .vzPlain .vzSpark { margin-top:0 }
+  .v214 .v-card-body:has(table) { overflow-x:auto }
+}
+
+.v214 .v-card-head .v-btn.bg-indigo-600 { color:white }
+.v214 .v-card-head .v-btn { margin:0; font-size:13px; font-weight:550 }
+.v214 .v-card-head { margin-bottom:14px; line-height:1.6 }
+.v214 .v-card-head .text-xs:not(button) { line-height:1.55 }
+.v214 .v-card-head .v-btn+button,.v214 table .v-btn+.v-btn { margin-left:4px }
+.v214 .vzPlain { margin-bottom:18px }
+.v214 .vzPlain .vzKpi { padding-top:16px; padding-bottom:16px }
+.v214 .vzPlain .vzSpark { right:15px; top:33% }
+.v214 .vzCard:has(.vzCompare) .vzTitle { min-height:24px }
+.v214 .vzCard:has(.vzCompare) { margin-bottom:18px }
+.v214 .vzEmpty { display:grid; place-items:center; min-height:156px; color:#64738d }
+.v214 .vzKpi strong { overflow-wrap:normal }
+.v214 .vzPlot svg { font-size:11.5px }
+.v214 .vzPlot:has(.vzLegend) { display:flex; flex-direction:column; flex:1 }
+.v214 .vzPlot>.vzLegend+svg { margin-top:auto }
+.v214 .vzKey span { font-size:12px }
+.v214 .v-strip { min-height:47px }
+.v214.ads>nav { margin-block:18px }
+.v214.ads .v-filters { margin-bottom:18px }
+.v214.ads .v-filters select { min-width:0; height:39px; font-size:13px; padding-inline:10px }
+.v214.ads .v-strip { display:grid; grid-template-columns:repeat(6,1fr); padding-inline:0; gap:0 }
+.v214.ads .v-strip span { text-align:center; border-right:1px solid #d8e1f3; white-space:nowrap }
+.v214.ads .v-strip span:last-child { border:none }
+.v214.ads .v-strip span b { font-size:13px }
+.v214.rma>.bi-head { margin-bottom:16px }
+.v214.rma>.v-strip { min-height:50px; font-size:13px; border-radius:14px }
+.v214.rma>.v-strip b { font-size:16px }
+.v214.rma>nav { margin-top:10px; padding-bottom:8px; margin-bottom:14px; gap:6px }
+.v214.rma>.v-strip button { display:inline-flex; align-items:center; gap:4px }
+.v214.catalog .sku-table { table-layout:fixed; min-width:926px; width:100% }
+.sku-table th:first-child { width:12% }
+.sku-table th:nth-child(2) { width:15% }
+.sku-table th:nth-child(3) { width:15% }
+.sku-table th:nth-child(4) { width:12% }
+.sku-table th:nth-child(5) { width:10% }
+.sku-table th:nth-child(6) { width:12% }
+.sku-table th:nth-child(7) { width:8% }
+.v214 .sku-table :is(th,td) { padding:10px 7px }
+.v214 .sku-table td:nth-child(3) span,.v214 .sku-table td:nth-child(7) span { border:0; font-size:11px; padding:3px 5px; white-space:nowrap }
+.v214 .sku-table td:first-child button { white-space:nowrap }
+.v214 .sku-table td:nth-child(2)>div:first-child { font-weight:600; color:#172644 }
+.v214 .sku-table .v-btn { padding-inline:6px; margin:0; white-space:nowrap }
+.v214 .sku-table progress { appearance:none; height:5px; width:70px; max-width:100%; margin-bottom:3px }
+.sku-table progress::-webkit-progress-bar { background:#edf1fb; border-radius:10px }
+.sku-table progress::-webkit-progress-value { background:#514dda; border-radius:10px }
+.work-groups { display:grid; grid-template-columns:minmax(0,58fr) minmax(0,42fr); gap:8px; margin-bottom:20px }
+.work-groups section { background:#ffffffeb; border-radius:15px; padding:11px 11px 0; min-width:0 }
+.work-groups section:only-child { grid-column:1/-1 }
+.work-groups section>b { font-size:12px; color:#586888 }
+.work-groups .v-tabs { justify-content:space-between; margin:4px 0 0; border:0 }
+.v214.workbench .v-card { padding:18px }
+.v214.workbench .v-card-head { font-size:16px }
+.v214 .v-card-body .v-btn { white-space:normal }
+@media(max-width:1100px) {
+ .v214.ads .v-strip { grid-template-columns:repeat(3,1fr); row-gap:8px }
+ .work-groups { grid-template-columns:minmax(0,1fr) }
+}
+@media(max-width:680px) {
+ .v214.ads .v-strip { grid-template-columns:repeat(2,1fr) }
+ .v214.ads .v-strip span { white-space:normal }
+ .v214 :is(.v-card,.v-card-body,.v-card-head) { overflow-wrap:anywhere; min-width:0 }
+ .v214 .v-card .flex:not(button):not(.v-btn) { flex-wrap:wrap }
+ .v214 .v-card :is(.flex,.grid)>* { max-width:100%; min-width:0 }
+ .v214 .v-card .overflow-x-auto>table { min-width:680px }
+ .v214 .v-card-body .v-btn { white-space:nowrap }
+ .v214 .v-strip { gap:6px 12px }
+ .v214 .v-card { overflow-x:auto }
+ .v214 .vzPlain .vzKpi strong { font-size:19px!important }
+}
+
+.v214 [data-badge] { border:0; font-weight:600; border-radius:5px; padding:3px 7px; line-height:1.4 }
+.v214 [data-badge=emerald] { color:#087965; background:#e2f6ed }
+.v214 [data-badge=amber] { color:#ac540a; background:#fff3df }
+.v214 [data-badge=rose] { color:#c33253; background:#ffebef }
+.v214 :is([data-badge=sky],[data-badge=indigo]) { color:#5049cf; background:#eeeeff }
+.v214 .sku-table th { padding-block:9px }
+.v214 .sku-table td:first-child button { font-weight:650; color:#243755 }

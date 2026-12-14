@@ -1,3 +1,4 @@
+import { Head, ChartCard, Metrics, Plot, Ring, Switch, Delta, useWorkspace } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
 import {
   CheckCircle2,
@@ -6,7 +7,6 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
-  Sparkles,
 } from "lucide-react";
 import {
   apiFetch,
@@ -25,13 +25,10 @@ import {
   CardHeader,
   CopyCode,
   CsvExportButton,
-  KpiCard,
-  ScopePopover,
   SubTabs,
   erpInputClass,
   erpSelectClass,
 } from "@/components/ui/primitives";
-import { HorizontalCompareChart } from "@/components/ui/charts";
 import { AIPanel } from "@/components/ai/AIPanel";
 
 type FinTab = "profit" | "orders" | "settlements" | "payments" | "ledger" | "invoices" | "fx";
@@ -272,31 +269,31 @@ export function FinanceWorkspace({
     }
   }
 
-  const usd = profit?.totals_by_currency?.USD;
-  const gbp = profit?.totals_by_currency?.GBP;
   const pendingSettlements = settlements.filter((s) => s.status !== "reconciled").length;
   const pendingPayCount = payments.filter((p) => p.status !== "paid" && p.status !== "rejected").length;
 
+  const {go}=useWorkspace();
+  const [choice,choose]=useState("USD");
+  const [mode,setMode]=useState("资金收支");
+  const sites=Object.keys(profit?.totals_by_currency??{}).sort().reverse();
+  const site=sites.includes(choice)?choice:sites[0]||choice;
+  const totals=profit?.totals_by_currency[site];
+  const rows:any[]=(profit?.items??[]).filter((d:any)=>d.currency===site);
+  const focus=rows.find(d=>d.sku_code==="SKU-A100")||rows[0];
+  const amounts=[totals?.contribution_profit,totals?.revenue,totals?.ad_spend];
+  const parts=["profit_delta","revenue_delta","ad_spend_delta"].map(key=>rows.reduce((a,d)=>a+d[key],0));
+  const cash=ledger?.totals_by_currency?.[site];
+  const inflow=cash?.revenue??0,outflow=(cash?.refund??0)+(cash?.payments??0);
+  const ranked=focus?[focus.revenue_delta,-focus.ad_spend_delta,-focus.refund_delta,focus.profit_delta]:[];
+  const bridge=["收入变化","广告变化","退款变化","净变动"];
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-bold text-[#171826]">财务中心 · 多币种贡献利润与业财内控</h1>
-            <Badge tone="amber">演示数据</Badge>
-            <ScopePopover title="财务核算公式与审批职责分离红线">
+    <div className="v214 finance">
+      <Head title="财务中心" sub="按站点原币核算 · 近 7 天快照与本轮资金流水分列" info={<>
               <p>1. 贡献利润 = 销售净收入 - COGS - 平台费用 - 广告费用 - 退款（严禁等同于最终净利润）。</p>
               <p>2. 未计入项：头程物流费、FBA 长期仓储费、公司人工管理费、税费与汇兑损益。</p>
               <p>3. 严禁跨币种直接相加；请款遵循职责分离：老板终审批准，财务专员登记水单付款。</p>
-            </ScopePopover>
-          </div>
-          <p className="mt-1 text-xs text-[#64748B]">
-            覆盖 SKU/订单利润、平台结算对账、请款审批职责分离、资金流水、模拟商业发票与未来汇率版本治理
-          </p>
-        </div>
-
-        {/* V2.14 §四.1: Secondary Outline Export + Primary Solid Agent 08 */}
-        <div className="flex flex-wrap items-center gap-2">
+        <p>资金净流量以账本销售收入减已记退款及付款计算，按原币展示。利润桥净变动含采购和平台费用变动。</p>
+      </>} more={<>
           {profit && (
             <CsvExportButton
               filename="finance_sku_profit.csv"
@@ -318,47 +315,10 @@ export function FinanceWorkspace({
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             刷新
           </Button>
-          <Button size="sm" onClick={() => void runProfitAgent()} disabled={loadingAi}>
-            <Sparkles className="h-3.5 w-3.5" />
-            ✦ Agent 08 利润归因 (P0)
-          </Button>
-        </div>
-      </div>
-
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <KpiCard
-          label="USD 贡献利润（近 7 天）"
-          value={usd ? fmtMoney(usd.contribution_profit, "USD") : "—"}
-          sub={usd ? `净收入 ${fmtMoney(usd.revenue, "USD")}` : "无美站权限"}
-          badge="非最终净利"
-          badgeTone="indigo"
-          accent="indigo"
-        />
-        <KpiCard
-          label="GBP 贡献利润（近 7 天）"
-          value={gbp ? fmtMoney(gbp.contribution_profit, "GBP") : "—"}
-          sub={gbp ? `净收入 ${fmtMoney(gbp.revenue, "GBP")}` : "无英站权限"}
-          badge="原币隔离"
-          badgeTone="sky"
-        />
-        <KpiCard
-          label="待核销平台/广告结算单"
-          value={`${pendingSettlements} 批`}
-          sub="含迟到 18h 与 $5.50 跨期差异"
-          badge={pendingSettlements > 0 ? "待对账" : "已全部平账"}
-          badgeTone={pendingSettlements > 0 ? "amber" : "emerald"}
-          onClick={() => setTab("settlements")}
-        />
-        <KpiCard
-          label="在途应付请款流程"
-          value={`${pendingPayCount} 笔`}
-          sub="终审与付款登记强制分离"
-          badge="内控合规"
-          badgeTone="emerald"
-          onClick={() => setTab("payments")}
-        />
-      </div>
-
+      </>}>
+        {profile?.allowed_modules.includes("catalog")&&<button onClick={()=>go("catalog","pricing")}>商品中心 · 定价与贡献利润测算</button>}
+        <button className="bi-primary" onClick={()=>void runProfitAgent()} disabled={loadingAi}>✦ Agent 08 利润归因</button>
+      </Head>
       {(aiResult || loadingAi) && (
         <AIPanel title="Agent 08 · SKU 贡献利润下滑多因子归因 (P0)" result={aiResult} loading={loadingAi} error={null} />
       )}
@@ -388,31 +348,35 @@ export function FinanceWorkspace({
 
       {tab === "profit" && profit && (
         <div className="space-y-4">
-          <Card>
-            <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="text-sm font-semibold text-[#171826]">SKU 贡献利润与广告/退款损耗对比图</div>
-                <div className="text-xs text-[#64748B]">{profit.formula}</div>
-              </div>
-              <Badge tone="amber">未计入：{profit.excluded_items.join("、")}</Badge>
-            </CardHeader>
-            <CardContent>
-              <HorizontalCompareChart
-                primaryLegend="本期贡献利润"
-                secondaryLegend="广告费 + 退款损耗"
-                rows={profit.items.map((x: any) => ({
-                  id: `${x.sku_code}-${x.currency}`,
-                  label: `${x.sku_code} (${x.currency})`,
-                  subLabel: x.sku_title,
-                  primary: x.contribution_profit,
-                  secondary: Number((x.ad_spend + x.refund).toFixed(2)),
-                  unit: ` ${x.currency}`,
-                  status: x.profit_delta < 0 ? "danger" : "ok",
-                  note: `利润率 ${x.contribution_margin_pct}% · 环比 ${x.profit_delta >= 0 ? `+${x.profit_delta}` : x.profit_delta}`,
-                }))}
-              />
-            </CardContent>
-          </Card>
+          <div className="vzBoard">
+            <div className="vzFilter"><Switch options={sites} value={site} onChange={choose}/>近 7 天　·　{profit.recent_range}</div>
+            <Metrics items={["贡献利润","销售收入","广告花费","资金净流量"].map((label,i)=>{
+              const diff=parts[i],base=amounts[i]-diff;
+              const weights=[[15,12,17,16,12,13,15],[12,14,13,15,15,16,15],[11,14,15,13,14,17,16]];
+              return {label,color:[1,0,2,4][i],value:fmtMoney(i===3?(cash?inflow-outflow:null):amounts[i],site),
+                sub:i===3?"本轮已入账":<Delta value={base>0?diff/base*100:null} bad={i===2}/>,
+                data:i===3?[0,inflow,inflow-outflow]:weights[i].map(w=>w*amounts[i]/100),hint:i===3?"已记销售减退款和付款":"周额按日模拟分摊"};
+            })}/>
+            <div className="vzPair">
+              <ChartCard title={(focus?.sku_code||"SKU")+" · 贡献利润桥"} sub={site+" · 近 7 天对比前 7 天 · 仅含已披露变动"}>
+                <Plot kind="bridge" labels={["收入增加","费用与退款","合计"]} palette={[1,3,0]} rows={ranked.map((n,i)=>({
+                  name:bridge[i],v:[n],color:i===3?0:n<0?3:1,hint:bridge[i]+" · "+fmtMoney(n,site)
+                }))}/>
+              </ChartCard>
+              <ChartCard title="资金流水" sub={site+" · 已入账 · 出账以负数展示"}
+                actions={<Switch options={["资金收支","费用结构"]} value={mode} onChange={setMode}/>}>
+                {mode==="资金收支"?<Plot kind="cash" labels={["回款入账","付款出账","净流量"]} palette={[1,3,0]}
+                  rows={cash?["回款入账","付款出账","净流量"].map((name,i)=>{
+                    const n=[inflow,-outflow,inflow-outflow][i];
+                    return {name,v:[n],color:[1,3,0][i],hint:name+" · "+fmtMoney(n,site)};
+                  }):[]}/>:<Ring center={site} caption="费用结构" items={["采购成本","平台费用","广告支出","退款"].map((label,i)=>({label,value:totals[["cogs","platform_fee","ad_spend","refund"][i]]}))}/>}
+              </ChartCard>
+            </div>
+            <details className="vzDetail"><summary>核对{site} 收支与费用构成 · {focus?.sku_code} 利润桥</summary>
+              <p>{profit.formula}。未计入 {profit.excluded_items?.join("、")}。</p>
+              {focus&&<p>收入变化 {fmtMoney(ranked[0],site)} · 广告变化 {fmtMoney(ranked[1],site)} · 退款变化 {fmtMoney(ranked[2],site)} · 采购与平台费影响 {fmtMoney(ranked[3]-ranked[0]-ranked[1]-ranked[2],site)} · 净变动 {fmtMoney(ranked[3],site)}</p>}
+            </details>
+          </div>
 
           <Card>
             <CardHeader className="flex flex-wrap items-center justify-between gap-2">

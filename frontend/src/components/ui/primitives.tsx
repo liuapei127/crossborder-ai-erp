@@ -6,18 +6,18 @@ import { exportCsv } from "@/lib/api";
 export function Card({ className, ...props }: HTMLAttributes<HTMLDivElement>) {
   return (
     <div
-      className={cn("rounded-xl border border-[#E7E9F1] bg-white shadow-[0_1px_2px_rgba(23,24,38,0.04)]", className)}
+      className={cn("v-card rounded-xl border border-[#E7E9F1] bg-white shadow-[0_1px_2px_rgba(23,24,38,0.04)]", className)}
       {...props}
     />
   );
 }
 
 export function CardHeader({ className, ...props }: HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn("border-b border-slate-100 px-5 py-3.5", className)} {...props} />;
+  return <div className={cn("v-card-head border-b border-slate-100 px-5 py-3.5", className)} {...props} />;
 }
 
 export function CardContent({ className, ...props }: HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn("p-5", className)} {...props} />;
+  return <div className={cn("v-card-body p-5", className)} {...props} />;
 }
 
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -47,7 +47,7 @@ export function Button({
     <button
       type={type}
       className={cn(
-        "inline-flex items-center justify-center gap-1.5 rounded-lg font-medium transition duration-150 focus-visible:ring-2 focus-visible:ring-indigo-500/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer",
+        "v-btn inline-flex items-center justify-center gap-1.5 rounded-lg font-medium transition duration-150 focus-visible:ring-2 focus-visible:ring-indigo-500/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer",
         styles[variant],
         sizes[size],
         className,
@@ -77,7 +77,7 @@ export function Badge({
     sky: "bg-sky-50 text-sky-700 border-sky-200",
   };
   return (
-    <span
+    <span data-badge={tone}
       className={cn(
         "inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium",
         map[tone],

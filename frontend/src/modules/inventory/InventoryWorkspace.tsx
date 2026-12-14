@@ -1,3 +1,4 @@
+import { Head, actor, Metrics, ChartCard, Plot } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
 import {
   CheckCircle2,
@@ -8,7 +9,6 @@ import {
   QrCode,
   RefreshCw,
   Send,
-  Sparkles,
 } from "lucide-react";
 import {
   apiFetch,
@@ -26,8 +26,6 @@ import {
   CardHeader,
   CopyCode,
   CsvExportButton,
-  KpiCard,
-  ScopePopover,
   SubTabs,
   erpInputClass,
   erpSelectClass,
@@ -99,6 +97,9 @@ export function InventoryWorkspace({
   const [receivePlanModal, setReceivePlanModal] = useState<any | null>(null);
   const [planRecForm, setPlanRecForm] = useState({ sku_id: "", receive_qty: "5", request_key: "" });
 
+  const [countWarehouse, setCountWarehouse] = useState<string | null>(null);
+  const [creatingCount, setCreatingCount] = useState(false);
+  const [countError, setCountError] = useState("");
   const [countingSnap, setCountingSnap] = useState<any | null>(null);
   const [countValues, setCountValues] = useState<Record<string, string>>({});
 
@@ -136,6 +137,15 @@ export function InventoryWorkspace({
 
   useEffect(() => {
     if (!deepLink || deepLink.module !== "inventory") return;
+    if(deepLink.tab==="balances" && deepLink.refId) setFilters(["",deepLink.refId,"",""]);
+    if((deepLink.tab==="plan" || deepLink.tab==="plan-uk") && canPlan){
+      setTab("transfers");
+      const uk = deepLink.tab==="plan-uk";
+      setPlanForm(f=>({...f, sku_id:deepLink.refId || f.sku_id,
+        to_warehouse_id:uk?"wh-fba-uk":"wh-fba-us", store_id:uk?"store-amz-uk":"store-amz-us",
+        channel_code:uk?"SEA-UK":"SEA-US"}));
+      setNewPlanOpen(true);
+    }
     if (deepLink.refId?.startsWith("RMA-")) {
       setTab("qc");
     } else if (deepLink.refId?.startsWith("TRF-")) {
@@ -318,8 +328,15 @@ export function InventoryWorkspace({
     }
   }
 
+  function openStocktake() {
+    setCountError("");
+    setCountWarehouse(warehouses.find(w=>w.code===filters[0])?.id ?? (warehouses.length===1?warehouses[0].id:""));
+  }
+
   async function handleCreateStocktake() {
-    const whId = warehouses[0]?.id || "wh-sz-cn";
+    const whId = countWarehouse;
+    if (!whId || creatingCount || !canStock) return;
+    setCreatingCount(true);
     setErr(null);
     setNotice(null);
     try {
@@ -327,10 +344,14 @@ export function InventoryWorkspace({
         method: "POST",
         body: JSON.stringify({ warehouse_id: whId, note: "仓库周期实物盲盘" }),
       });
+      setCountWarehouse(null);
+      setTab("stocktakes");
       setNotice(`已生成独立库存盘点快照 ${res.stocktake_no}`);
       await loadAll();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      setCountError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCreatingCount(false);
     }
   }
 
@@ -367,35 +388,98 @@ export function InventoryWorkspace({
     }
   }
 
-  const totalAvail = balances.reduce((s, b) => s + Number(b.available || 0), 0);
-  const totalReserved = balances.reduce((s, b) => s + Number(b.reserved || 0), 0);
-  const totalHoldDamaged = balances.reduce((s, b) => s + Number(b.inspection_hold || 0) + Number(b.damaged || 0), 0);
-  const aged90Count = balances.filter((b) => (b.avg_age_days || 0) >= 90).length;
   const qcPendingTotal = qcData.pending_pos.length + qcData.pending_returns.length + qcData.holds.length;
 
+  const [filters,setFilters]=useState(["","","",""]);
+  const fba=(b:any)=>b.stock_pool==="B_FBA";
+  const market=(b:any)=>fba(b)?b.warehouse_code.split("-")[1]:"CN";
+  const low=(b:any)=>fba(b)&&b.cover_days!=null&&b.cover_days<7;
+  const choices=[warehouses.map(w=>w.code),Array.from(new Set(balances.map(b=>b.sku_code))),Array.from(new Set(balances.map(market))),["缺货风险","高库龄","待检","次品隔离","正常","暂无现存"]];
+  const visible=balances.filter(b=>{
+    const risks=[low(b),b.avg_age_days>=90,b.inspection_hold>0,b.damaged>0];
+    const states=[...risks,!risks.some(Boolean)&&b.on_hand>0,b.on_hand===0];
+    return (!filters[0]||filters[0]===b.warehouse_code)&&(!filters[1]||filters[1]===b.sku_code)
+      &&(!filters[2]||filters[2]===market(b))&&(!filters[3]||states[choices[3].indexOf(filters[3])]);
+  });
+  const groups=Array.from(new Set(visible.map(b=>b.sku_code))).sort().map(code=>{
+    const rows=visible.filter(b=>b.sku_code===code);
+    return {name:code.replace("SKU-",""),v:rows.reduce((acc:number[],b)=>[
+      acc[0]+(fba(b)?0:b.available),acc[1]+(fba(b)?b.available:0),acc[2]+b.reserved,
+      acc[3]+b.inbound,acc[4]+b.damaged+b.inspection_hold,Math.max(acc[5],Number(low(b)))],[0,0,0,0,0,0])};
+  });
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-bold text-[#171826]">库存仓储工作台（7 页签全流程实物治理）</h1>
-            <Badge tone="amber">演示数据</Badge>
-            <ScopePopover title="统一库存五口径与幂等事务规范">
+    <div className="v214 inventory">
+      <Head title="库存仓储" sub={"分仓核算 · 本地演示账本 · "+actor(profile)} info={<>
               <p>1. 全局唯一可用库存公式：`available = on_hand - reserved - damaged - inspection_hold`。</p>
               <p>2. 严禁直接修改余额表，一切出入库、退货质检、调拨锁库与盘点差异均生成带 `request_key` 的不可删流水。</p>
               <p>3. 仓库岗位 (`wh_wang`) 严格隔离成本与销售金额，仅展示授权仓 (`SZ-CN`) 纯实物数量。</p>
-            </ScopePopover>
-          </div>
-          <p className="mt-1 text-xs text-[#64748B]">
-            支持收货清点、良品/次品/待检质检隔离、复检放行、扫码出库、FBA 锁库发运及独立快照盘点
-          </p>
-        </div>
+      </>}>
+        <button className="bi-ai" onClick={()=>void runInvAgent()} disabled={loadingAi}>✦ 库存健康</button>
+        {canStock&&<button onClick={openStocktake}>新建盘点</button>}
+        {canPlan&&<button className="bi-primary" onClick={()=>setNewPlanOpen(true)}>新建调拨计划</button>}
+      </Head>
+      {(aiResult || loadingAi) && (
+        <AIPanel title="Agent 06 · 库存断货与滞销双向健康扫描" result={aiResult} loading={loadingAi} error={null} />
+      )}
 
-        <div className="flex flex-wrap items-center gap-2">
+      <SubTabs
+        active={tab}
+        onChange={setTab}
+        ariaLabel="库存仓储 7 页签"
+        tabs={[
+          { key: "balances", label: "分仓库存余额", badge: balances.length },
+          { key: "age", label: "批次与库龄" },
+          { key: "qc", label: "出入库与质检", badge: qcPendingTotal || undefined, alert: qcPendingTotal > 0 },
+          { key: "transfers", label: "调拨与发仓", badge: plans.length },
+          { key: "stocktakes", label: "盘点与差异调整", badge: stocktakes.length },
+          { key: "txns", label: "库存事务流水", badge: txns.length },
+          { key: "warehouses", label: "仓库主档", badge: warehouses.length },
+        ]}
+      />
+
+      {err && <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">{err}</div>}
+      {notice && (
+        <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <span>{notice}</span>
+        </div>
+      )}
+
+      {tab === "balances" && (
+        <>
+          <div className="v-filters" style={{marginBottom:18}}>
+            {["全部仓库","全部 SKU","全部站点","全部风险"].map((name,i)=>
+              <select key={name} value={filters[i]} aria-label={name} onChange={e=>setFilters(filters.map((v,j)=>j===i?e.target.value:v))}>
+                <option value="">{name}</option>{choices[i].map(v=><option key={v}>{v}</option>)}
+              </select>)}
+            <button onClick={()=>setFilters(["","","",""])}>清空筛选</button>
+          </div>
+          <div className="vzBoard">
+            <Metrics items={["本地可用 A","FBA 可售 B","在途库存","低于安全线"].map((label,i)=>{
+              const data=groups.map(g=>g.v[[0,1,3,5][i]]);
+              return {label,data,color:[1,0,2,3][i],value:data.reduce((a,b)=>a+b,0)+(i===3?" 款":" 件"),sub:i===3?"FBA 覆盖 < 7 天":"按 SKU 分布"};
+            })}/>
+            <div className="vzPair half">
+              <ChartCard title="SKU 可售天数" sub="FBA · 天 · 平方根刻度兼顾缺货与高库存">
+                <Plot kind="doc" unit="天" labels={["正常","不足 7 天","7 天警戒线"]} palette={[0,3,3]}
+                  rows={visible.filter(fba).map(b=>({name:b.sku_code.replace("SKU-",""),v:[b.cover_days],color:low(b)?3:0,hint:b.sku_code+" · "+(b.cover_days??"暂无销量")+" 天"}))}/>
+              </ChartCard>
+              <ChartCard title="分仓库存结构" sub="件 · 按 SKU 汇总授权仓，含在途">
+                <Plot kind="stack" unit=" 件" labels={["本地 A","FBA B","锁定","在途","次品 / 待检"]} palette={[1,0,2,4,3]} rows={groups.map(g=>({...g,v:g.v.slice(0,5)}))}/>
+              </ChartCard>
+            </div>
+            <details className="vzDetail"><summary>核对分仓汇总 · 本地 A 含国内中转仓</summary>
+              {groups.map(g=><p key={g.name}>{g.name} · 本地 {g.v[0]} 件 · FBA {g.v[1]} 件 · 锁定 {g.v[2]} 件 · 在途 {g.v[3]} 件 · 隔离 {g.v[4]} 件</p>)}
+            </details>
+          </div>
+          <Card>
+          <CardHeader className="flex items-center justify-between">
+            <span className="text-sm font-semibold text-[#171826]">分仓五口径库存余额表</span>
+              <div className="flex flex-wrap gap-2">
           <CsvExportButton
             filename="inventory_balances.csv"
             headers={["SKU", "仓库", "现存on_hand", "锁定reserved", "待检hold", "次品damaged", "在途inbound", "可用available", "库龄(天)"]}
-            rows={balances.map((b) => [
+            rows={visible.map((b) => [
               b.sku_code,
               b.warehouse_code,
               b.on_hand,
@@ -425,69 +509,11 @@ export function InventoryWorkspace({
               扫码出库
             </Button>
           )}
-          <Button size="sm" onClick={() => void runInvAgent()} disabled={loadingAi}>
-            <Sparkles className="h-3.5 w-3.5" />
-            运行 Agent 06 · 库存健康扫描 (P0)
-          </Button>
-        </div>
-      </div>
-
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <KpiCard label="授权仓总可用库存 (available)" value={`${totalAvail} 件`} sub={`覆盖 ${warehouses.length} 个授权仓库`} badge="五口径实时" badgeTone="indigo" />
-        <KpiCard label="调拨/待发锁定 (reserved)" value={`${totalReserved} 件`} sub="锁库即扣减可用，发运自动释放" badge="锁库保护" badgeTone="sky" />
-        <KpiCard
-          label="待检与次品隔离池"
-          value={`${totalHoldDamaged} 件`}
-          sub={`待作业收货/质检任务：${qcPendingTotal} 项`}
-          badge={qcPendingTotal > 0 ? "待质检作业" : "已清零"}
-          badgeTone={qcPendingTotal > 0 ? "amber" : "emerald"}
-          accent={qcPendingTotal > 0 ? "amber" : "default"}
-          onClick={() => setTab("qc")}
-        />
-        <KpiCard
-          label="90 天+ 滞销高库龄批次"
-          value={`${aged90Count} 项`}
-          sub="建议联动促销清仓避免长期仓储费"
-          badge={aged90Count > 0 ? "高库龄预警" : "周转健康"}
-          badgeTone={aged90Count > 0 ? "rose" : "emerald"}
-        />
-      </div>
-
-      {(aiResult || loadingAi) && (
-        <AIPanel title="Agent 06 · 库存断货与滞销双向健康扫描" result={aiResult} loading={loadingAi} error={null} />
-      )}
-
-      <SubTabs
-        active={tab}
-        onChange={setTab}
-        ariaLabel="库存仓储 7 页签"
-        tabs={[
-          { key: "balances", label: "分仓库存余额", badge: balances.length },
-          { key: "age", label: "批次与库龄" },
-          { key: "qc", label: "出入库与质检", badge: qcPendingTotal || undefined, alert: qcPendingTotal > 0 },
-          { key: "transfers", label: "调拨与发仓", badge: plans.length },
-          { key: "stocktakes", label: "盘点与差异调整", badge: stocktakes.length },
-          { key: "txns", label: "库存事务流水", badge: txns.length },
-          { key: "warehouses", label: "仓库主档", badge: warehouses.length },
-        ]}
-      />
-
-      {err && <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">{err}</div>}
-      {notice && (
-        <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
-          <CheckCircle2 className="h-4 w-4 shrink-0" />
-          <span>{notice}</span>
-        </div>
-      )}
-
-      {tab === "balances" && (
-        <Card>
-          <CardHeader className="flex items-center justify-between">
-            <span className="text-sm font-semibold text-[#171826]">分仓五口径库存余额表</span>
             <Button size="sm" variant="outline" onClick={() => void loadAll()} disabled={loading}>
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
               刷新
             </Button>
+              </div>
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
             <table className="w-full min-w-[780px] text-left text-xs">
@@ -505,7 +531,7 @@ export function InventoryWorkspace({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {balances.map((b) => (
+                {visible.map((b) => (
                   <tr key={b.id} className="hover:bg-slate-50/70">
                     <td className="px-4 py-3">
                       <CopyCode text={b.sku_code} />
@@ -532,7 +558,8 @@ export function InventoryWorkspace({
               </tbody>
             </table>
           </CardContent>
-        </Card>
+          </Card>
+        </>
       )}
 
       {tab === "age" && (
@@ -820,15 +847,15 @@ export function InventoryWorkspace({
               <div className="text-xs text-[#64748B]">冻结账面快照 → 录入实盘数 → 差异自动生成 adjustment 流水</div>
             </div>
             {canStock && (
-              <Button size="sm" onClick={() => void handleCreateStocktake()}>
+              <Button size="sm" onClick={openStocktake}>
                 <Plus className="h-3.5 w-3.5" />
-                新建当前仓盘点快照
+                新建盘点快照
               </Button>
             )}
           </CardHeader>
           <CardContent className="space-y-3 text-xs">
             {stocktakes.length === 0 ? (
-              <div className="py-8 text-center text-[#64748B]">暂无盘点快照，点击右上角「新建当前仓盘点快照」开始盲盘</div>
+              <div className="py-8 text-center text-[#64748B]">暂无盘点快照，点击右上角「新建盘点快照」开始盲盘</div>
             ) : (
               stocktakes.map((s) => (
                 <div key={s.id} className="rounded-xl border border-slate-200 p-4">
@@ -1132,6 +1159,20 @@ export function InventoryWorkspace({
         </AccessibleModal>
       )}
 
+      {countWarehouse !== null && canStock && (
+        <AccessibleModal title="新建盘点" onClose={()=>{if(!creatingCount)setCountWarehouse(null)}} maxWidth="max-w-md">
+          <label>盘点仓库
+            <select className={erpSelectClass} value={countWarehouse} disabled={creatingCount}
+              onChange={e=>setCountWarehouse(e.target.value)}>
+              <option value="">请选择仓库</option>
+              {warehouses.map(w=><option key={w.id} value={w.id}>{w.code} · {w.name}</option>)}
+            </select>
+          </label>
+          <p className="my-4 text-sm">创建当前库存快照。录入实盘数量并审批过账后才调整库存。</p>
+          {countError && <p role="alert">{countError}</p>}
+          <Button disabled={!countWarehouse || creatingCount} onClick={()=>void handleCreateStocktake()}>生成盘点快照</Button>
+        </AccessibleModal>
+      )}
       {scanOpen && (
         <AccessibleModal title="PDA 扫码快捷出库" onClose={() => setScanOpen(false)} maxWidth="max-w-md">
           <div className="space-y-3 text-xs">
@@ -1209,6 +1250,7 @@ export function InventoryWorkspace({
                     setPlanForm({
                       ...planForm,
                       to_warehouse_id: e.target.value,
+                      channel_code: e.target.value === "wh-fba-uk" ? "SEA-UK" : "SEA-US",
                       store_id: e.target.value === "wh-fba-uk" ? "store-amz-uk" : "store-amz-us",
                     })
                   }

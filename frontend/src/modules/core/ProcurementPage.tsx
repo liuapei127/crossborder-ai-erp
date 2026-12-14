@@ -1,9 +1,10 @@
+import { Head, useWorkspace } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ClipboardList, Layers, PackageSearch, RefreshCw, CheckCircle2 } from "lucide-react";
+import { CheckCircle2 } from "lucide-react";
 import { apiFetch, getCurrentDemoUser, runAIScenario, type AIScenarioResponse, type AIActionDraft,
   type DemoUser, type ProcurementMeta, type PurchaseOrder, type ReplenishmentRecommendationItem,
   type ReplenishmentScanResp, type ReplenishmentPlanItem } from "@/lib/api";
-import { Badge, Button } from "@/components/ui/primitives";
+import { Button } from "@/components/ui/primitives";
 import { AIPanel } from "@/components/ai/AIPanel";
 import { ReplenishmentTab, type ScanParams } from "./procurement/ReplenishmentTab";
 import { PurchaseOrdersTab } from "./procurement/PurchaseOrdersTab";
@@ -118,18 +119,23 @@ function ProcurementWorkspace({ highlightRef }: { highlightRef?: string | null }
     setReason({ title: `${labels[action]} · ${po.po_no}`, path: `/api/procurement/purchase-orders/${po.id}/${action}`,
       description: action === "close-remaining" ? "结案后剩余未收量将不再计入待到货供给，并保留已有收货记录。" : "请记录业务原因，单据与历史操作将继续保留。" });
   }
-  const tabs = [
-    { title: "智能补货建议", icon: PackageSearch, count: scan?.summary.p0_count ?? 0, hint: "P0" },
-    { title: "采购单与质检收货", icon: ClipboardList, count: orders.length, hint: "" },
-    { title: "待审批草稿与供应商", icon: Layers, count: drafts.filter(d => d.status === "pending_approval").length, hint: "待审" },
-  ];
-  return <div className="min-w-0 space-y-5">
-    <header className="flex flex-wrap items-center justify-between gap-3"><div><div className="flex items-center gap-2"><h1 className="text-xl font-bold tracking-tight text-slate-900">采购补货工作台</h1><Badge tone="amber">演示数据</Badge></div><p className="mt-1.5 text-xs text-slate-500">从库存缺口到采购审批、质检入库，串联每一笔业务与决策依据。</p></div><Button variant="outline" onClick={() => refresh()} disabled={loading || busy}><RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />刷新全部数据</Button></header>
-    <nav aria-label="采购工作台" className="flex gap-1 overflow-x-auto border-b border-slate-200">{tabs.map((t, i) => <button key={t.title} aria-current={tab === i ? "page" : undefined} onClick={() => setTab(i)} className={`flex shrink-0 cursor-pointer items-center gap-2 border-b-2 px-4 py-3 text-sm font-medium transition ${tab === i ? "border-indigo-600 text-indigo-700" : "border-transparent text-slate-500 hover:text-slate-900"}`}><t.icon className="h-4 w-4" />{t.title}<span className={`rounded px-1.5 py-0.5 text-[10px] ${i === 0 && t.count ? "bg-rose-50 text-rose-600" : "bg-slate-100 text-slate-500"}`}>{t.hint} {t.count}</span></button>)}</nav>
+  const {go,user}=useWorkspace();
+  const [sku,pick]=useState(highlightRef||"SKU-A100");
+  const current=scan?.items.find(x=>x.sku_code===sku)??scan?.items[0];
+  return <div className="v214 procurement">
+    <Head title="采购供应链 & 智能补货" sub="从补货依据到送货批次、入库与付款 · 本地演示"
+      info="按海外可售天数和采购交期比较。试算另扣除有效在途与未收订单，并计入头程天数。"
+      more={<><button onClick={()=>refresh()} disabled={loading||busy}>刷新全部数据</button>
+        {canManage&&<button onClick={()=>setEditor({})}>新建采购单</button>}</>}>
+      {canManage && user?.allowed_modules.includes("inventory") && <button className="bi-primary" disabled={!current} onClick={()=>go("inventory",current?.currency==="GBP"?"plan-uk":"plan",current?.sku_id)}>提交 FBA 计划</button>}
+      <button className="bi-ai" disabled={!current||aiBusy} onClick={()=>{setTab(0);void runAI(current)}}>✦ Agent 12 补货诊断</button>
+    </Head>
+    <nav aria-label="采购工作台">{[0,2,1].map(i=><button key={i} aria-current={tab===i?"page":undefined} onClick={()=>setTab(i)}>
+      {["补货工作台","采购订单 · "+orders.length,"草稿与审批"][i]}</button>)}</nav>
     {error && <ErrorBox>{error}</ErrorBox>}
     {notice && <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-800"><span className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 shrink-0" />{notice.text}</span>{notice.poId && <Button variant="ghost" size="sm" onClick={() => setTraceId(notice.poId!)}>查看采购单追溯 →</Button>}</div>}
     {loading && <div aria-live="polite" className="text-xs text-slate-400">正在刷新当前账号可见数据与操作权限…</div>}
-    {tab === 0 && <ReplenishmentTab meta={meta} scan={scan} recommendations={recommendations} params={params} setParams={setParams} loading={loading || busy} canManage={canManage} canGenerate={canGenerate} aiBusy={aiBusy} highlightSku={highlightRef}
+    {tab === 0 && <ReplenishmentTab meta={meta} scan={scan} recommendations={recommendations} params={params} setParams={setParams} loading={loading || busy} canManage={canManage} canGenerate={canGenerate} aiBusy={aiBusy} highlightSku={sku} onPick={pick}
       onRefresh={() => setApplied({ ...params })} onGenerate={generate} onAI={runAI} onManual={(plan, rec) => setEditor({ plan, recommendationId: rec?.id })}
       onDismiss={rec => setReason({ title: `忽略补货建议 · ${rec.rec_no}`, path: `/api/procurement/replenishment/recommendations/${rec.id}/dismiss`, description: "忽略后补货单将归档，保留当时的计算依据和处理原因。" })} onOpenPO={setTraceId} />}
     {tab === 1 && <PurchaseOrdersTab orders={orders} canManage={canManage} canApprove={["admin", "approver"].includes(role)} canReceive={canReceive} busy={busy || loading}

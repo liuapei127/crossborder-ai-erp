@@ -6,17 +6,131 @@ from __future__ import annotations
 - ReturnOrder 退货单与 Refund 退款记录
 """
 
+from collections import Counter
 from datetime import date, timedelta
+from decimal import Decimal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 from sqlalchemy import desc, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.security import UserContext, get_current_user
-from app.models.entities import FinancialTransaction, Refund, ReturnOrder, SKU
+from app.domains.finance_rma import service
+from app.domains.finance_rma.service import (
+    DEMO_DATE, close_todos, commit, document, fields, handoff, new_id, number, receipt, visible,
+)
+from app.domains.inventory.service import post_return_inbound
+from app.models.entities import (
+    CommercialInvoice, CustomerTicket, ExchangeRateVersion, FinancialTransaction, InventoryTransaction,
+    PaymentRequest, ProductReview, PurchaseOrder, Refund, ReturnOrder, SalesOrder, SettlementBatch,
+    SKU, Supplier, Warehouse, utcnow,
+)
 
 router = APIRouter(prefix="/api/finance-rma", tags=["财务分析与售后逆向"])
+DISCLAIMER = "本地模拟凭证，不代表真实税务或海关申报"
+
+
+def scoped_user(user: UserContext = Depends(get_current_user)):
+    try:
+        yield user
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except IntegrityError as exc:
+        raise HTTPException(409, "单据或幂等键冲突，请核对后重试") from exc
+
+
+DB = Annotated[Session, Depends(get_db)]
+Actor = Annotated[UserContext, Depends(scoped_user)]
+
+
+def cost_viewer(user: Actor):
+    if not user.can_view_cost:
+        raise HTTPException(403, "当前岗位无权查看成本及财务数据")
+    return user
+
+
+CostViewer = Annotated[UserContext, Depends(cost_viewer)]
+Money = Annotated[Decimal, Field(gt=0, max_digits=12, decimal_places=2)]
+Currency = Annotated[str, Field(pattern=r"^[A-Z]{3}$")]
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+
+class OrderSelection(Input):
+    order_id: str
+    sku_id: str | None = None
+    sku_code: str | None = None
+    order_item_id: str | None = None
+
+
+class ReturnApplication(OrderSelection):
+    warehouse_id: str | None = None
+    requested_qty: int = Field(strict=True, gt=0)
+    reason_category: str = Field(default="unclassified", min_length=1, max_length=48)
+    customer_comment: str = ""
+
+
+class Inspection(Input):
+    sellable_qty: int = Field(default=0, strict=True)
+    damaged_qty: int = Field(default=0, strict=True)
+    request_key: str = Field(default_factory=lambda: new_id("qc"), min_length=1, max_length=71)
+
+
+class RefundApplication(OrderSelection):
+    refund_type: Literal["return_refund", "refund_only_exception"] = "return_refund"
+    return_id: str | None = None
+    amount: Money
+    currency: Currency | None = None
+    reason: str = ""
+    request_key: str = Field(min_length=1, max_length=80)
+
+
+class Decision(Input):
+    approved: bool = Field(strict=True)
+
+
+class BindOrder(Input):
+    order_id: str
+
+
+class PaymentApplication(Input):
+    po_id: str | None = None
+    supplier_id: str | None = None
+    amount: Money
+    currency: Currency | None = None
+    note: str = ""
+
+
+class Payment(Input):
+    payment_ref: str = Field(min_length=1, max_length=80)
+
+
+class InvoiceTransition(Input):
+    status: Literal["confirmed", "voided", "confirm", "void"] = Field(
+        validation_alias=AliasChoices("status", "target_status", "action"))
+
+
+class Rate(Input):
+    base_currency: Currency
+    quote_currency: Currency
+    rate: Decimal = Field(gt=0, max_digits=18, decimal_places=8)
+    effective_from: date
+
+
+def require_status(row, *allowed):
+    if row.status not in allowed:
+        raise HTTPException(400, f"当前状态 {row.status} 不允许此操作")
+
+
+def require_applicant(user):
+    if not user.can_do_action("refund"):
+        user.require_action("ops")
 
 
 def compute_profit_breakdown(
@@ -127,10 +241,10 @@ def compute_profit_breakdown(
 
 @router.get("/profit")
 def api_profit_breakdown(
+    user: CostViewer,
     days: int = Query(default=7, ge=1, le=30),
     sku_code: str | None = Query(default=None),
     db: Session = Depends(get_db),
-    user: UserContext = Depends(get_current_user),
 ):
     try:
         return compute_profit_breakdown(db, user=user, days=days, sku_code=sku_code)
@@ -162,6 +276,10 @@ def list_returns(
             "sku_code": code,
             "requested_qty": r.requested_qty,
             "received_qty": r.received_qty,
+            "warehouse_id": r.warehouse_id,
+            "hold_qty": r.hold_qty,
+            "authorized_by": r.authorized_by,
+            "qc_by": r.qc_by,
             "qc_sellable_qty": r.qc_sellable_qty,
             "qc_damaged_qty": r.qc_damaged_qty,
             "reason_category": r.reason_category,
@@ -182,6 +300,11 @@ def list_refunds(db: Session = Depends(get_db), user: UserContext = Depends(get_
             {
                 "id": r.id,
                 "refund_no": r.refund_no,
+                "sku_id": r.sku_id,
+                "refund_type": r.refund_type,
+                "reason": r.reason,
+                "approved_by": r.approved_by,
+                "confirmed_by": r.confirmed_by,
                 "order_id": r.order_id,
                 "return_id": r.return_id,
                 "sku_code": skus.get(r.sku_id, r.sku_id),
@@ -195,3 +318,339 @@ def list_refunds(db: Session = Depends(get_db), user: UserContext = Depends(get_
             if user.can_access_store(r.store_id)
         ],
     }
+
+
+@router.get("/orders/{order_id}/refundable-summary")
+def refundable_summary(order_id: str, db: DB, user: Actor):
+    return service.refundable_summary(db, document(db, SalesOrder, order_id, user))
+
+
+@router.post("/returns")
+def create_return(payload: ReturnApplication, db: DB, user: Actor):
+    require_applicant(user)
+    order = document(db, SalesOrder, payload.order_id, user, lock=True)
+    if order.status not in service.PAID or not any(line.shipped_qty for line in order.items):
+        raise HTTPException(400, "未发货订单禁止发起退货")
+    sku_id, available = service.select_sku(service.refundable_summary(db, order), payload)
+    if payload.requested_qty > available:
+        raise HTTPException(400, f"超出可退数量，最多可退 {available} 件")
+    warehouse_id = payload.warehouse_id or "wh-sz-cn"
+    user.require_warehouse_access(warehouse_id)
+    if not db.get(Warehouse, warehouse_id):
+        raise HTTPException(400, "退货仓库不存在")
+    ret = ReturnOrder(id=new_id("ret"), return_no=number("RMA"), warehouse_id=warehouse_id,
+                      order_id=order.id, store_id=order.store_id, sku_id=sku_id,
+                      requested_qty=payload.requested_qty, reason_category=payload.reason_category,
+                      customer_comment=payload.customer_comment, status="requested")
+    db.add(ret)
+    return commit(db, user, ret, "rma.return.request", return_id=ret.id)
+
+
+@router.post("/returns/{return_id}/authorize")
+def authorize_return(return_id: str, db: DB, user: Actor):
+    user.require_action("ops")
+    ret = document(db, ReturnOrder, return_id, user, number_field=ReturnOrder.return_no, lock=True)
+    require_status(ret, "requested")
+    ret.status, ret.authorized_by = "authorized", user.user_id
+    handoff(db, user, ret, "warehouse", "inventory", f"{ret.return_no} 退货待质检", warehouse_id=ret.warehouse_id)
+    return commit(db, user, ret, "rma.return.authorize")
+
+
+@router.post("/returns/{return_id}/qc-receive")
+def qc_receive(return_id: str, payload: Inspection, db: DB, user: Actor):
+    user.require_roles(("warehouse", "admin"))
+    user.require_action("stock")
+    ret = document(db, ReturnOrder, return_id, user, number_field=ReturnOrder.return_no, lock=True)
+    user.require_warehouse_access(ret.warehouse_id)
+    total = payload.sellable_qty + payload.damaged_qty
+    if total <= 0 or min(payload.sellable_qty, payload.damaged_qty) < 0:
+        raise HTTPException(400, "良品和次品数量不得为负，退货入库数量合计必须大于 0")
+    keys = [f"{payload.request_key}:{kind}" for kind in ("sellable", "damaged", "hold")]
+    prior = list(db.scalars(select(InventoryTransaction).where(InventoryTransaction.request_key.in_(keys))))
+    if prior:
+        quantities = {txn.request_key: txn.qty_delta for txn in prior}
+        if (any(txn.ref_type != "return_order" or txn.ref_id != ret.return_no or txn.sku_id != ret.sku_id
+                or txn.warehouse_id != ret.warehouse_id for txn in prior)
+                or [quantities.get(key, 0) for key in keys] != [payload.sellable_qty, payload.damaged_qty, 0]):
+            raise HTTPException(400, "质检幂等键已用于其他入库或数量")
+        return receipt(ret, idempotent_replay=True)
+    require_status(ret, "authorized", "received")
+    if total > ret.requested_qty - ret.received_qty:
+        raise HTTPException(400, f"超出待收数量，最多可收 {ret.requested_qty - ret.received_qty} 件")
+    _, balance, replay = post_return_inbound(
+        db, user=user, sku_id=ret.sku_id, warehouse_id=ret.warehouse_id, ref_id=ret.return_no,
+        sellable_qty=payload.sellable_qty, damaged_qty=payload.damaged_qty, request_key=payload.request_key,
+    )
+    if replay:
+        raise HTTPException(409, "质检幂等键已使用")
+    first_receipt = ret.received_qty == 0
+    ret.received_qty += total
+    ret.qc_sellable_qty += payload.sellable_qty
+    ret.qc_damaged_qty += payload.damaged_qty
+    ret.status, ret.qc_by = "received", user.user_id
+    if ret.received_qty == ret.requested_qty:
+        close_todos(db, ret.id, ret.return_no, role="warehouse")
+    if first_receipt:
+        handoff(db, user, ret, "finance", "rma", f"{ret.return_no} 已质检入库，请核对退款")
+    return commit(db, user, ret, "rma.return.qc_receive", idempotent_replay=False, available=balance.available)
+
+
+@router.post("/refunds")
+def request_refund(payload: RefundApplication, db: DB, user: Actor):
+    require_applicant(user)
+    order = document(db, SalesOrder, payload.order_id, user, lock=True)
+    prior = db.scalar(select(Refund).where(Refund.request_key == payload.request_key))
+    if prior:
+        user.require_store_access(prior.store_id)
+        if prior.order_id != order.id:
+            raise HTTPException(400, "退款幂等键已用于其他订单")
+        return receipt(prior, refund_id=prior.id, idempotent_replay=True)
+
+    ret = None
+    if payload.refund_type == "return_refund":
+        if not payload.return_id:
+            raise HTTPException(400, "普通退货退款必须关联退货单")
+        ret = document(db, ReturnOrder, payload.return_id, user, number_field=ReturnOrder.return_no)
+        if ret.order_id != order.id or ret.store_id != order.store_id:
+            raise HTTPException(400, "退货单与原订单不匹配")
+        if ret.status != "received" or ret.received_qty <= 0:
+            raise HTTPException(400, "普通退货未收货质检入库前禁止申请退款")
+    elif not payload.reason:
+        raise HTTPException(400, "例外仅退款须填写原因")
+    if payload.currency and payload.currency != order.currency:
+        raise HTTPException(400, "退款币种与原订单不一致")
+    summary = service.refundable_summary(db, order)
+    sku_id, _ = service.select_sku(summary, payload, ret.sku_id if ret else None)
+    remaining = summary["remaining_refundable"]
+    if payload.amount > remaining:
+        raise HTTPException(400, f"超出可退余额 {order.currency} {payload.amount - remaining:.2f}，"
+                                 f"最多可退 {order.currency} {remaining:.2f}")
+    refund = Refund(id=new_id("rf"), refund_no=number("RF"), order_id=order.id, store_id=order.store_id,
+                    return_id=ret.id if ret else None, sku_id=sku_id, currency=order.currency,
+                    amount=payload.amount, refund_type=payload.refund_type, reason=payload.reason,
+                    request_key=payload.request_key, status="requested")
+    db.add(refund)
+    if ret:
+        close_todos(db, ret.id, ret.return_no, role="finance")
+    handoff(db, user, refund, "finance", "rma", f"{refund.refund_no} 退款待审核及确认")
+    return commit(db, user, refund, "rma.refund.request", refund_id=refund.id, idempotent_replay=False)
+
+
+@router.post("/refunds/{refund_id}/decide")
+def decide_refund(refund_id: str, payload: Decision, db: DB, user: Actor):
+    if not user.can_do_action("refund"):
+        user.require_action("final")
+    refund = document(db, Refund, refund_id, user, number_field=Refund.refund_no, lock=True)
+    require_status(refund, "requested")
+    if payload.approved:
+        refund.status, refund.approved_by = "approved", user.user_id
+    else:
+        refund.status = "rejected"
+        close_todos(db, refund.id, refund.refund_no)
+    return commit(db, user, refund, "rma.refund.decide")
+
+
+@router.post("/refunds/{refund_id}/confirm")
+def confirm_refund(refund_id: str, db: DB, user: Actor):
+    user.require_action("refund")
+    refund = document(db, Refund, refund_id, user, number_field=Refund.refund_no, lock=True)
+    require_status(refund, "approved", "refunded")
+    if refund.status == "refunded":
+        return receipt(refund, idempotent_replay=True)
+    refund.status, refund.confirmed_by = "refunded", user.user_id
+    db.add(FinancialTransaction(id=new_id("ft"), txn_type="refund", store_id=refund.store_id,
+                                sku_id=refund.sku_id, ref_type="refund", ref_id=refund.id,
+                                amount=refund.amount, currency=refund.currency, txn_date=DEMO_DATE))
+    close_todos(db, refund.id, refund.refund_no)
+    return commit(db, user, refund, "rma.refund.confirm", idempotent_replay=False)
+
+
+@router.get("/tickets")
+def tickets(db: DB, user: Actor):
+    stmt = visible(select(CustomerTicket), CustomerTicket, user).order_by(CustomerTicket.created_at.desc())
+    return {"demo": True, "items": [fields(row) for row in db.scalars(stmt)]}
+
+
+@router.post("/tickets/{ticket_id}/bind-order")
+def bind_order(ticket_id: str, payload: BindOrder, db: DB, user: Actor):
+    user.require_action("ops")
+    ticket = document(db, CustomerTicket, ticket_id, user, number_field=CustomerTicket.ticket_no, lock=True)
+    order = document(db, SalesOrder, payload.order_id, user)
+    if ticket.store_id != order.store_id:
+        raise HTTPException(400, "工单和订单必须属于同一店铺")
+    if ticket.order_id or ticket.status == "resolved":
+        raise HTTPException(400, "工单已绑定或已解决")
+    ticket.order_id, ticket.status = order.id, "open"
+    if len(order.items) == 1:
+        ticket.sku_code = db.get(SKU, order.items[0].sku_id).sku_code
+    return commit(db, user, ticket, "rma.ticket.bind_order")
+
+
+@router.post("/tickets/{ticket_id}/resolve")
+def resolve_ticket(ticket_id: str, db: DB, user: Actor):
+    user.require_action("ops")
+    ticket = document(db, CustomerTicket, ticket_id, user, number_field=CustomerTicket.ticket_no, lock=True)
+    ticket.status = "resolved"
+    close_todos(db, ticket.id, ticket.ticket_no)
+    return commit(db, user, ticket, "rma.ticket.resolve")
+
+
+@router.get("/reviews")
+def reviews(db: DB, user: Actor):
+    stmt = select(ProductReview, SKU.sku_code).join(SKU).order_by(ProductReview.created_at.desc())
+    return {"demo": True, "items": [{**fields(row), "sku_code": code}
+                                    for row, code in db.execute(stmt) if user.can_access_store(row.store_id)]}
+
+
+@router.get("/aftersales-overview")
+def aftersales_overview(db: DB, user: Actor):
+    returns = list(db.scalars(visible(select(ReturnOrder), ReturnOrder, user)))
+    ticket_status = Counter(db.scalars(visible(select(CustomerTicket.status), CustomerTicket, user)))
+    return_status = Counter(ret.status for ret in returns)
+    return {"demo": True, "reason_counts": Counter(ret.reason_category for ret in returns),
+            "ticket_status_counts": ticket_status, "return_status_counts": return_status,
+            "status_counts": ticket_status + return_status}
+
+
+@router.get("/order-profits")
+def order_profits(db: DB, user: CostViewer):
+    return service.order_profits(db, user)
+
+
+@router.get("/settlements")
+def settlements(db: DB, user: CostViewer):
+    stmt = visible(select(SettlementBatch), SettlementBatch, user).order_by(SettlementBatch.updated_at.desc())
+    return {"demo": True, "items": [fields(row) for row in db.scalars(stmt)]}
+
+
+@router.post("/settlements/{batch_id}/confirm")
+def confirm_settlement(batch_id: str, db: DB, user: CostViewer):
+    user.require_action("refund")
+    batch = document(db, SettlementBatch, batch_id, user, number_field=SettlementBatch.batch_no, lock=True)
+    if batch.status == "reconciled":
+        return receipt(batch, idempotent_replay=True)
+    batch.status, batch.confirmed_by = "reconciled", user.user_id
+    close_todos(db, batch.id, batch.batch_no)
+    return commit(db, user, batch, "finance.settlement.confirm", idempotent_replay=False)
+
+
+@router.get("/payment-requests")
+def payment_requests(db: DB, user: CostViewer):
+    stmt = (select(PaymentRequest, Supplier, PurchaseOrder.po_no).join_from(PaymentRequest, Supplier)
+            .outerjoin(PurchaseOrder, PurchaseOrder.id == PaymentRequest.po_id)
+            .order_by(PaymentRequest.created_at.desc()))
+    return {"demo": True, "items": [
+        {**fields(req), "supplier_name": supplier.name, "supplier_code": supplier.code, "po_no": po_no}
+        for req, supplier, po_no in db.execute(stmt)
+    ]}
+
+
+@router.post("/payment-requests")
+def request_payment(payload: PaymentApplication, db: DB, user: CostViewer):
+    user.require_action("refund")
+    po = document(db, PurchaseOrder, payload.po_id, user) if payload.po_id else None
+    if po:
+        user.require_warehouse_access(po.warehouse_id)
+        if payload.supplier_id and payload.supplier_id != po.supplier_id:
+            raise HTTPException(400, "供应商与采购单不一致")
+        if payload.currency and payload.currency != po.currency:
+            raise HTTPException(400, "请款币种与采购单不一致")
+    supplier_id = po.supplier_id if po else payload.supplier_id
+    if not supplier_id:
+        raise HTTPException(400, "请指定供应商或采购单")
+    supplier = document(db, Supplier, supplier_id, user)
+    req = PaymentRequest(id=new_id("ap"), req_no=number("REQ"), po_id=payload.po_id, supplier_id=supplier.id,
+                         amount=payload.amount, currency=po.currency if po else payload.currency or supplier.currency,
+                         status="pending_approval", requested_by=user.user_id, note=payload.note)
+    db.add(req)
+    handoff(db, user, req, "approver", "finance", f"{req.req_no} {supplier.name} 请款待终审")
+    return commit(db, user, req, "finance.payment.request", req_id=req.id)
+
+
+@router.post("/payment-requests/{req_id}/approve")
+def approve_payment(req_id: str, payload: Decision, db: DB, user: CostViewer):
+    user.require_action("final")
+    req = document(db, PaymentRequest, req_id, user, number_field=PaymentRequest.req_no, lock=True)
+    require_status(req, "pending_approval")
+    close_todos(db, req.id, req.req_no, role="approver")
+    if payload.approved:
+        req.status, req.approved_by, req.approved_at = "approved_pending_payment", user.user_id, utcnow()
+        handoff(db, user, req, "finance", "finance", f"{req.req_no} 终审通过，待登记付款")
+    else:
+        req.status = "rejected"
+    return commit(db, user, req, "finance.payment.approve")
+
+
+@router.post("/payment-requests/{req_id}/pay")
+def pay(req_id: str, payload: Payment, db: DB, user: CostViewer):
+    try:
+        user.require_action("refund")
+    except PermissionError as exc:
+        raise HTTPException(403, "审批与付款职责分离，请由财务专员登记付款") from exc
+    req = document(db, PaymentRequest, req_id, user, number_field=PaymentRequest.req_no, lock=True)
+    require_status(req, "approved_pending_payment")
+    req.status, req.paid_by, req.paid_at = "paid", user.user_id, utcnow()
+    req.payment_ref = payload.payment_ref
+    close_todos(db, req.id, req.req_no, role="finance")
+    return commit(db, user, req, "finance.payment.pay")
+
+
+@router.get("/ledger")
+def ledger(db: DB, user: CostViewer):
+    return service.ledger(db, user)
+
+
+@router.get("/invoices")
+def invoices(db: DB, user: CostViewer):
+    stmt = visible(select(CommercialInvoice), CommercialInvoice, user).order_by(CommercialInvoice.created_at.desc())
+    return {"demo": True, "disclaimer": DISCLAIMER, "items": [fields(row) for row in db.scalars(stmt)]}
+
+
+@router.post("/invoices")
+def draft_invoice(payload: BindOrder, db: DB, user: CostViewer):
+    user.require_action("refund")
+    order = document(db, SalesOrder, payload.order_id, user)
+    rate = db.scalar(select(ExchangeRateVersion).where(
+        ExchangeRateVersion.base_currency == order.currency,
+        ExchangeRateVersion.status == "active", ExchangeRateVersion.effective_from <= DEMO_DATE,
+    ).order_by(ExchangeRateVersion.effective_from.desc(), ExchangeRateVersion.created_at.desc()))
+    if not rate:
+        raise HTTPException(400, "缺少原单币种的有效汇率版本")
+    invoice = CommercialInvoice(
+        id=new_id("inv"), invoice_no=number("CI"), order_id=order.id, store_id=order.store_id,
+        amount=sum(line.ordered_qty * line.unit_price for line in order.items), currency=order.currency,
+        fx_version_no=rate.version_no, status="draft", created_by=user.user_id,
+    )
+    db.add(invoice)
+    return commit(db, user, invoice, "finance.invoice.draft", disclaimer=DISCLAIMER)
+
+
+@router.post("/invoices/{inv_id}/transition")
+def transition_invoice(inv_id: str, payload: InvoiceTransition, db: DB, user: CostViewer):
+    user.require_action("refund")
+    invoice = document(db, CommercialInvoice, inv_id, user, number_field=CommercialInvoice.invoice_no, lock=True)
+    require_status(invoice, "draft")
+    invoice.status = "confirmed" if payload.status in ("confirm", "confirmed") else "voided"
+    return commit(db, user, invoice, "finance.invoice.transition", disclaimer=DISCLAIMER)
+
+
+@router.get("/fx-rates")
+def fx_rates(db: DB, user: CostViewer):
+    stmt = select(ExchangeRateVersion).order_by(ExchangeRateVersion.effective_from.desc())
+    return {"demo": True, "items": [fields(row) for row in db.scalars(stmt)]}
+
+
+@router.post("/fx-rates")
+def create_rate(payload: Rate, db: DB, user: CostViewer):
+    user.require_action("refund")
+    if payload.effective_from < DEMO_DATE:
+        raise HTTPException(400, "新汇率仅对未来生效，禁止追溯篡改历史订单")
+    if payload.base_currency == payload.quote_currency:
+        raise HTTPException(400, "请选择不同的原币和目标币种")
+    rate_id = new_id("fx")
+    version = f"FX-{payload.base_currency}-{payload.quote_currency}-{payload.effective_from:%Y%m%d}-{rate_id[-8:]}"
+    rate = ExchangeRateVersion(id=rate_id, version_no=version, **payload.model_dump(),
+                               status="active" if payload.effective_from == DEMO_DATE else "scheduled",
+                               is_future_only=True, created_by=user.user_id)
+    db.add(rate)
+    return commit(db, user, rate, "finance.fx.create")

@@ -1,273 +1,197 @@
+"""库存和履约智能体。只使用授权仓库的只读视图，保留晨报与 Copilot 的工具字段。"""
 from __future__ import annotations
 
-"""
-【库存与物流 AI 模块】库存仓储与物流履约：
-- 只读工具：get_sku_inventory / get_shipment_eta_risks
-- Agent 06：库存健康与风险（P0 核心：缺货 / 滞销 / 库龄预警）
-- Agent 07：物流 ETA 与履约风险（P1 演示：在途延误导致断货日期计算）
-"""
-
-from datetime import date, timedelta
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.ai.llm import invoke_qwen_text
 from app.ai.registry import agent_registry, tool_registry
 from app.ai.schemas import AIScenarioResponse, EvidenceItem, FindingItem, GraphStepTrace, RecommendationItem
 from app.core.security import UserContext
-from app.models.entities import InventoryBalance, SKU, SalesOrder, SalesOrderItem, Shipment, Warehouse
+from app.domains.inventory import operations as ops
+from app.models.entities import SKU, InventoryBalance
 
 
 @tool_registry.register(
-    name="get_sku_inventory",
-    owner="inventory",
-    domain="inventory",
-    description="按用户仓库权限查询 SKU 五口径库存（现有/锁定/待检/在途/次品/可用）及覆盖天数",
+    name="get_sku_inventory", owner="inventory", domain="inventory",
+    description="按仓库权限区分国内中转、FBA 可售与在途，查询库存覆盖、待检和退货",
 )
 def get_sku_inventory(
-    db: Session,
-    user: UserContext,
-    sku_code: str | None = None,
-    warehouse_id: str | None = None,
+    db: Session, user: UserContext, sku_code: str | None = None, warehouse_id: str | None = None,
 ) -> dict:
-    if warehouse_id:
-        user.require_warehouse_access(warehouse_id)
-
-    max_date = db.execute(select(func.max(SalesOrder.order_date))).scalar() or date(2026, 12, 11)
-    start_7d = max_date - timedelta(days=6)
-    sales_rows = db.execute(
-        select(SalesOrderItem.sku_id, func.coalesce(func.sum(SalesOrderItem.ordered_qty), 0))
-        .join(SalesOrder, SalesOrderItem.order_id == SalesOrder.id)
-        .where(SalesOrder.order_date >= start_7d)
-        .group_by(SalesOrderItem.sku_id)
-    ).all()
-    daily_map = {sku_id: round(int(qty) / 7.0, 2) for sku_id, qty in sales_rows}
-
-    stmt = (
-        select(InventoryBalance, SKU, Warehouse)
-        .join(SKU, InventoryBalance.sku_id == SKU.id)
-        .join(Warehouse, InventoryBalance.warehouse_id == Warehouse.id)
-    )
-    if sku_code:
-        stmt = stmt.where(SKU.sku_code == sku_code)
-    if warehouse_id:
-        stmt = stmt.where(InventoryBalance.warehouse_id == warehouse_id)
-
-    items = []
-    for bal, sku, wh in db.execute(stmt).all():
-        if not user.can_access_warehouse(wh.id):
-            continue
-        daily = daily_map.get(sku.id, 0.0)
-        cover_days = round(bal.available / daily, 1) if daily > 0 else 999.0
-        risk = "normal"
-        if cover_days < 7:
+    if user.role != "admin" and not user.allowed_warehouse_ids:
+        raise PermissionError("当前账号没有授权仓库")
+    as_of, rows = ops.balances(db, user, sku_code, warehouse_id)
+    returns = ops.pending_returns(db, user, sku_code, warehouse_id)
+    if sku_code and not warehouse_id and not rows and not returns:
+        exists = db.scalar(select(InventoryBalance.id).join(SKU).where(SKU.sku_code == sku_code).limit(1))
+        if exists:
+            raise PermissionError("该 SKU 的库存不在授权仓库范围")
+    for row in rows:
+        cover = row["cover_days"]
+        if cover is not None and cover < 7:
             risk = "stockout_critical"
-        elif cover_days < 14:
+        elif cover is not None and cover < 14:
             risk = "low_coverage"
-        elif bal.avg_age_days >= 90 or cover_days >= 120:
+        elif row["avg_age_days"] >= 90 or (cover is not None and cover >= 120):
             risk = "slow_moving_aging"
-
-        items.append({
-            "sku_code": sku.sku_code,
-            "sku_title": sku.title,
-            "warehouse_id": wh.id,
-            "warehouse_code": wh.code,
-            "on_hand": bal.on_hand,
-            "reserved": bal.reserved,
-            "inspection_hold": bal.inspection_hold,
-            "damaged": bal.damaged,
-            "inbound": bal.inbound,
-            "available": bal.available,
-            "daily_sales_7d": daily,
-            "cover_days": cover_days,
-            "avg_age_days": bal.avg_age_days,
-            "inbound_eta": bal.inbound_eta.isoformat() if bal.inbound_eta else None,
-            "risk_tag": risk,
-        })
+        else:
+            risk = "normal" if cover is not None else "no_sales"
+        row.update(risk_tag=risk, daily_sales_7d=row["recent_daily_sales"])
     return {
-        "as_of": max_date.isoformat(),
-        "available_formula": "on_hand - reserved - damaged - inspection_hold",
-        "items": items,
+        "as_of": as_of.isoformat(), "available_formula": ops.FORMULA, "items": rows,
+        "pending_returns": returns,
+        "holds": [r for r in rows if r["inspection_hold"]],
     }
 
 
 @tool_registry.register(
-    name="get_shipment_eta_risks",
-    owner="inventory",
-    domain="inventory",
-    mode="calc",
-    description="计算在途 FBA/头程物流延误对库存覆盖日期和断货风险的影响",
+    name="get_shipment_eta_risks", owner="inventory", domain="inventory", mode="calc",
+    description="计算在途 FBA 货件 ETA 与目的仓库存覆盖天数的差额",
 )
-def get_shipment_eta_risks(db: Session, user: UserContext, sku_code: str | None = None) -> dict:
-    inv = get_sku_inventory(db, user, sku_code=sku_code)
-    inv_by_pair = {(x["sku_code"], x["warehouse_id"]): x for x in inv["items"]}
-    skus = {k.id: k.sku_code for k in db.execute(select(SKU)).scalars().all()}
-    today = date(2026, 12, 11)
+def get_shipment_eta_risks(
+    db: Session, user: UserContext, sku_code: str | None = None, warehouse_id: str | None = None,
+) -> dict:
+    inv = get_sku_inventory(db, user, sku_code, warehouse_id)
+    rows = ops.eta_chart(ops.shipments(db, user, sku_code, warehouse_id), inv["items"])
+    for row in rows:
+        gap = row["stockout_gap_days"]
+        row.update(current_cover_days=row["cover_days"], potential_stockout_gap_days=gap,
+                   is_stockout_before_eta=gap is not None and gap > 0)
+    return {"as_of": ops.DEMO_DATE.isoformat(), "items": rows, "holds": inv["holds"],
+            "pending_returns": inv["pending_returns"]}
 
-    shipments = db.execute(select(Shipment).where(Shipment.shipment_type == "fba_inbound")).scalars().all()
-    risks = []
-    for s in shipments:
-        if not user.can_access_warehouse(s.warehouse_id):
-            continue
-        code = skus.get(s.sku_id, s.sku_id)
-        if sku_code and code != sku_code:
-            continue
-        inv_item = inv_by_pair.get((code, s.warehouse_id))
-        cover_days = inv_item["cover_days"] if inv_item else None
-        delay_days = (s.estimated_eta - s.planned_eta).days if (s.estimated_eta and s.planned_eta) else 0
-        eta_days = (s.estimated_eta - today).days if s.estimated_eta else None
-        gap_days = round(eta_days - cover_days, 1) if (eta_days is not None and cover_days is not None) else None
-        risks.append({
-            "shipment_no": s.shipment_no,
-            "sku_code": code,
-            "warehouse_id": s.warehouse_id,
-            "qty": s.qty,
-            "carrier": s.carrier,
-            "status": s.status,
-            "planned_eta": s.planned_eta.isoformat() if s.planned_eta else None,
-            "estimated_eta": s.estimated_eta.isoformat() if s.estimated_eta else None,
-            "delay_days": delay_days,
-            "current_cover_days": cover_days,
-            "potential_stockout_gap_days": gap_days,
-            "is_stockout_before_eta": bool(gap_days is not None and gap_days > 0),
-        })
-    return {"as_of": today.isoformat(), "items": risks}
+
+def _qc_alerts(data):
+    findings, evidence = [], []
+    for row in data["holds"]:
+        label = f"{row['sku_code']}@{row['warehouse_code']}"
+        findings.append(FindingItem(
+            title=f"{label} 待复检", severity="medium", sku_code=row["sku_code"],
+            detail=f"{row['stock_pool']} 待检 {row['inspection_hold']} 件，未计入可用库存。",
+        ))
+        evidence.append(EvidenceItem(source_type="domain_tool", source_id="get_sku_inventory",
+                                     metric=f"{label}_inspection_hold", value=row["inspection_hold"], unit="件"))
+    for ret in data["pending_returns"]:
+        findings.append(FindingItem(
+            title=f"{ret['return_no']} 退货待处理", severity="medium", sku_code=ret["sku_code"],
+            detail=f"{ret['warehouse_id']} 待收 {ret['remaining_qty']} 件，已收待检 {ret['hold_qty']} 件。",
+        ))
+        evidence.append(EvidenceItem(
+            source_type="erp_table", source_id=ret["return_no"], metric="pending_rma_qty",
+            value=ret["remaining_qty"] + ret["hold_qty"], unit="件",
+            calculation_note="待收与已收待检合计，已收待检包含在仓库待检数中",
+        ))
+    return findings, evidence
+
+
+def _summarize(user, data, fallback):
+    # 仓库岗位使用确定性口径，防止生成未经授权的费用推测。
+    if not user.can_view_money:
+        return fallback, "deterministic-fallback"
+    return invoke_qwen_text(
+        "只依据授权仓库的演示数据总结风险。区分 A_LOCAL 国内中转、B_FBA 可售和在途。"
+        "销量或 ETA 缺失时不可推断断货日期。标注【演示数据】。",
+        str(data), fast=True, fallback_text=fallback,
+    )
 
 
 @agent_registry.register(
-    scenario_key="inventory_health",
-    agent_id="Agent 06",
-    name="库存健康与风险",
-    owner="inventory",
-    priority="P0",
-    tech_stack=["LangChain", "Qwen", "Deterministic Stock Rules"],
-    description="识别缺货、低覆盖、滞销和库龄风险并区分可用/锁定/在途/次品口径",
+    scenario_key="inventory_health", agent_id="Agent 06", name="库存健康与风险",
+    owner="inventory", priority="P0", tech_stack=["LangChain", "Qwen", "Deterministic Stock Rules"],
+    description="识别缺货、低覆盖、滞销、待检和退货风险并区分库存池",
 )
 def run_agent_06(db: Session, user: UserContext, params: dict) -> AIScenarioResponse:
-    sku_code = params.get("sku_code")
-    inv = get_sku_inventory(db, user, sku_code=sku_code)
-    critical = [x for x in inv["items"] if x["risk_tag"] in ("stockout_critical", "low_coverage")]
-    aging = [x for x in inv["items"] if x["risk_tag"] == "slow_moving_aging"]
-
+    inv = get_sku_inventory(db, user, params.get("sku_code"), params.get("warehouse_id"))
+    findings, evidence = _qc_alerts(inv)
+    critical = aging = 0
+    for row in inv["items"]:
+        label = f"{row['sku_code']}@{row['warehouse_code']}"
+        cover = row["cover_days"]
+        coverage = f"可覆盖 {cover} 天" if cover is not None else "缺少近期销量，覆盖天数未知"
+        evidence.append(EvidenceItem(
+            source_type="domain_tool", source_id="get_sku_inventory", metric=f"{label}_available",
+            value=row["available"], unit="件",
+            calculation_note=f"{row['stock_pool']}，{coverage}，库龄 {row['avg_age_days']} 天，"
+                             f"在途 inbound={row['inbound']} 件，待检 {row['inspection_hold']} 件",
+        ))
+        if row["risk_tag"] in ("stockout_critical", "low_coverage"):
+            critical += 1
+            title, severity = "低覆盖预警", "high"
+        elif row["risk_tag"] == "slow_moving_aging":
+            aging += 1
+            title, severity = "滞销或高库龄预警", "medium"
+        else:
+            continue
+        findings.append(FindingItem(
+            title=f"{label} {title}", severity=severity,
+            sku_code=row["sku_code"], detail=f"{row['stock_pool']} 可用 {row['available']} 件，{coverage}，"
+            f"日均销量 {row['daily_sales_7d']} 件，库龄 {row['avg_age_days']} 天，在途 {row['inbound']} 件。",
+        ))
     fallback = (
-        f"【演示数据】库存健康扫描完成（公式：{inv['available_formula']}）："
-        f"发现 {len(critical)} 条低覆盖/断货风险记录（如 SKU-A100、SKU-A400 可用覆盖不足 4 天），"
-        f"以及 {len(aging)} 条滞销/高库龄风险（如 SKU-A500 库龄 142 天、可售 310 天，存在 FBA 长期仓储费风险）。"
+        f"【演示数据】授权仓库中有 {critical} 条低覆盖、{aging} 条高库龄或滞销记录，"
+        f"{len(inv['holds'])} 条待检库存、{len(inv['pending_returns'])} 张待处理退货单。"
+        "A_LOCAL 为国内中转，B_FBA 为平台仓。在途和待检均不计入可用库存。"
     )
-    summary, model_used = invoke_qwen_text(
-        "你是跨境供应链库存专家。请基于五口径库存数据总结缺货与滞销风险，并明确区分 available 与 inbound/damaged。",
-        f"库存健康数据：{inv}",
-        fast=True,
-        fallback_text=fallback,
-    )
-    findings = [
-        FindingItem(
-            title=f"{x['sku_code']}@{x['warehouse_code']} 断货预警（覆盖 {x['cover_days']} 天）",
-            severity="high",
-            detail=f"可用={x['available']}（现有={x['on_hand']}, 锁定={x['reserved']}），日均销量={x['daily_sales_7d']}，在途={x['inbound']}。",
-            sku_code=x["sku_code"],
-        )
-        for x in critical
-    ] + [
-        FindingItem(
-            title=f"{x['sku_code']}@{x['warehouse_code']} 滞销/库龄预警（库龄 {x['avg_age_days']} 天）",
-            severity="medium",
-            detail=f"可用={x['available']}，覆盖天数={x['cover_days']} 天，警惕 FBA 长期仓储费。",
-            sku_code=x["sku_code"],
-        )
-        for x in aging
-    ]
-    evidence = [
-        EvidenceItem(
-            source_type="domain_tool",
-            source_id="get_sku_inventory",
-            metric=f"{x['sku_code']}@{x['warehouse_code']}_available",
-            value=x["available"],
-            unit="件",
-            calculation_note=f"cover_days={x['cover_days']}, age={x['avg_age_days']}d, inbound={x['inbound']}",
-        )
-        for x in inv["items"]
-    ]
+    summary, model = _summarize(user, inv, fallback)
+    recommendations = []
+    if critical:
+        recommendations.append(RecommendationItem(action="逐仓核对在途与可用量，再评估调拨或补货",
+                                                   priority="P0", rationale="覆盖不足 14 天", requires_approval=True))
+    if aging:
+        recommendations.append(RecommendationItem(action="复核高库龄库存的去化计划", rationale="降低积压风险"))
     return AIScenarioResponse(
-        scenario="inventory_health",
-        agent_id="Agent 06",
-        owner="inventory",
-        summary=summary,
-        findings=findings,
-        recommendations=[
-            RecommendationItem(action="立即对 SKU-A100 启动 Agent 12 智能补货生成 PO 草稿", priority="P0", rationale="美西 FBA 仅余 3.6 天可用库存", requires_approval=True),
-            RecommendationItem(action="对 SKU-A500 制定清仓折扣或移除计划", priority="P1", rationale="库龄 142 天且周转极慢", requires_approval=True),
-        ],
-        evidence=evidence,
-        data_as_of=inv["as_of"],
-        confidence=0.92,
-        limitations=["演示模拟库存，FBA 仓数量非实时 Amazon SP-API 同步值"],
-        graph_trace=[GraphStepTrace(node="scan_inventory_5_buckets", summary=f"扫描 {len(inv['items'])} 条仓×SKU 记录"), GraphStepTrace(node="qwen_summary", summary=model_used)],
-        model_used=model_used,
+        scenario="inventory_health", agent_id="Agent 06", owner="inventory", summary=summary,
+        findings=findings, recommendations=recommendations, evidence=evidence, data_as_of=inv["as_of"],
+        confidence=0.92, limitations=["演示数据按授权店铺近七天销量估算，国内覆盖不代表海外可售天数"],
+        graph_trace=[GraphStepTrace(node="scan_inventory_5_buckets", summary=f"扫描 {len(inv['items'])} 条库存记录"),
+                     GraphStepTrace(node="qwen_summary", summary=model)], model_used=model,
     )
 
 
 @agent_registry.register(
-    scenario_key="logistics_eta_risk",
-    agent_id="Agent 07",
-    name="物流 ETA 与履约风险",
-    owner="inventory",
-    priority="P1",
-    tech_stack=["LangChain", "Qwen", "ETA Gap Calculator"],
+    scenario_key="logistics_eta_risk", agent_id="Agent 07", name="物流 ETA 与履约风险",
+    owner="inventory", priority="P1", tech_stack=["LangChain", "Qwen", "ETA Gap Calculator"],
     description="评估在途运输延误对库存覆盖日期与潜在断货窗口的影响",
 )
 def run_agent_07(db: Session, user: UserContext, params: dict) -> AIScenarioResponse:
-    sku_code = params.get("sku_code")
-    eta_data = get_shipment_eta_risks(db, user, sku_code=sku_code)
-    risky = [x for x in eta_data["items"] if x["is_stockout_before_eta"]]
-    if risky:
-        top = risky[0]
-        fallback = (
-            f"【演示数据】检测到在途物流延误断货风险：{top['sku_code']} 货件 {top['shipment_no']}（{top['carrier']}）"
-            f"原定 ETA {top['planned_eta']} 延误 {top['delay_days']} 天至 {top['estimated_eta']}；"
-            f"当前仓仅可覆盖 {top['current_cover_days']} 天，预计在到货前出现约 {top['potential_stockout_gap_days']} 天断货窗口。"
-        )
-    else:
-        fallback = "【演示数据】当前授权仓库范围内的在途 FBA 货件均可在库存耗尽前到达。"
-
-    summary, model_used = invoke_qwen_text(
-        "你是跨境头程物流风控专家。基于 ETA 延误和覆盖天数缺口分析断货窗口，并明确标注 ETA 为模拟估计值。",
-        f"物流 ETA 数据：{eta_data}",
-        fast=True,
-        fallback_text=fallback,
-    )
-    findings = [
-        FindingItem(
-            title=f"{x['sku_code']} 货件 {x['shipment_no']} 延误 {x['delay_days']} 天",
-            severity="high",
-            detail=f"预计断货缺口 {x['potential_stockout_gap_days']} 天（当前覆盖 {x['current_cover_days']} 天，预计到货 {x['estimated_eta']}）。",
-            sku_code=x["sku_code"],
-        )
-        for x in risky
-    ]
-    evidence = [
-        EvidenceItem(
-            source_type="domain_tool",
-            source_id="get_shipment_eta_risks",
-            metric=f"{x['shipment_no']}_eta",
-            value=x["estimated_eta"],
-            calculation_note=f"planned={x['planned_eta']}, delay={x['delay_days']}d, gap={x['potential_stockout_gap_days']}d",
-        )
-        for x in eta_data["items"]
-    ]
+    data = get_shipment_eta_risks(db, user, params.get("sku_code"), params.get("warehouse_id"))
+    findings, evidence = _qc_alerts(data)
+    risks = unknown = 0
+    for row in data["items"]:
+        gap = row["stockout_gap_days"]
+        label = f"{row['sku_code']}@{row['warehouse_code']} {row['shipment_no']}"
+        eta = row["estimated_eta"] or "待确认"
+        evidence.append(EvidenceItem(
+            source_type="domain_tool", source_id="get_shipment_eta_risks",
+            metric=f"{row['shipment_no']}_stockout_gap_days", value=gap, unit="天",
+            calculation_note=f"{label} {row['stock_pool']}，货件在途 {row['qty']} 件，ETA {eta}，"
+                             f"覆盖 {row['cover_days'] if row['cover_days'] is not None else '未知'} 天",
+        ))
+        if gap is None:
+            unknown += 1
+            detail = "ETA 待确认" if row["eta_pending"] else "缺少销量或仓库余额，覆盖天数未知"
+        elif gap > 0:
+            risks += 1
+            detail = f"当前覆盖 {row['cover_days']} 天，预计 {eta} 到达，断货缺口 {gap} 天。"
+        else:
+            continue
+        findings.append(FindingItem(title=label, severity="high" if gap else "medium",
+                                    detail=detail, sku_code=row["sku_code"]))
+    fallback = (f"【演示数据】授权范围内有 {len(data['items'])} 票 FBA 在途货件，"
+                f"{risks} 票预计到货前断货，{unknown} 票资料不足。"
+                f"另有 {len(data['pending_returns'])} 张待处理退货单。")
+    summary, model = _summarize(user, data, fallback)
+    recommendations = []
+    if risks:
+        recommendations.append(RecommendationItem(action="评估加急调拨或调整销售节奏", priority="P0",
+                                                   rationale="目的仓库存无法覆盖到货前需求", requires_approval=True))
+    if unknown:
+        recommendations.append(RecommendationItem(action="补齐预计到仓日期与销量资料", rationale="核实断货缺口"))
     return AIScenarioResponse(
-        scenario="logistics_eta_risk",
-        agent_id="Agent 07",
-        owner="inventory",
-        summary=summary,
-        findings=findings,
-        recommendations=[
-            RecommendationItem(action="评估小批量空运补发或适度控流保排名", priority="P0", rationale="缩短英国仓断货窗口", requires_approval=True)
-        ],
-        evidence=evidence,
-        data_as_of=eta_data["as_of"],
-        confidence=0.86,
-        limitations=["ETA 为模拟估计值，不代表承运商实时轨迹"],
-        graph_trace=[GraphStepTrace(node="compute_eta_gap", summary="比对在途 ETA 与库存覆盖天数"), GraphStepTrace(node="qwen_summary", summary=model_used)],
-        model_used=model_used,
+        scenario="logistics_eta_risk", agent_id="Agent 07", owner="inventory", summary=summary,
+        findings=findings, recommendations=recommendations, evidence=evidence, data_as_of=data["as_of"],
+        confidence=0.65 if unknown else 0.86, limitations=["ETA 为模拟估计值，未计入国内中转库存或未签收货件"],
+        graph_trace=[GraphStepTrace(node="compute_eta_gap", summary="比对在途 ETA 与目的仓覆盖天数"),
+                     GraphStepTrace(node="qwen_summary", summary=model)], model_used=model,
     )

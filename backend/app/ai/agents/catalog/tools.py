@@ -8,14 +8,14 @@ from __future__ import annotations
 """
 
 from datetime import date
-from sqlalchemy import select
+
 from sqlalchemy.orm import Session
 
 from app.ai.llm import invoke_qwen_text
 from app.ai.registry import agent_registry, tool_registry
 from app.ai.schemas import AIScenarioResponse, EvidenceItem, FindingItem, GraphStepTrace, RecommendationItem
 from app.core.security import UserContext
-from app.models.entities import Listing, Product, SKU, Store
+from app.domains.catalog.service import CatalogScope
 
 
 @tool_registry.register(
@@ -25,36 +25,7 @@ from app.models.entities import Listing, Product, SKU, Store
     description="查询 SKU 主档、成本、售价及用户权限范围内的店铺 Listing 映射",
 )
 def get_sku_catalog(db: Session, user: UserContext, sku_code: str | None = None) -> dict:
-    stmt = select(SKU, Product).join(Product, SKU.product_id == Product.id)
-    if sku_code:
-        stmt = stmt.where(SKU.sku_code == sku_code)
-    rows = db.execute(stmt).all()
-    listings = db.execute(select(Listing, Store).join(Store, Listing.store_id == Store.id)).all()
-
-    items = []
-    for sku, prod in rows:
-        sku_listings = [
-            {
-                "store_code": st.store_code,
-                "marketplace": st.marketplace,
-                "asin": lst.asin,
-                "msku": lst.msku,
-                "title": lst.title,
-            }
-            for lst, st in listings
-            if lst.sku_id == sku.id and user.can_access_store(st.id)
-        ]
-        items.append({
-            "sku_code": sku.sku_code,
-            "product_name": prod.name,
-            "category": prod.category,
-            "title": sku.title,
-            "unit_cost": float(sku.unit_cost),
-            "sale_price": float(sku.sale_price),
-            "currency": sku.currency,
-            "listings": sku_listings,
-        })
-    return {"items": items}
+    return {"items": CatalogScope(db, user).sku_items(sku_code, include_listings=True)}
 
 
 @agent_registry.register(
@@ -67,7 +38,7 @@ def get_sku_catalog(db: Session, user: UserContext, sku_code: str | None = None)
     description="基于可信商品信息抽取属性并生成描述草稿，未知参数留空不编造",
 )
 def run_agent_01(db: Session, user: UserContext, params: dict) -> AIScenarioResponse:
-    sku_code = params.get("sku_code", "SKU-A100")
+    sku_code = params.get("sku_code")
     data = get_sku_catalog(db, user, sku_code=sku_code)
     if not data["items"]:
         return AIScenarioResponse(
@@ -81,10 +52,14 @@ def run_agent_01(db: Session, user: UserContext, params: dict) -> AIScenarioResp
             limitations=["缺少商品主档数据"],
         )
     sku = data["items"][0]
+    sku_code = sku["sku_code"]
+    fields = {"box_cm": "包装尺寸(cm)", "weight_g": "毛重(g)", "material": "材质"}
+    specs = "，".join(f"{label}={sku['specs'].get(key) or '待补齐'}" for key, label in fields.items())
+    missing = any(not sku["specs"].get(key) for key in fields)
     fallback = (
         f"【演示数据】已基于 {sku['sku_code']}（{sku['title']}）生成结构化商品资料草稿："
         f"类目={sku['category']}，售价={sku['sale_price']} {sku['currency']}。"
-        f"检测到包装尺寸、毛重、材质认证参数尚未录入，已按规范留空待人工补齐。"
+        f"{specs}。请按实物复核。"
     )
     summary, model_used = invoke_qwen_text(
         "你是跨境电商商品资料专家。仅基于给定数据整理商品资料草稿，未知参数必须留空并列出缺失项，严禁编造尺寸或认证。",
@@ -98,7 +73,8 @@ def run_agent_01(db: Session, user: UserContext, params: dict) -> AIScenarioResp
         owner="catalog",
         summary=summary,
         findings=[
-            FindingItem(title="属性完整度待补齐", severity="medium", detail="缺少精确长宽高(cm)与包装毛重，易引发买家尺寸退货。", sku_code=sku_code)
+            FindingItem(title="商品规格待补齐" if missing else "商品规格待复核",
+                        severity="medium" if missing else "info", detail=specs, sku_code=sku_code)
         ],
         recommendations=[
             RecommendationItem(action="核对供应商实物尺寸并补录 SKU 属性草稿", priority="P1", rationale="避免详情页尺寸描述模糊导致退货", requires_approval=True)
@@ -125,10 +101,14 @@ def run_agent_01(db: Session, user: UserContext, params: dict) -> AIScenarioResp
     description="检查 Amazon Listing 标题/五点并生成优化草稿",
 )
 def run_agent_03(db: Session, user: UserContext, params: dict) -> AIScenarioResponse:
-    sku_code = params.get("sku_code", "SKU-A100")
+    sku_code = params.get("sku_code")
     data = get_sku_catalog(db, user, sku_code=sku_code)
     sku = data["items"][0] if data["items"] else None
-    if not sku or not sku["listings"]:
+    store_id = params.get("store_id")
+    if store_id:
+        user.require_store_access(store_id)
+    listings = [row for row in sku["listings"] if not store_id or row["store_id"] == store_id] if sku else []
+    if not listings:
         return AIScenarioResponse(
             success=False,
             scenario="listing_optimization",
@@ -139,10 +119,11 @@ def run_agent_03(db: Session, user: UserContext, params: dict) -> AIScenarioResp
             confidence=0.2,
             limitations=["无匹配 Listing 或无店铺权限"],
         )
-    lst = sku["listings"][0]
+    sku_code = sku["sku_code"]
+    lst = listings[0]
     fallback = (
-        f"【演示数据】针对 {lst['store_code']} 站点 ASIN {lst['asin']}（{lst['title']}）的 Listing 优化建议草稿："
-        f"建议在标题与五点第一条显式加入精确尺寸与适用桌面宽度区间，减少尺寸不符退货；同时补充高频场景词（Home Office / Desk Storage）。"
+        f"【演示数据】针对 {sku_code} 在 {lst['store_code']} 站点 ASIN {lst['asin']}（{lst['title']}）的 Listing 优化建议草稿："
+        f"建议在五点中明确{sku['category']}的材质与适用范围，按实物核对尺寸，区分商品与包装规格。"
     )
     summary, model_used = invoke_qwen_text(
         "你是 Amazon Listing 优化专家。请基于现有 Listing 给出标题、五点与关键词优化草稿，不编造不存在的认证或功能。",
@@ -155,7 +136,7 @@ def run_agent_03(db: Session, user: UserContext, params: dict) -> AIScenarioResp
         agent_id="Agent 03",
         owner="catalog",
         summary=summary,
-        findings=[FindingItem(title="五点要点缺少尺寸与使用边界说明", severity="medium", detail=f"ASIN {lst['asin']} 当前五点偏简略。", sku_code=sku_code)],
+        findings=[FindingItem(title="核对五点与规格", severity="info", detail=f"ASIN {lst['asin']} 当前版本 {lst['version_label']}。", sku_code=sku_code)],
         recommendations=[RecommendationItem(action="更新 Listing 五点草稿并提交运营复核", priority="P1", rationale="降低因尺寸误解导致的退货率", requires_approval=True)],
         evidence=[EvidenceItem(source_type="domain_tool", source_id="get_sku_catalog", metric="listing_asin", value=lst["asin"], calculation_note=lst["store_code"])],
         data_as_of=date.today().isoformat(),

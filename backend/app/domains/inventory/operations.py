@@ -1,0 +1,221 @@
+"""仓储台与只读智能体共用的权限范围、库存及物流口径。"""
+from datetime import date, timedelta
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, selectinload
+
+from app.core.security import UserContext
+from app.models.entities import (
+    SKU, FbaShipmentPlan, InventoryBalance, InventoryTransaction, PurchaseOrder,
+    ReturnOrder, SalesOrder, SalesOrderItem, Shipment, StocktakeSnapshot, User, Warehouse,
+)
+
+DEFAULT_WAREHOUSE = "wh-sz-cn"
+DEMO_DATE = date(2026, 12, 11)
+FORMULA = "on_hand - reserved - damaged - inspection_hold"
+AGE_BUCKETS = ("0-30", "31-90", "91-180", "180+", "unknown")
+
+
+def age_bucket(days):
+    if days is None:
+        return "unknown"
+    for limit, bucket in zip((30, 90, 180), AGE_BUCKETS):
+        if days <= limit:
+            return bucket
+    return "180+"
+
+
+def stock_pool(warehouse):
+    if warehouse.warehouse_type == "local_cn":
+        return "A_LOCAL"
+    return "B_FBA" if warehouse.warehouse_type.startswith("fba_") else "OTHER"
+
+
+def daily_sales(db: Session, user: UserContext):
+    filters = [SalesOrder.status.in_(("paid", "partially_shipped", "shipped", "delivered"))]
+    if user.role != "admin" and "*" not in user.allowed_store_ids:
+        filters.append(SalesOrder.store_id.in_(user.allowed_store_ids))
+    last = db.scalar(select(func.max(SalesOrder.order_date)).where(*filters))
+    if not last:
+        return DEMO_DATE, {}
+    rows = db.execute(
+        select(SalesOrderItem.sku_id, func.sum(SalesOrderItem.ordered_qty))
+        .join(SalesOrder).where(*filters, SalesOrder.order_date >= last - timedelta(days=6))
+        .group_by(SalesOrderItem.sku_id)
+    )
+    return last, {sku: round(qty / 7, 2) for sku, qty in rows}
+
+
+def balance_row(bal, sku, wh, daily):
+    return {
+        "id": bal.id, "sku_id": sku.id, "sku_code": sku.sku_code, "sku_title": sku.title,
+        "warehouse_id": wh.id, "warehouse_code": wh.code, "warehouse_name": wh.name,
+        "warehouse_type": wh.warehouse_type, "stock_pool": stock_pool(wh),
+        "on_hand": bal.on_hand, "reserved": bal.reserved, "inspection_hold": bal.inspection_hold,
+        "inbound": bal.inbound, "damaged": bal.damaged, "available": bal.available,
+        "available_formula": FORMULA, "avg_age_days": bal.avg_age_days,
+        "age_bucket": age_bucket(bal.avg_age_days),
+        "inbound_eta": bal.inbound_eta.isoformat() if bal.inbound_eta else None,
+        "recent_daily_sales": daily, "cover_days": round(bal.available / daily, 1) if daily else None,
+    }
+
+
+def balances(db: Session, user: UserContext, sku_code=None, warehouse_id=None):
+    if warehouse_id:
+        user.require_warehouse_access(warehouse_id)
+    as_of, daily = daily_sales(db, user)
+    stmt = select(InventoryBalance, SKU, Warehouse).join(
+        SKU, SKU.id == InventoryBalance.sku_id
+    ).join(Warehouse, Warehouse.id == InventoryBalance.warehouse_id)
+    if sku_code:
+        stmt = stmt.where(SKU.sku_code == sku_code)
+    if warehouse_id:
+        stmt = stmt.where(Warehouse.id == warehouse_id)
+    rows = [balance_row(b, sku, wh, daily.get(sku.id, 0.0))
+            for b, sku, wh in db.execute(stmt) if user.can_access_warehouse(wh.id)]
+    return as_of, rows
+
+
+def transaction_row(txn, sku, wh, operator):
+    name = operator.display_name.strip() if operator else ""
+    return {
+        "id": txn.id, "txn_no": txn.txn_no, "txn_type": txn.txn_type, "qty_delta": txn.qty_delta,
+        "sku_id": txn.sku_id, "sku_code": sku.sku_code, "warehouse_id": txn.warehouse_id,
+        "warehouse_code": wh.code, "warehouse_name": wh.name, "ref_type": txn.ref_type,
+        "ref_id": txn.ref_id, "request_key": txn.request_key, "operator_id": txn.operator_id,
+        "operator_name": name if name and name.lower() not in ("undefined", "none") else "系统演示操作员",
+        "operator_role": operator.role if operator else "system",
+        "note": txn.note, "created_at": txn.created_at.isoformat(),
+    }
+
+
+def transactions(db, user, limit):
+    t = InventoryTransaction
+    stmt = (select(t, SKU, Warehouse, User).join(SKU, t.sku_id == SKU.id)
+            .join(Warehouse, t.warehouse_id == Warehouse.id).outerjoin(User, t.operator_id == User.id))
+    if user.role != "admin" and "*" not in user.allowed_warehouse_ids:
+        stmt = stmt.where(t.warehouse_id.in_(user.allowed_warehouse_ids))
+    return [transaction_row(*row) for row in db.execute(stmt.order_by(t.created_at.desc()).limit(limit))]
+
+
+def sku_codes(db):
+    return dict(db.execute(select(SKU.id, SKU.sku_code)).all())
+
+
+def pending_orders(db, user, codes):
+    stmt = select(PurchaseOrder).options(selectinload(PurchaseOrder.items)).where(
+        PurchaseOrder.status.in_(("approved", "partially_received"))
+    )
+    orders = []
+    for po in db.scalars(stmt):
+        if not user.can_access_warehouse(po.warehouse_id):
+            continue
+        lines = []
+        for item in po.items:
+            if item.ordered_qty <= item.received_qty:
+                continue
+            line = {"id": item.id, "po_item_id": item.id, "sku_id": item.sku_id,
+                    "sku_code": codes[item.sku_id], "ordered_qty": item.ordered_qty,
+                    "received_qty": item.received_qty, "remaining_qty": item.ordered_qty - item.received_qty}
+            if user.can_view_money and user.can_view_cost:
+                line.update(unit_cost=float(item.unit_cost), currency=po.currency)
+            lines.append(line)
+        if lines:
+            orders.append({"id": po.id, "po_no": po.po_no, "warehouse_id": po.warehouse_id,
+                           "status": po.status, "expected_date": po.expected_date, "items": lines})
+    return orders
+
+
+def return_row(ret, code):
+    return {
+        "id": ret.id, "return_no": ret.return_no, "warehouse_id": ret.warehouse_id or DEFAULT_WAREHOUSE,
+        "sku_id": ret.sku_id, "sku_code": code, "status": ret.status, "requested_qty": ret.requested_qty,
+        "received_qty": ret.received_qty, "remaining_qty": ret.requested_qty - ret.received_qty,
+        "qc_sellable_qty": ret.qc_sellable_qty, "qc_damaged_qty": ret.qc_damaged_qty,
+        "hold_qty": ret.hold_qty or 0, "qc_by": ret.qc_by, "reason_category": ret.reason_category,
+    }
+
+
+def pending_returns(db, user, sku_code=None, warehouse_id=None):
+    stmt = select(ReturnOrder, SKU.sku_code).join(SKU).where(
+        ReturnOrder.status.in_(("authorized", "received")),
+        (ReturnOrder.received_qty < ReturnOrder.requested_qty) | (ReturnOrder.hold_qty > 0),
+    )
+    if sku_code:
+        stmt = stmt.where(SKU.sku_code == sku_code)
+    if warehouse_id:
+        user.require_warehouse_access(warehouse_id)
+        stmt = stmt.where(func.coalesce(ReturnOrder.warehouse_id, DEFAULT_WAREHOUSE) == warehouse_id)
+    return [return_row(ret, code) for ret, code in db.execute(stmt)
+            if user.can_access_warehouse(ret.warehouse_id or DEFAULT_WAREHOUSE)
+            and user.can_access_store(ret.store_id)]
+
+
+def plan_row(plan, codes):
+    return {
+        "id": plan.id, "plan_no": plan.plan_no, "status": plan.status, "shipment_no": plan.shipment_no,
+        "from_warehouse_id": plan.from_warehouse_id, "to_warehouse_id": plan.to_warehouse_id,
+        "store_id": plan.store_id, "carrier": plan.carrier, "channel_code": plan.channel_code,
+        "planned_eta": plan.planned_eta, "created_by": plan.created_by, "approved_by": plan.approved_by,
+        "created_at": plan.created_at, "note": plan.note,
+        "items": [{"id": i.id, "sku_id": i.sku_id, "sku_code": codes[i.sku_id],
+                   "planned_qty": i.planned_qty, "shipped_qty": i.shipped_qty,
+                   "received_qty": i.received_qty} for i in plan.items],
+    }
+
+
+def plans(db, user, pending=False):
+    codes = sku_codes(db)
+    stmt = select(FbaShipmentPlan).options(selectinload(FbaShipmentPlan.items))
+    if pending:
+        stmt = stmt.where(FbaShipmentPlan.status.in_(("draft", "approved")))
+    return [plan_row(p, codes) for p in db.scalars(stmt.order_by(FbaShipmentPlan.created_at.desc()))
+            if user.can_access_warehouse(p.from_warehouse_id) or user.can_access_warehouse(p.to_warehouse_id)]
+
+
+def stocktake_row(snap: StocktakeSnapshot, codes):
+    return {
+        "id": snap.id, "stocktake_no": snap.stocktake_no, "warehouse_id": snap.warehouse_id,
+        "status": snap.status, "created_by": snap.created_by, "posted_by": snap.posted_by,
+        "created_at": snap.created_at, "posted_at": snap.posted_at, "note": snap.note,
+        "items": [{"id": i.id, "sku_id": i.sku_id, "sku_code": codes[i.sku_id],
+                   "book_on_hand": i.book_on_hand, "counted_on_hand": i.counted_on_hand,
+                   "variance_qty": i.variance_qty, "adjustment_txn_no": i.adjustment_txn_no}
+                  for i in snap.items],
+    }
+
+
+def shipments(db, user, sku_code=None, warehouse_id=None):
+    stmt = (select(Shipment, SKU.sku_code, Warehouse).join(SKU, Shipment.sku_id == SKU.id)
+            .join(Warehouse, Shipment.warehouse_id == Warehouse.id).order_by(Shipment.created_at.desc()))
+    if sku_code:
+        stmt = stmt.where(SKU.sku_code == sku_code)
+    if warehouse_id:
+        user.require_warehouse_access(warehouse_id)
+        stmt = stmt.where(Shipment.warehouse_id == warehouse_id)
+    return [{
+        "id": s.id, "shipment_no": s.shipment_no, "shipment_type": s.shipment_type,
+        "order_id": s.order_id, "warehouse_id": wh.id, "warehouse_code": wh.code,
+        "stock_pool": stock_pool(wh), "sku_id": s.sku_id, "sku_code": code,
+        "qty": s.qty, "carrier": s.carrier, "tracking_no": s.tracking_no,
+        "planned_eta": s.planned_eta.isoformat() if s.planned_eta else None,
+        "estimated_eta": s.estimated_eta.isoformat() if s.estimated_eta else None,
+        "eta_pending": s.estimated_eta is None,
+        "days_until_eta": (s.estimated_eta - DEMO_DATE).days if s.estimated_eta else None,
+        "delay_days": (s.estimated_eta - s.planned_eta).days if s.estimated_eta and s.planned_eta else None,
+        "status": s.status, "note": "模拟物流追踪与在途 ETA，不代表真实承运商或 Amazon 实仓数据",
+    } for s, code, wh in db.execute(stmt) if user.can_access_warehouse(wh.id)]
+
+
+def eta_chart(shipment_rows, inventory):
+    by_pair = {(r["sku_id"], r["warehouse_id"]): r for r in inventory}
+    chart = []
+    for s in shipment_rows:
+        if s["shipment_type"] != "fba_inbound" or s["status"] == "delivered":
+            continue
+        balance = by_pair.get((s["sku_id"], s["warehouse_id"]), {})
+        cover, eta = balance.get("cover_days"), s["days_until_eta"]
+        gap = max(0, round(eta - cover, 1)) if eta is not None and cover is not None else None
+        chart.append({**s, "eta_days": eta, "cover_days": cover, "stockout_gap_days": gap,
+                      "inbound": balance.get("inbound"), "available": balance.get("available")})
+    return chart

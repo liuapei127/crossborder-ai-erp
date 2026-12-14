@@ -1,129 +1,578 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import desc, select
-from sqlalchemy.orm import Session
+from datetime import date
+from typing import Annotated
+from uuid import uuid4
 
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field, StringConstraints
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, selectinload
+
+from app.core.audit import write_audit_log
 from app.core.database import get_db
 from app.core.security import UserContext, get_current_user
-from app.models.entities import InventoryBalance, InventoryTransaction, SKU, Shipment, Warehouse
+from app.domains.inventory import operations as ops, service
+from app.domains.system.router import create_handoff_todo
+from app.models.entities import (
+    SKU, FbaShipmentPlan, FbaShipmentPlanItem, FreightBill, HandoffTodo,
+    InventoryBalance, InventoryTransaction, ReturnOrder, Shipment, StocktakeItem,
+    StocktakeSnapshot, Store, User, Warehouse, utcnow,
+)
 
 router = APIRouter(prefix="/api/inventory", tags=["库存仓储与物流履约"])
 
 
+def inventory_session(request: Request, db: Session = Depends(get_db)):
+    try:
+        # SQLite 忽略 FOR UPDATE，写请求先取得写事务再读取单据和幂等键。
+        if request.method == "POST" and db.get_bind().dialect.name == "sqlite":
+            conn = db.connection()
+            if not conn.connection.driver_connection.in_transaction:
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+        yield db
+    except PermissionError as exc:
+        db.rollback()
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(400, str(exc)) from exc
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "单据或请求键冲突，请刷新后重试") from exc
+
+
+DB = Annotated[Session, Depends(inventory_session)]
+Actor = Annotated[UserContext, Depends(get_current_user)]
+Qty = Annotated[int, Field(strict=True, ge=0)]
+PositiveQty = Annotated[int, Field(strict=True, gt=0)]
+Key = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+Note = Annotated[str, Field(max_length=255)]
+
+
+def _document(db, model, key, number):
+    row = db.scalar(select(model).where((model.id == key) | (number == key)).with_for_update())
+    if not row:
+        raise HTTPException(404, "单据不存在")
+    return row
+
+
+def _require_any(user, *actions):
+    if not any(user.can_do_action(action) for action in actions):
+        raise PermissionError("当前岗位无权执行此操作")
+
+
+def _close_todos(db, ref_id, role=None):
+    stmt = select(HandoffTodo).where(HandoffTodo.ref_id == ref_id, HandoffTodo.status == "open")
+    if role:
+        stmt = stmt.where(HandoffTodo.target_role == role)
+    for todo in db.scalars(stmt):
+        todo.status, todo.is_read, todo.resolved_at = "done", True, utcnow()
+
+
+def _existing(db, key):
+    return db.scalar(select(InventoryTransaction).where(InventoryTransaction.request_key == key))
+
+
+def _balance(db, user, sku_id, warehouse_id):
+    user.require_warehouse_access(warehouse_id)
+    sku = db.get(SKU, sku_id)
+    _, rows = ops.balances(db, user, sku.sku_code, warehouse_id)
+    return rows[0]
+
+
 @router.get("/warehouses")
-def list_warehouses(
-    db: Session = Depends(get_db),
-    user: UserContext = Depends(get_current_user),
-):
-    rows = db.execute(select(Warehouse)).scalars().all()
-    filtered = [w for w in rows if user.can_access_warehouse(w.id)]
-    return {
-        "demo": True,
-        "items": [
-            {"id": w.id, "code": w.code, "name": w.name, "warehouse_type": w.warehouse_type, "status": w.status}
-            for w in filtered
-        ],
-    }
+def list_warehouses(db: DB, user: Actor):
+    return {"demo": True, "items": [
+        {"id": w.id, "code": w.code, "name": w.name, "warehouse_type": w.warehouse_type, "status": w.status}
+        for w in db.scalars(select(Warehouse)) if user.can_access_warehouse(w.id)
+    ]}
 
 
 @router.get("/balances")
-def list_inventory_balances(
-    sku_code: str | None = Query(default=None),
-    warehouse_id: str | None = Query(default=None),
-    db: Session = Depends(get_db),
-    user: UserContext = Depends(get_current_user),
-):
-    if warehouse_id and not user.can_access_warehouse(warehouse_id):
-        raise HTTPException(status_code=403, detail=f"无权查看仓库 {warehouse_id} 的库存数据")
-
-    stmt = (
-        select(InventoryBalance, SKU, Warehouse)
-        .join(SKU, InventoryBalance.sku_id == SKU.id)
-        .join(Warehouse, InventoryBalance.warehouse_id == Warehouse.id)
-    )
-    if sku_code:
-        stmt = stmt.where(SKU.sku_code == sku_code)
-    if warehouse_id:
-        stmt = stmt.where(InventoryBalance.warehouse_id == warehouse_id)
-
-    rows = db.execute(stmt).all()
-    items = []
-    for bal, sku, wh in rows:
-        if not user.can_access_warehouse(wh.id):
-            continue
-        items.append({
-            "id": bal.id,
-            "sku_id": sku.id,
-            "sku_code": sku.sku_code,
-            "sku_title": sku.title,
-            "warehouse_id": wh.id,
-            "warehouse_code": wh.code,
-            "warehouse_name": wh.name,
-            "on_hand": bal.on_hand,
-            "reserved": bal.reserved,
-            "inspection_hold": bal.inspection_hold,
-            "inbound": bal.inbound,
-            "damaged": bal.damaged,
-            "available": bal.available,
-            "available_formula": "on_hand - reserved - damaged - inspection_hold",
-            "avg_age_days": bal.avg_age_days,
-            "inbound_eta": bal.inbound_eta.isoformat() if bal.inbound_eta else None,
-        })
-    return {"demo": True, "formula": "available = on_hand - reserved - damaged - inspection_hold", "items": items}
+def list_inventory_balances(db: DB, user: Actor, sku_code: str | None = None, warehouse_id: str | None = None):
+    as_of, rows = ops.balances(db, user, sku_code, warehouse_id)
+    return {"demo": True, "as_of": as_of, "formula": f"available = {ops.FORMULA}", "items": rows}
 
 
 @router.get("/transactions")
-def list_inventory_transactions(
-    limit: int = Query(default=50, le=200),
-    db: Session = Depends(get_db),
-    user: UserContext = Depends(get_current_user),
-):
-    rows = db.execute(select(InventoryTransaction).order_by(desc(InventoryTransaction.created_at)).limit(limit)).scalars().all()
-    items = [
-        {
-            "id": t.id,
-            "txn_no": t.txn_no,
-            "sku_id": t.sku_id,
-            "warehouse_id": t.warehouse_id,
-            "txn_type": t.txn_type,
-            "qty_delta": t.qty_delta,
-            "ref_type": t.ref_type,
-            "ref_id": t.ref_id,
-            "request_key": t.request_key,
-            "operator_id": t.operator_id,
-            "note": t.note,
-            "created_at": t.created_at.isoformat(),
-        }
-        for t in rows
-        if user.can_access_warehouse(t.warehouse_id)
-    ]
-    return {"demo": True, "items": items}
+def list_inventory_transactions(db: DB, user: Actor, limit: int = Query(50, ge=1, le=200)):
+    return {"demo": True, "items": ops.transactions(db, user, limit)}
 
 
 @router.get("/shipments")
-def list_shipments(
-    db: Session = Depends(get_db),
-    user: UserContext = Depends(get_current_user),
-):
-    rows = db.execute(select(Shipment).order_by(desc(Shipment.created_at))).scalars().all()
-    items = [
-        {
-            "id": s.id,
-            "shipment_no": s.shipment_no,
-            "shipment_type": s.shipment_type,
-            "order_id": s.order_id,
-            "warehouse_id": s.warehouse_id,
-            "sku_id": s.sku_id,
-            "qty": s.qty,
-            "carrier": s.carrier,
-            "tracking_no": s.tracking_no,
-            "planned_eta": s.planned_eta.isoformat() if s.planned_eta else None,
-            "estimated_eta": s.estimated_eta.isoformat() if s.estimated_eta else None,
-            "status": s.status,
-            "note": "模拟物流追踪与在途 ETA，不代表真实承运商或 Amazon 实仓数据",
-        }
-        for s in rows
-        if user.can_access_warehouse(s.warehouse_id)
-    ]
-    return {"demo": True, "items": items}
+def list_shipments(db: DB, user: Actor):
+    return {"demo": True, "items": ops.shipments(db, user)}
+
+
+@router.get("/age-analysis")
+def age_analysis(db: DB, user: Actor, sku_code: str | None = None, warehouse_id: str | None = None):
+    _, rows = ops.balances(db, user, sku_code, warehouse_id)
+    for row in rows:
+        age = row["avg_age_days"] or 0
+        row["age_risk"] = "high_90d" if age >= 90 else "watch_60d" if age >= 60 else "healthy"
+        row["buckets"] = {k: row["on_hand"] if k == row["age_bucket"] else 0 for k in ops.AGE_BUCKETS}
+    return {"demo": True, "basis": "按仓库与 SKU 平均库龄估算，缺少逐批库龄明细", "items": rows}
+
+
+@router.get("/qc-workbench")
+def qc_workbench(db: DB, user: Actor):
+    _, rows = ops.balances(db, user)
+    return {"demo": True, "pending_pos": ops.pending_orders(db, user, ops.sku_codes(db)),
+            "pending_returns": ops.pending_returns(db, user),
+            "holds": [r for r in rows if r["inspection_hold"] > 0]}
+
+
+class QCReceive(BaseModel):
+    sellable_qty: Qty = 0
+    damaged_qty: Qty = 0
+    hold_qty: Qty = 0
+    request_key: str = Field(min_length=1, max_length=71, pattern=r"^\S+$")
+    note: Note = ""
+
+
+@router.post("/rma/{return_id}/qc-receive")
+def qc_receive(return_id: str, body: QCReceive, db: DB, user: Actor):
+    user.require_action("stock")
+    ret = _document(db, ReturnOrder, return_id, ReturnOrder.return_no)
+    wh = ret.warehouse_id or ops.DEFAULT_WAREHOUSE
+    user.require_warehouse_access(wh)
+    user.require_store_access(ret.store_id)
+    total = body.sellable_qty + body.damaged_qty + body.hold_qty
+    if not total:
+        raise HTTPException(400, "实收数量合计必须大于 0")
+
+    # 服务按质检结果拆成多条流水。重放必须与原单所有分桶同时吻合。
+    quantities = {"sellable": body.sellable_qty, "damaged": body.damaged_qty, "hold": body.hold_qty}
+    keys = {f"{body.request_key}:{k}": v for k, v in quantities.items()}
+    txns = list(db.scalars(select(InventoryTransaction).where(InventoryTransaction.request_key.in_(keys))))
+    replay = bool(txns)
+    if replay:
+        if (any(t.ref_type != "return_order" or t.ref_id != ret.return_no or t.sku_id != ret.sku_id
+                or t.warehouse_id != wh for t in txns)
+                or {t.request_key: t.qty_delta for t in txns} != {k: v for k, v in keys.items() if v}):
+            raise HTTPException(400, "request_key 已用于其他质检参数")
+    else:
+        if ret.status not in ("authorized", "received"):
+            raise HTTPException(400, "当前退货单状态不可收货")
+        if total > ret.requested_qty - ret.received_qty:
+            raise HTTPException(400, "实收数量超过退货单剩余待收数量")
+        common = dict(user=user, sku_id=ret.sku_id, warehouse_id=wh, ref_id=ret.return_no)
+        if body.sellable_qty + body.damaged_qty:
+            txns, _, _ = service.post_return_inbound(
+                db, **common, sellable_qty=body.sellable_qty, damaged_qty=body.damaged_qty,
+                request_key=body.request_key,
+            )
+            if body.note:
+                for txn in txns:
+                    txn.note = body.note
+        if body.hold_qty:
+            txn, _, _ = service.post_inbound(
+                db, **common, qty=body.hold_qty, ref_type="return_order", qc_status="hold",
+                request_key=f"{body.request_key}:hold", note=body.note or "退货待检入库",
+            )
+            txns.append(txn)
+        ret.warehouse_id = wh
+        ret.received_qty += total
+        ret.qc_sellable_qty += body.sellable_qty
+        ret.qc_damaged_qty += body.damaged_qty
+        ret.hold_qty = (ret.hold_qty or 0) + body.hold_qty
+        ret.status, ret.qc_by = "received", user.user_id
+        _close_todos(db, ret.return_no, "warehouse")
+        create_handoff_todo(
+            db, title=f"{ret.return_no} 已实收，请复核退货与退款", target_module="rma",
+            ref_id=ret.return_no, ref_type="return_order", target_role="finance",
+            source_role=user.role, source_user_id=user.user_id, store_id=ret.store_id, warehouse_id=wh,
+            detail=f"本次良品 {body.sellable_qty} 件，次品 {body.damaged_qty} 件，待检 {body.hold_qty} 件",
+        )
+        db.commit()
+    return {"demo": True, "idempotent_replay": replay, "txn_nos": [t.txn_no for t in txns],
+            "return_order": ops.return_row(ret, db.get(SKU, ret.sku_id).sku_code),
+            "balance": _balance(db, user, ret.sku_id, wh)}
+
+
+class HoldRelease(BaseModel):
+    sku_id: str
+    warehouse_id: str
+    to_sellable_qty: Qty = 0
+    to_damaged_qty: Qty = 0
+    return_id: str | None = None
+    request_key: Key
+    note: Note = ""
+
+
+@router.post("/hold-release")
+def release_hold(body: HoldRelease, db: DB, user: Actor):
+    user.require_action("stock")
+    user.require_warehouse_access(body.warehouse_id)
+    total = body.to_sellable_qty + body.to_damaged_qty
+    if not total:
+        raise HTTPException(400, "复检数量合计必须大于 0")
+    existing = _existing(db, body.request_key)
+    return_id = body.return_id
+    if existing and not return_id and existing.ref_type == "return_order":
+        return_id = existing.ref_id
+    ret = None
+    if return_id:
+        ret = _document(db, ReturnOrder, return_id, ReturnOrder.return_no)
+    elif not existing:
+        matches = list(db.scalars(select(ReturnOrder).where(
+            ReturnOrder.sku_id == body.sku_id, ReturnOrder.hold_qty > 0,
+            func.coalesce(ReturnOrder.warehouse_id, ops.DEFAULT_WAREHOUSE) == body.warehouse_id,
+        ).with_for_update()))
+        if len(matches) > 1:
+            raise HTTPException(400, "多个退货单待检，请指定退货单")
+        ret = matches[0] if matches else None
+    if ret:
+        user.require_warehouse_access(ret.warehouse_id or ops.DEFAULT_WAREHOUSE)
+        user.require_store_access(ret.store_id)
+        if ret.sku_id != body.sku_id or (ret.warehouse_id or ops.DEFAULT_WAREHOUSE) != body.warehouse_id:
+            raise HTTPException(400, "退货单与复检仓库或 SKU 不符")
+        if not existing and total > (ret.hold_qty or 0):
+            raise HTTPException(400, "复检数量超过退货单待检数量")
+    txn, _, replay = service.release_inspection_hold(
+        db, user=user, sku_id=body.sku_id, warehouse_id=body.warehouse_id,
+        to_sellable_qty=body.to_sellable_qty, to_damaged_qty=body.to_damaged_qty,
+        ref_type="return_order" if ret else "inspection_hold", ref_id=ret.return_no if ret else body.sku_id,
+        request_key=body.request_key, note=body.note,
+    )
+    if ret and not replay:
+        ret.hold_qty -= total
+        ret.qc_sellable_qty += body.to_sellable_qty
+        ret.qc_damaged_qty += body.to_damaged_qty
+        ret.qc_by = user.user_id
+        _close_todos(db, ret.return_no, "warehouse")
+    db.commit()
+    return {"demo": True, "idempotent_replay": replay, "txn_no": txn.txn_no,
+            "return_order": ops.return_row(ret, db.get(SKU, ret.sku_id).sku_code) if ret else None,
+            "balance": _balance(db, user, body.sku_id, body.warehouse_id)}
+
+
+class ScanOutbound(BaseModel):
+    sku_id: str
+    warehouse_id: str
+    qty: PositiveQty
+    ref_id: str | None = Field(default=None, max_length=64)
+    request_key: Key
+    note: Note = ""
+
+
+@router.post("/scan-outbound")
+def scan_outbound(body: ScanOutbound, db: DB, user: Actor):
+    user.require_action("stock")
+    user.require_warehouse_access(body.warehouse_id)
+    sku, wh = db.get(SKU, body.sku_id), db.get(Warehouse, body.warehouse_id)
+    if not sku or not wh:
+        raise HTTPException(404, "SKU 或仓库不存在")
+    ref = body.ref_id or body.request_key[:64]
+    old = _existing(db, body.request_key)
+    if old and (old.ref_type != "scan_outbound" or old.ref_id != ref or old.sku_id != sku.id
+                or old.warehouse_id != wh.id or old.qty_delta != -body.qty or old.operator_id != user.user_id):
+        raise HTTPException(400, "request_key 已用于其他出库参数")
+    txn, _, replay = service.post_outbound(
+        db, user=user, sku_id=sku.id, warehouse_id=wh.id, qty=body.qty, ref_type="scan_outbound",
+        ref_id=ref, request_key=body.request_key, note=body.note,
+    )
+    db.commit()
+    return {"demo": True, "idempotent_replay": replay, "balance": _balance(db, user, sku.id, wh.id),
+            "txn": ops.transaction_row(txn, sku, wh, db.get(User, txn.operator_id))}
+
+
+class PlanLine(BaseModel):
+    sku_id: str
+    planned_qty: PositiveQty
+
+
+class PlanCreate(BaseModel):
+    from_warehouse_id: str
+    to_warehouse_id: str
+    store_id: str
+    carrier: str = Field(default="Demo", min_length=1, max_length=64)
+    channel_code: str = Field(default="FBA", min_length=1, max_length=48)
+    planned_eta: date | None = None
+    items: list[PlanLine] = Field(min_length=1)
+    note: Note = ""
+
+
+class PlanReceive(BaseModel):
+    sku_id: str
+    receive_qty: PositiveQty
+    request_key: Key
+
+
+@router.get("/fba-plans")
+def list_plans(db: DB, user: Actor):
+    return {"demo": True, "items": ops.plans(db, user)}
+
+
+def _save_plan(db, plan):
+    db.commit()
+    return {"demo": True, "plan_id": plan.id, "plan_status": plan.status,
+            **ops.plan_row(plan, ops.sku_codes(db))}
+
+
+@router.post("/fba-plans")
+def create_plan(body: PlanCreate, db: DB, user: Actor):
+    _require_any(user, "stock", "purchase")
+    user.require_warehouse_access(body.from_warehouse_id)
+    user.require_store_access(body.store_id)
+    source = db.get(Warehouse, body.from_warehouse_id)
+    dest = db.get(Warehouse, body.to_warehouse_id)
+    store = db.get(Store, body.store_id)
+    if not source or not dest or not store:
+        raise HTTPException(404, "仓库或店铺不存在")
+    if source.id == dest.id or not dest.warehouse_type.startswith("fba_"):
+        raise HTTPException(400, "目的仓必须是不同的 FBA 仓")
+    if len({i.sku_id for i in body.items}) != len(body.items):
+        raise HTTPException(400, "计划中同一 SKU 只能出现一次")
+    codes = ops.sku_codes(db)
+    if any(i.sku_id not in codes for i in body.items):
+        raise HTTPException(400, "SKU 不存在")
+    plan = FbaShipmentPlan(
+        id=uuid4().hex, plan_no=f"TRF-{uuid4().hex[:12].upper()}", created_by=user.user_id,
+        status="draft", **body.model_dump(exclude={"items"}),
+        items=[FbaShipmentPlanItem(id=uuid4().hex, **i.model_dump()) for i in body.items],
+    )
+    db.add(plan)
+    return _save_plan(db, plan)
+
+
+def _source_plan(db, user, plan_id, *statuses):
+    plan = _document(db, FbaShipmentPlan, plan_id, FbaShipmentPlan.plan_no)
+    user.require_warehouse_access(plan.from_warehouse_id)
+    if plan.status not in statuses:
+        raise HTTPException(400, "当前调拨计划状态不允许此操作")
+    return plan
+
+
+@router.post("/fba-plans/{plan_id}/approve-lock")
+def approve_plan(plan_id: str, db: DB, user: Actor):
+    _require_any(user, "stock", "purchase", "final")
+    plan = _source_plan(db, user, plan_id, "draft")
+    for item in plan.items:
+        service.reserve_stock(
+            db, user=user, sku_id=item.sku_id, warehouse_id=plan.from_warehouse_id,
+            qty=item.planned_qty, ref_type="fba_plan", ref_id=plan.plan_no,
+            request_key=f"fba-lock:{plan.id}:{item.id}",
+        )
+    plan.status, plan.approved_by = "approved", user.user_id
+    return _save_plan(db, plan)
+
+
+@router.post("/fba-plans/{plan_id}/cancel")
+def cancel_plan(plan_id: str, db: DB, user: Actor):
+    _require_any(user, "stock", "purchase")
+    plan = _source_plan(db, user, plan_id, "draft", "approved")
+    if plan.status == "approved":
+        for item in plan.items:
+            service.release_reserved_stock(
+                db, user=user, sku_id=item.sku_id, warehouse_id=plan.from_warehouse_id,
+                qty=item.planned_qty, ref_type="fba_plan", ref_id=plan.plan_no,
+                request_key=f"fba-cancel:{plan.id}:{item.id}",
+            )
+    plan.status = "cancelled"
+    return _save_plan(db, plan)
+
+
+@router.post("/fba-plans/{plan_id}/ship")
+def ship_plan(plan_id: str, db: DB, user: Actor):
+    user.require_action("stock")
+    plan = _source_plan(db, user, plan_id, "approved")
+    plan.shipment_no = f"FBA-INB-{uuid4().hex[:12].upper()}"
+    # Shipment 只有一个 SKU。首行使用主货件号，其余行沿用相同跟踪号。
+    for index, item in enumerate(plan.items, start=1):
+        service.ship_fba_transfer(
+            db, user=user, sku_id=item.sku_id, from_warehouse_id=plan.from_warehouse_id,
+            to_warehouse_id=plan.to_warehouse_id, qty=item.planned_qty, ref_id=plan.plan_no,
+            eta=plan.planned_eta, request_key=f"fba-ship:{plan.id}:{item.id}",
+        )
+        item.shipped_qty = item.planned_qty
+        db.add(Shipment(
+            id=uuid4().hex, shipment_type="fba_inbound", warehouse_id=plan.to_warehouse_id,
+            shipment_no=plan.shipment_no if index == 1 else f"{plan.shipment_no}-{index}",
+            sku_id=item.sku_id, qty=item.shipped_qty, carrier=plan.carrier, tracking_no=plan.shipment_no,
+            planned_eta=plan.planned_eta, estimated_eta=plan.planned_eta, status="shipped",
+            request_key=f"fba-shipment:{item.id}",
+        ))
+    plan.status = "shipped"
+    return _save_plan(db, plan)
+
+
+@router.post("/fba-plans/{plan_id}/receive")
+def receive_plan(plan_id: str, body: PlanReceive, db: DB, user: Actor):
+    user.require_action("stock")
+    plan = _document(db, FbaShipmentPlan, plan_id, FbaShipmentPlan.plan_no)
+    user.require_warehouse_access(plan.to_warehouse_id)
+    item = next((i for i in plan.items if i.sku_id == body.sku_id), None)
+    if not item:
+        raise HTTPException(400, "签收 SKU 不在计划中")
+    txn = _existing(db, body.request_key)
+    replay = txn is not None
+    if txn:
+        if (txn.txn_type != "receive_fba_transfer" or txn.ref_id != plan.plan_no
+                or txn.sku_id != item.sku_id or txn.warehouse_id != plan.to_warehouse_id
+                or txn.qty_delta != body.receive_qty):
+            raise HTTPException(400, "request_key 已用于其他签收参数")
+    else:
+        if item.received_qty + body.receive_qty > item.shipped_qty:
+            raise HTTPException(400, "签收数量超过在途待收数量")
+        if plan.status not in ("shipped", "partially_received"):
+            raise HTTPException(400, "当前计划状态不允许签收")
+        txn, _, replay = service.receive_fba_transfer(
+            db, user=user, sku_id=item.sku_id, to_warehouse_id=plan.to_warehouse_id,
+            qty=body.receive_qty, ref_id=plan.plan_no, request_key=body.request_key,
+        )
+        if not replay:
+            item.received_qty += body.receive_qty
+            complete = all(i.received_qty == i.shipped_qty for i in plan.items)
+            plan.status = "received" if complete else "partially_received"
+            if complete:
+                keys = [f"fba-shipment:{i.id}" for i in plan.items]
+                for shipment in db.scalars(select(Shipment).where(
+                    (Shipment.shipment_no == plan.shipment_no) | Shipment.request_key.in_(keys)
+                )):
+                    shipment.status = "delivered"
+        db.commit()
+    return {"demo": True, "idempotent_replay": replay, "plan_status": plan.status,
+            "plan_no": plan.plan_no, "shipment_no": plan.shipment_no, "txn_no": txn.txn_no,
+            "item_received_qty": item.received_qty, "item_remaining_qty": item.shipped_qty - item.received_qty}
+
+
+class StocktakeCreate(BaseModel):
+    warehouse_id: str
+    note: Note = ""
+
+
+class CountLine(BaseModel):
+    sku_id: str
+    counted_on_hand: Qty
+
+
+class StocktakeCount(BaseModel):
+    items: list[CountLine] = Field(min_length=1)
+
+
+@router.get("/stocktakes")
+def list_stocktakes(db: DB, user: Actor):
+    stmt = select(StocktakeSnapshot).options(selectinload(StocktakeSnapshot.items))
+    codes = ops.sku_codes(db)
+    return {"demo": True, "items": [
+        ops.stocktake_row(snap, codes) for snap in db.scalars(stmt.order_by(StocktakeSnapshot.created_at.desc()))
+        if user.can_access_warehouse(snap.warehouse_id)
+    ]}
+
+
+def _save_snapshot(db, snap):
+    db.commit()
+    return {"demo": True, "stocktake_id": snap.id, **ops.stocktake_row(snap, ops.sku_codes(db))}
+
+
+@router.post("/stocktakes")
+def create_stocktake(body: StocktakeCreate, db: DB, user: Actor):
+    user.require_action("stock")
+    user.require_warehouse_access(body.warehouse_id)
+    if not db.get(Warehouse, body.warehouse_id):
+        raise HTTPException(404, "仓库不存在")
+    rows = db.scalars(select(InventoryBalance).where(InventoryBalance.warehouse_id == body.warehouse_id))
+    snap = StocktakeSnapshot(
+        id=uuid4().hex, stocktake_no=f"STK-{uuid4().hex[:12].upper()}", warehouse_id=body.warehouse_id,
+        status="draft", created_by=user.user_id, note=body.note,
+        items=[StocktakeItem(id=uuid4().hex, sku_id=b.sku_id, book_on_hand=b.on_hand) for b in rows],
+    )
+    db.add(snap)
+    return _save_snapshot(db, snap)
+
+
+def _open_snapshot(db, user, stocktake_id):
+    user.require_action("stock")
+    snap = _document(db, StocktakeSnapshot, stocktake_id, StocktakeSnapshot.stocktake_no)
+    user.require_warehouse_access(snap.warehouse_id)
+    if snap.status == "posted":
+        raise HTTPException(400, "盘点已经过账")
+    return snap
+
+
+@router.post("/stocktakes/{stocktake_id}/count")
+def count_stocktake(stocktake_id: str, body: StocktakeCount, db: DB, user: Actor):
+    snap = _open_snapshot(db, user, stocktake_id)
+    lines = {i.sku_id: i for i in snap.items}
+    for count in body.items:
+        item = lines.pop(count.sku_id, None)
+        if not item:
+            raise HTTPException(400, "SKU 重复或不在盘点快照中")
+        item.counted_on_hand = count.counted_on_hand
+        item.variance_qty = count.counted_on_hand - item.book_on_hand
+    snap.status = "counted"
+    return _save_snapshot(db, snap)
+
+
+@router.post("/stocktakes/{stocktake_id}/post")
+def post_stocktake(stocktake_id: str, db: DB, user: Actor):
+    snap = _open_snapshot(db, user, stocktake_id)
+    if snap.status != "counted":
+        raise HTTPException(400, "请先录入实盘数量")
+    for item in snap.items:
+        if item.variance_qty:
+            txn, _, _ = service.post_stocktake_adjustment(
+                db, user=user, sku_id=item.sku_id, warehouse_id=snap.warehouse_id,
+                variance_qty=item.variance_qty, ref_id=snap.stocktake_no,
+                request_key=f"stk:{snap.id}:{item.id}", note=snap.note,
+            )
+            item.adjustment_txn_no = txn.txn_no
+    snap.status, snap.posted_by, snap.posted_at = "posted", user.user_id, utcnow()
+    return _save_snapshot(db, snap)
+
+
+@router.get("/logistics-overview")
+def logistics_overview(db: DB, user: Actor):
+    shipments = ops.shipments(db, user)
+    _, balances = ops.balances(db, user)
+    return {"demo": True, "as_of": ops.DEMO_DATE, "pending_plans": ops.plans(db, user, pending=True),
+            "shipments": shipments, "eta_vs_stockout_chart": ops.eta_chart(shipments, balances),
+            "pending_rma_parcels": [r for r in ops.pending_returns(db, user) if r["status"] == "authorized"]}
+
+
+def _require_money(user):
+    if not user.can_view_money:
+        raise HTTPException(403, "仓库岗位无权查看物流费用账单")
+
+
+def _bill_row(bill):
+    return {
+        "id": bill.id, "bill_no": bill.bill_no, "store_id": bill.store_id,
+        "marketplace": bill.marketplace, "shipment_ref": bill.shipment_ref, "sku_code": bill.sku_code,
+        "qty": bill.qty, "carrier": bill.carrier, "channel_code": bill.channel_code,
+        "currency": bill.currency, "base_amount": float(bill.base_amount),
+        "inspection_fee": float(bill.inspection_fee), "total_amount": float(bill.total_amount),
+        "quote_amount": float(bill.quote_amount), "status": bill.status, "note": bill.note,
+        "created_at": bill.created_at, "booked_at": bill.booked_at,
+    }
+
+
+@router.get("/freight-bills")
+def freight_bills(db: DB, user: Actor):
+    _require_money(user)
+    return {"demo": True, "items": [
+        _bill_row(b) for b in db.scalars(select(FreightBill)) if user.can_access_store(b.store_id)
+    ]}
+
+
+@router.post("/freight-bills/{bill_id}/confirm")
+def confirm_freight(bill_id: str, db: DB, user: Actor):
+    _require_money(user)
+    user.require_action("refund")
+    user.require_roles(("finance", "admin"))
+    bill = _document(db, FreightBill, bill_id, FreightBill.bill_no)
+    user.require_store_access(bill.store_id)
+    replay = bill.status == "booked"
+    if not replay:
+        if bill.status not in ("pending_approval", "approved_pending_book"):
+            raise HTTPException(400, "当前账单状态不可入账")
+        bill.status, bill.booked_at = "booked", utcnow()
+        _close_todos(db, bill.bill_no)
+        write_audit_log(db, user_id=user.user_id, action="inventory.confirm_freight_bill",
+                        resource_type="freight_bill", resource_id=bill.bill_no,
+                        detail=f"确认物流费用 {bill.total_amount} {bill.currency}")
+        db.commit()
+    return {"demo": True, "idempotent_replay": replay, **_bill_row(bill)}

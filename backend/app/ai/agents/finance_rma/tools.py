@@ -8,7 +8,6 @@ from __future__ import annotations
 """
 
 from collections import Counter
-from datetime import date
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -17,7 +16,8 @@ from app.ai.registry import agent_registry, tool_registry
 from app.ai.schemas import AIScenarioResponse, EvidenceItem, FindingItem, GraphStepTrace, RecommendationItem
 from app.core.security import UserContext
 from app.domains.finance_rma.router import compute_profit_breakdown
-from app.models.entities import ReturnOrder, SKU
+from app.domains.finance_rma.service import DEMO_DATE, visible
+from app.models.entities import CustomerTicket, ProductReview, ReturnOrder, SettlementBatch, SKU
 
 
 @tool_registry.register(
@@ -35,7 +35,7 @@ def get_profit_breakdown(db: Session, user: UserContext, sku_code: str | None = 
     name="get_return_insights",
     owner="finance_rma",
     domain="finance_rma",
-    description="按权限范围统计退货原因枚举分布、次品数量和代表性客户反馈文本",
+    description="按权限范围统计退货原因、次品数量及客户反馈，关联同店铺可见的评价与工单",
 )
 def get_return_insights(db: Session, user: UserContext, sku_code: str | None = None) -> dict:
     skus = {k.id: k.sku_code for k in db.execute(select(SKU)).scalars().all()}
@@ -56,7 +56,21 @@ def get_return_insights(db: Session, user: UserContext, sku_code: str | None = N
             "comment": r.customer_comment,
         })
     counts = Counter(x["reason_category"] for x in filtered)
+    reviews = [
+        {"review_no": r.review_no, "sku_code": skus[r.sku_id], "store_id": r.store_id,
+         "topic": r.topic, "rating": r.rating, "content": r.content}
+        for r in db.scalars(visible(select(ProductReview), ProductReview, user))
+        if not sku_code or skus[r.sku_id] == sku_code
+    ]
+    tickets = [
+        {"ticket_no": t.ticket_no, "sku_code": t.sku_code, "store_id": t.store_id,
+         "subject": t.subject, "status": t.status, "message": t.customer_message}
+        for t in db.scalars(visible(select(CustomerTicket), CustomerTicket, user))
+        if not sku_code or t.sku_code == sku_code
+    ]
     return {
+        "reviews": reviews,
+        "tickets": tickets,
         "sample_count": len(filtered),
         "category_distribution": dict(counts),
         "allowed_enum": ["size_mismatch", "quality_defect", "packaging_damaged", "not_as_described", "buyer_remorse"],
@@ -76,6 +90,10 @@ def get_return_insights(db: Session, user: UserContext, sku_code: str | None = N
 def run_agent_08(db: Session, user: UserContext, params: dict) -> AIScenarioResponse:
     sku_code = params.get("sku_code")
     profit = get_profit_breakdown(db, user, sku_code=sku_code)
+    delayed = list(db.scalars(visible(select(SettlementBatch), SettlementBatch, user).where(
+        SettlementBatch.store_id.in_({row["store_id"] for row in profit["items"]}),
+        SettlementBatch.status != "reconciled", SettlementBatch.delay_hours > 0,
+    )))
     drops = sorted([x for x in profit["items"] if x["profit_delta"] < 0], key=lambda x: x["profit_delta"])
 
     if drops:
@@ -117,6 +135,13 @@ def run_agent_08(db: Session, user: UserContext, params: dict) -> AIScenarioResp
         )
         for x in profit["items"]
     ]
+    limitations = [profit["notice"], profit["formula"], f"未计入费用项：{', '.join(profit['excluded_items'])}"]
+    for batch in delayed:
+        warning = f"{batch.batch_no} 结算单迟到 {batch.delay_hours}h，当前贡献利润为快照暂估，待对账复核。"
+        summary += warning
+        limitations.append(warning)
+        evidence.append(EvidenceItem(source_type="erp_table", source_id=batch.batch_no,
+                                     metric="delay_hours", value=batch.delay_hours, unit="h"))
     return AIScenarioResponse(
         scenario="profit_attribution",
         agent_id="Agent 08",
@@ -129,8 +154,8 @@ def run_agent_08(db: Session, user: UserContext, params: dict) -> AIScenarioResp
         ],
         evidence=evidence,
         data_as_of=profit["recent_range"],
-        confidence=0.93,
-        limitations=[profit["notice"], f"未计入费用项：{', '.join(profit['excluded_items'])}"],
+        confidence=0.75 if delayed else 0.93,
+        limitations=limitations,
         graph_trace=[GraphStepTrace(node="compute_profit_variance", summary="确定性计算近7天 vs 前7天利润差异"), GraphStepTrace(node="qwen_attribute", summary=model_used)],
         model_used=model_used,
     )
@@ -149,11 +174,8 @@ def run_agent_09(db: Session, user: UserContext, params: dict) -> AIScenarioResp
     sku_code = params.get("sku_code")
     rma = get_return_insights(db, user, sku_code=sku_code)
     dist = rma["category_distribution"]
-    fallback = (
-        f"【演示数据】共分析 {rma['sample_count']} 条退货样本，原因分布：{dist}。"
-        f"其中 SKU-A100 退货高度集中在 size_mismatch（尺寸不符）与 packaging_damaged（外箱压损），"
-        f"且质检次品已隔离入 damaged 不可售，建议同步优化详情页尺寸图并反馈供应商加厚护角包装。"
-    )
+    fallback = f"【演示数据】共分析 {rma['sample_count']} 条退货样本，原因分布：{dist}。"
+    feedback = f"另核对 {len(rma['reviews'])} 条评价和 {len(rma['tickets'])} 张工单，未计入退货单数。"
     summary, model_used = invoke_qwen_text(
         "你是跨境售后质量分析专家。仅使用允许的退货枚举类别总结样本分布、代表性反馈与改进建议，若样本数较少需标注置信度限制。",
         f"退货统计数据：{rma}",
@@ -171,20 +193,28 @@ def run_agent_09(db: Session, user: UserContext, params: dict) -> AIScenarioResp
         )
         for k, v in dist.items()
     ]
+    for review in rma["reviews"]:
+        evidence.append(EvidenceItem(source_type="erp_table", source_id=review["review_no"],
+                                     metric="rating", value=review["rating"], unit="星",
+                                     calculation_note=f"{review['sku_code']} {review['topic']}"))
+    for ticket in rma["tickets"]:
+        evidence.append(EvidenceItem(source_type="erp_table", source_id=ticket["ticket_no"],
+                                     metric="ticket_status", value=ticket["status"],
+                                     calculation_note=ticket["subject"]))
     return AIScenarioResponse(
         scenario="return_insights",
         agent_id="Agent 09",
         owner="finance_rma",
-        summary=summary,
+        summary=summary + feedback,
         findings=[
-            FindingItem(title="退货高度集中在尺寸不符与包装压损", severity="high", detail=f"样本分布：{dist}（总计 {rma['sample_count']} 单）。", sku_code=sku_code or "SKU-A100")
+            FindingItem(title="退货原因及买家反馈", detail=f"退货分布：{dist}。{feedback}", sku_code=sku_code)
         ],
         recommendations=[
-            RecommendationItem(action="通知商品与 Listing 负责人补齐精确尺寸示意图", priority="P0", rationale="size_mismatch 占比最高"),
-            RecommendationItem(action="向供应商反馈外箱护角破损问题", priority="P1", rationale="降低 packaging_damaged 次品损耗"),
+            RecommendationItem(action="逐单核对评价、工单与质检记录", priority="P1",
+                               rationale="同一买家的多次反馈可能对应同一笔退货"),
         ],
         evidence=evidence,
-        data_as_of=date.today().isoformat(),
+        data_as_of=DEMO_DATE.isoformat(),
         confidence=0.81 if rma["sample_count"] >= 4 else 0.6,
         limitations=["样本量偏小时需人工复核分类结果；退款金额严格由业务规则控制，不由 AI 决定"],
         graph_trace=[GraphStepTrace(node="aggregate_rma_enum", summary=f"统计 {rma['sample_count']} 条退货记录"), GraphStepTrace(node="qwen_cluster", summary=model_used)],

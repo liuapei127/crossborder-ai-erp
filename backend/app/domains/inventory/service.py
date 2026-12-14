@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 """
-【成员 C 核心契约】统一库存事务服务。
+【库存核心契约】统一库存事务服务。
 全系统唯一允许变更 inventory_balances 的入口：
-- post_inbound: 组长采购收货入库调用
-- post_outbound: 成员 B 销售订单发货调用
-- post_return_inbound: 成员 D 退货质检入库调用（次品绝不进入可用库存）
+- post_inbound: 采购收货入库调用
+- post_outbound: 销售订单发货调用
+- post_return_inbound: 退货质检入库调用（次品绝不进入可用库存）
 所有操作强制校验 request_key 幂等与仓库数据权限，并写入 inventory_transactions 与 audit_logs。
 """
 

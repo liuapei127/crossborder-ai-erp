@@ -8,7 +8,7 @@ from app.core.database import get_db
 from app.core.security import UserContext, get_current_user
 from app.models.entities import InventoryBalance, InventoryTransaction, SKU, Shipment, Warehouse
 
-router = APIRouter(prefix="/api/inventory", tags=["[C] 库存仓储与物流履约"])
+router = APIRouter(prefix="/api/inventory", tags=["库存仓储与物流履约"])
 
 
 @router.get("/warehouses")

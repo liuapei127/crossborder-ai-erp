@@ -55,7 +55,7 @@ export function DashboardPage({ userVersion }: { userVersion: number }) {
         <div>
           <h1 className="text-xl font-bold text-slate-900">经营驾驶舱 & 每日 AI 晨报</h1>
           <p className="text-xs text-slate-500">
-            负责人：组长 · 严守分币种核算（USD/GBP 绝不混加），Agent 11 采用 LangGraph 并行扇出-扇入工作流
+            严守分币种核算（USD/GBP 绝不混加），Agent 11 采用 LangGraph 并行扇出-扇入工作流
           </p>
         </div>
         <Button onClick={triggerMorningBrief} disabled={loadingBrief}>

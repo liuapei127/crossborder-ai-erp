@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 """
-【组长核心 LangGraph #2】Agent 11 经营诊断与每日 AI 晨报（LangGraph 并行扇出 Fan-out / 扇入 Fan-in 工作流）
+【核心 LangGraph #2】Agent 11 经营诊断与每日 AI 晨报（LangGraph 并行扇出 Fan-out / 扇入 Fan-in 工作流）
 图结构：
                 ┌─> branch_sales_ads (B工具) ─────┐
   START -> init ├─> branch_inventory_eta (C工具) ─┼─> executive_synthesis (Qwen) -> END
@@ -216,7 +216,7 @@ def build_morning_brief_graph(db: Session, user: UserContext):
     scenario_key="morning_brief",
     agent_id="Agent 11",
     name="经营诊断与 AI 晨报",
-    owner="leader",
+    owner="core",
     priority="P0",
     tech_stack=["LangGraph Parallel Fan-out/Fan-in", "Tool Registry", "Qwen"],
     description="并行汇总销售/广告、库存/物流、财务/售后三大领域事实，生成带证据的每日经营晨报",
@@ -234,7 +234,7 @@ def run_agent_11(db: Session, user: UserContext, params: dict) -> AIScenarioResp
     return AIScenarioResponse(
         scenario="morning_brief",
         agent_id="Agent 11",
-        owner="leader",
+        owner="core",
         summary=final_state["summary"],
         findings=[FindingItem(**f) for f in final_state["findings"]],
         recommendations=[RecommendationItem(**r) for r in final_state["recommendations"]],

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 """
-【成员 B 独占 AI 目录】销售订单与广告投放：
+【销售与广告 AI 模块】销售订单与广告投放：
 - 只读工具：get_sku_sales_metrics / get_ad_metrics
 - Agent 04：销售异常诊断
 - Agent 05：广告投放诊断（先确定性聚合 ACOS/ROAS，再由 Qwen 解释）
@@ -20,7 +20,7 @@ from app.models.entities import AdCampaign, AdDailyFact, SKU, SalesOrder, SalesO
 
 @tool_registry.register(
     name="get_sku_sales_metrics",
-    owner="B",
+    owner="sales_ads",
     domain="sales_ads",
     description="按权限范围查询最近 7 天与前 7 天 SKU 销量及日均销量趋势",
 )
@@ -70,7 +70,7 @@ def get_sku_sales_metrics(db: Session, user: UserContext, sku_code: str | None =
 
 @tool_registry.register(
     name="get_ad_metrics",
-    owner="B",
+    owner="sales_ads",
     domain="sales_ads",
     mode="calc",
     description="按店铺/SKU/币种/归因窗口先聚合 spend 与 attributed_sales，再计算 ACOS 与 ROAS（含近7天对比前7天）",
@@ -151,7 +151,7 @@ def get_ad_metrics(db: Session, user: UserContext, sku_code: str | None = None, 
     scenario_key="sales_anomaly",
     agent_id="Agent 04",
     name="销售异常诊断",
-    owner="B",
+    owner="sales_ads",
     priority="P1",
     tech_stack=["LangChain", "Qwen", "Deterministic Metrics"],
     description="识别近期销量波动并给出候选业务因素与复核证据",
@@ -181,7 +181,7 @@ def run_agent_04(db: Session, user: UserContext, params: dict) -> AIScenarioResp
     return AIScenarioResponse(
         scenario="sales_anomaly",
         agent_id="Agent 04",
-        owner="B",
+        owner="sales_ads",
         summary=summary,
         findings=[FindingItem(title="销售趋势监控完成", severity="info", detail=f"覆盖 {len(metrics['items'])} 个在权 SKU。")],
         recommendations=[RecommendationItem(action="重点复核高广告占比 SKU 的自然单与广告单结构", priority="P1", rationale="避免高 ACOS 换取低质量销量")],
@@ -198,7 +198,7 @@ def run_agent_04(db: Session, user: UserContext, params: dict) -> AIScenarioResp
     scenario_key="ad_diagnosis",
     agent_id="Agent 05",
     name="广告投放诊断",
-    owner="B",
+    owner="sales_ads",
     priority="P0/P1",
     tech_stack=["LangChain", "Qwen", "Strict Window Aggregation"],
     description="按同店铺/币种/归因窗口聚合 ACOS/ROAS，识别低效活动并生成优化建议",
@@ -248,7 +248,7 @@ def run_agent_05(db: Session, user: UserContext, params: dict) -> AIScenarioResp
     return AIScenarioResponse(
         scenario="ad_diagnosis",
         agent_id="Agent 05",
-        owner="B",
+        owner="sales_ads",
         summary=summary,
         findings=findings,
         recommendations=[

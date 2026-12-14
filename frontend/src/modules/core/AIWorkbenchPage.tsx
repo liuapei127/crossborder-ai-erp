@@ -81,7 +81,7 @@ export function AIWorkbenchPage({ userVersion }: { userVersion: number }) {
       <div>
         <h1 className="text-xl font-bold text-slate-900">AI 工作台 · 12 Agent 注册表 / Hybrid RAG / HITL 审批中心</h1>
         <p className="text-xs text-slate-500">
-          负责人：组长 · 集中展示 LangChain + LangGraph + Hybrid RAG (BM25+向量 RRF) + 5 人白名单工具治理底座
+          集中展示 LangChain + LangGraph + Hybrid RAG (BM25+向量 RRF) + 全业务域白名单工具治理底座
         </p>
       </div>
 
@@ -191,7 +191,7 @@ export function AIWorkbenchPage({ userVersion }: { userVersion: number }) {
                       {a.agent_id} · {a.name}
                     </span>
                     <div className="flex gap-1">
-                      <Badge tone={a.owner === "leader" ? "indigo" : "slate"}>{a.owner}</Badge>
+                      <Badge tone={a.owner === "core" ? "indigo" : "slate"}>{a.owner}</Badge>
                       <Badge tone={a.priority === "P0" ? "rose" : "sky"}>{a.priority}</Badge>
                     </div>
                   </div>
@@ -211,7 +211,7 @@ export function AIWorkbenchPage({ userVersion }: { userVersion: number }) {
           <Card>
             <CardHeader className="flex items-center gap-2">
               <Wrench className="h-4 w-4 text-indigo-600" />
-              <span className="text-sm font-semibold">白名单 Tool Registry（全组只读工具）</span>
+              <span className="text-sm font-semibold">白名单 Tool Registry（业务域只读工具）</span>
             </CardHeader>
             <CardContent className="space-y-2 text-xs">
               {registry.tools.map((t) => (
@@ -219,7 +219,7 @@ export function AIWorkbenchPage({ userVersion }: { userVersion: number }) {
                   <div className="flex items-center justify-between">
                     <span className="font-mono font-semibold text-indigo-700">{t.name}</span>
                     <div className="flex gap-1">
-                      <Badge tone="slate">归属: {t.owner}</Badge>
+                      <Badge tone="slate">业务域: {t.owner}</Badge>
                       <Badge tone="emerald">{t.mode}</Badge>
                     </div>
                   </div>

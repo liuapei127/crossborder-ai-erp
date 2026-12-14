@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 """
-【成员 C 独占 AI 目录】库存仓储与物流履约：
+【库存与物流 AI 模块】库存仓储与物流履约：
 - 只读工具：get_sku_inventory / get_shipment_eta_risks
 - Agent 06：库存健康与风险（P0 核心：缺货 / 滞销 / 库龄预警）
 - Agent 07：物流 ETA 与履约风险（P1 演示：在途延误导致断货日期计算）
@@ -20,7 +20,7 @@ from app.models.entities import InventoryBalance, SKU, SalesOrder, SalesOrderIte
 
 @tool_registry.register(
     name="get_sku_inventory",
-    owner="C",
+    owner="inventory",
     domain="inventory",
     description="按用户仓库权限查询 SKU 五口径库存（现有/锁定/待检/在途/次品/可用）及覆盖天数",
 )
@@ -93,7 +93,7 @@ def get_sku_inventory(
 
 @tool_registry.register(
     name="get_shipment_eta_risks",
-    owner="C",
+    owner="inventory",
     domain="inventory",
     mode="calc",
     description="计算在途 FBA/头程物流延误对库存覆盖日期和断货风险的影响",
@@ -138,7 +138,7 @@ def get_shipment_eta_risks(db: Session, user: UserContext, sku_code: str | None 
     scenario_key="inventory_health",
     agent_id="Agent 06",
     name="库存健康与风险",
-    owner="C",
+    owner="inventory",
     priority="P0",
     tech_stack=["LangChain", "Qwen", "Deterministic Stock Rules"],
     description="识别缺货、低覆盖、滞销和库龄风险并区分可用/锁定/在途/次品口径",
@@ -191,7 +191,7 @@ def run_agent_06(db: Session, user: UserContext, params: dict) -> AIScenarioResp
     return AIScenarioResponse(
         scenario="inventory_health",
         agent_id="Agent 06",
-        owner="C",
+        owner="inventory",
         summary=summary,
         findings=findings,
         recommendations=[
@@ -211,7 +211,7 @@ def run_agent_06(db: Session, user: UserContext, params: dict) -> AIScenarioResp
     scenario_key="logistics_eta_risk",
     agent_id="Agent 07",
     name="物流 ETA 与履约风险",
-    owner="C",
+    owner="inventory",
     priority="P1",
     tech_stack=["LangChain", "Qwen", "ETA Gap Calculator"],
     description="评估在途运输延误对库存覆盖日期与潜在断货窗口的影响",
@@ -258,7 +258,7 @@ def run_agent_07(db: Session, user: UserContext, params: dict) -> AIScenarioResp
     return AIScenarioResponse(
         scenario="logistics_eta_risk",
         agent_id="Agent 07",
-        owner="C",
+        owner="inventory",
         summary=summary,
         findings=findings,
         recommendations=[

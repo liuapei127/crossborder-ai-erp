@@ -43,7 +43,7 @@ export function FinanceRmaPage({ mode, userVersion }: { mode: "finance" | "rma";
             {mode === "finance" ? "财务中心（多币种 SKU 贡献利润核算）" : "售后中心（RMA 退货质检 & 退款追踪）"}
           </h1>
           <p className="text-xs text-slate-500">
-            负责人：成员 D · 负责贡献利润口径、退货退款及 Agent 08（利润归因 P0）与 Agent 09（售后退货洞察）
+            贡献利润口径、退货退款及 Agent 08（利润归因 P0）与 Agent 09（售后退货洞察）
           </p>
         </div>
         <Button size="sm" onClick={() => runAgent(mode === "finance" ? "profit_attribution" : "return_insights")} disabled={loadingAi}>
@@ -52,7 +52,7 @@ export function FinanceRmaPage({ mode, userVersion }: { mode: "finance" | "rma";
         </Button>
       </div>
 
-      <AIPanel title="成员 D · 财务与售后 AI 洞察面板" result={aiResult} loading={loadingAi} error={err} />
+      <AIPanel title="财务与售后 AI 洞察面板" result={aiResult} loading={loadingAi} error={err} />
 
       {mode === "finance" && profit && (
         <Card>

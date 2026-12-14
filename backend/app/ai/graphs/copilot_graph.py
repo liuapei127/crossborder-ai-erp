@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 """
-【组长核心 LangGraph #1】Agent 10 全局 ERP Copilot（意图路由 + 权限校验 + 混合 RAG + 跨模块白名单工具编排）
+【核心 LangGraph #1】Agent 10 全局 ERP Copilot（意图路由 + 权限校验 + 混合 RAG + 跨模块白名单工具编排）
 图结构：
   START -> classify_intent
     ├─ (rag)  -> run_hybrid_rag -> synthesize_answer -> END
@@ -306,7 +306,7 @@ def build_copilot_graph(db: Session, user: UserContext):
     scenario_key="global_copilot",
     agent_id="Agent 10",
     name="全局 ERP Copilot",
-    owner="leader",
+    owner="core",
     priority="P0",
     tech_stack=["LangGraph Router", "Hybrid RAG", "RBAC Tool Registry", "Qwen"],
     description="自然语言意图路由，跨模块调用 A/B/C/D 白名单只读工具或混合 RAG 知识库，带证据与越权拦截",
@@ -321,7 +321,7 @@ def run_agent_10(db: Session, user: UserContext, params: dict) -> AIScenarioResp
         success=not is_denied,
         scenario="global_copilot",
         agent_id="Agent 10",
-        owner="leader",
+        owner="core",
         summary=final_state.get("summary", ""),
         findings=[FindingItem(**f) for f in final_state.get("findings", [])],
         recommendations=[RecommendationItem(**r) for r in final_state.get("recommendations", [])],

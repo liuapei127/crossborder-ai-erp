@@ -43,7 +43,7 @@ export function SalesAdsPage({ mode, userVersion }: { mode: "sales" | "ads"; use
             {mode === "sales" ? "销售中心（订单管理）" : "广告中心（日事实与 ACOS/ROAS 诊断）"}
           </h1>
           <p className="text-xs text-slate-500">
-            负责人：成员 B · 负责销售订单、广告投放以及 Agent 04（销售异常诊断）与 Agent 05（广告投放诊断）
+            管理销售订单、广告投放以及 Agent 04（销售异常诊断）与 Agent 05（广告投放诊断）
           </p>
         </div>
         <div className="flex gap-2">
@@ -54,7 +54,7 @@ export function SalesAdsPage({ mode, userVersion }: { mode: "sales" | "ads"; use
         </div>
       </div>
 
-      <AIPanel title="成员 B · 销售与广告 AI 诊断面板" result={aiResult} loading={loadingAi} error={err} />
+      <AIPanel title="销售与广告 AI 诊断面板" result={aiResult} loading={loadingAi} error={err} />
 
       {mode === "sales" ? (
         <Card>

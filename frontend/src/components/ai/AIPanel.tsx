@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -7,7 +7,7 @@ import {
   Sparkles,
   XCircle,
 } from "lucide-react";
-import { approveDraft, type AIScenarioResponse } from "@/lib/api";
+import { approveDraft, type AIScenarioResponse, type DraftRef, type DraftOverrides, type ProcurementMeta } from "@/lib/api";
 import { Badge, Button, Card, CardContent, CardHeader } from "@/components/ui/primitives";
 
 interface AIPanelProps {
@@ -15,29 +15,96 @@ interface AIPanelProps {
   result: AIScenarioResponse | null;
   loading?: boolean;
   error?: string | null;
-  onDraftExecuted?: () => void;
+  onDraftExecuted?: (poId?: string) => void;
+  procurementMeta?: ProcurementMeta;
+  canApprove?: boolean;
 }
 
-export function AIPanel({ title, result, loading, error, onDraftExecuted }: AIPanelProps) {
+export function PurchaseDraftApproval({ draft, procurementMeta, canApprove = true, onExecuted, onOpenPO }: {
+  draft: DraftRef; procurementMeta?: ProcurementMeta; canApprove?: boolean;
+  onExecuted?: (poId?: string) => void; onOpenPO?: (poId: string) => void;
+}) {
   const [approving, setApproving] = useState(false);
   const [approvalMsg, setApprovalMsg] = useState<string | null>(null);
   const [approvalErr, setApprovalErr] = useState<string | null>(null);
+  const [poId, setPoId] = useState<string | null>(null);
+  const [qty, setQty] = useState(String(draft.payload.ordered_qty ?? ""));
+  const [cost, setCost] = useState(String(draft.payload.unit_cost ?? ""));
+  const [supplier, setSupplier] = useState(String(draft.payload.supplier_id || ""));
+  const [warehouse, setWarehouse] = useState(String(draft.payload.warehouse_id || ""));
+  const [note, setNote] = useState("");
+  const generation = useRef(0);
+  useEffect(() => {
+    generation.current += 1;
+    setApprovalMsg(null); setApprovalErr(null); setApproving(false); setPoId(null);
+    setQty(String(draft.payload.ordered_qty ?? "")); setCost(String(draft.payload.unit_cost ?? ""));
+    setSupplier(String(draft.payload.supplier_id || "")); setWarehouse(String(draft.payload.warehouse_id || "")); setNote("");
+    return () => { generation.current += 1; };
+  }, [draft.draft_id, draft.payload]);
+  const isPO = draft.action_type === "create_purchase_order";
+  const settled = draft.status !== "pending_approval";
+  const numericQty = Number(qty), numericCost = Number(cost);
+  const valid = /^\d+$/.test(qty) && Number.isSafeInteger(numericQty) && numericQty > 0 && cost.trim() !== "" && Number.isFinite(numericCost) && numericCost > 0;
+  const originalQty = Number(draft.payload.ordered_qty || 0);
+  const originalCost = Number(draft.payload.unit_cost || 0);
+  const currency = String(draft.payload.currency || "USD");
+  const control = "mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-2 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100";
 
   async function handleDraftDecision(approved: boolean) {
-    if (!result?.draft_ref) return;
+    if (approved && isPO && !valid) { setApprovalErr("数量须为正整数，单价须大于 0"); return; }
+    const current = generation.current;
     setApproving(true);
     setApprovalMsg(null);
     setApprovalErr(null);
     try {
-      const res = await approveDraft(result.draft_ref.draft_id, approved, approved ? "前端审批通过" : "前端人工驳回");
-      setApprovalMsg(res.message);
-      onDraftExecuted?.();
+      const overrides: DraftOverrides = isPO && approved ? { ordered_qty: numericQty, unit_cost: numericCost,
+        ...(supplier ? { supplier_id: supplier } : {}), ...(warehouse ? { warehouse_id: warehouse } : {}) } : {};
+      const res = await approveDraft(draft.draft_id, approved, note, overrides);
+      if (current !== generation.current) return;
+      setApprovalMsg(isPO ? (approved ? `采购单已下达${res.executed_ref_id ? `：${res.executed_ref_id}` : ""}` : "草稿已驳回，未下达采购单。") : res.message);
+      setPoId(res.executed_po_id || null);
+      onExecuted?.(res.executed_po_id || undefined);
     } catch (e) {
-      setApprovalErr(e instanceof Error ? e.message : String(e));
+      if (current === generation.current) setApprovalErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setApproving(false);
+      if (current === generation.current) setApproving(false);
     }
   }
+
+  return <div className="rounded-lg border border-indigo-200 bg-indigo-50/50 p-4">
+    <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="min-w-0"><Badge tone={settled ? "slate" : "indigo"}>{settled ? "草稿已处理" : "待人工拍板 · 批准后生成正式采购单"}</Badge>
+        <div className="mt-2 text-sm font-semibold text-slate-900">{draft.title.replace(/\bPO\b/g, "采购单")}</div>
+        <div className="mt-1 break-all text-xs text-slate-500">草稿编号 {draft.draft_id} · Thread {draft.graph_thread_id || "—"} · request_key {draft.request_key}</div>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" title="恢复 LangGraph HITL 线程，直接生成已审批正式采购单（PO）" disabled={!canApprove || settled || approving || !!approvalMsg || (isPO && !valid)} onClick={() => handleDraftDecision(true)}>
+          <CheckCircle2 className="h-3.5 w-3.5" />{approving ? "审批中…" : "批准并下达采购单"}</Button>
+        <Button size="sm" variant="outline" disabled={!canApprove || settled || approving || !!approvalMsg} onClick={() => handleDraftDecision(false)}><XCircle className="h-3.5 w-3.5" />驳回</Button>
+      </div>
+    </div>
+    {!canApprove && <p className="mt-3 text-xs text-amber-800">当前账号无采购草稿审批权限，请由管理员或采购专员处理。</p>}
+    {isPO && <details className="mt-3 rounded-lg border border-slate-200 bg-white p-3">
+      <summary className="cursor-pointer text-xs font-semibold text-indigo-700">审批前微调参数</summary>
+      <fieldset disabled={settled || approving || !!approvalMsg || !canApprove} className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4 disabled:opacity-60">
+        <label className="text-xs text-slate-600">采购数量<input aria-label="审批采购数量" type="number" min="1" step="1" placeholder="0" className={control} value={qty} onChange={e => setQty(e.target.value.replace(/^0+(?=\d)/, ""))} /></label>
+        <label className="text-xs text-slate-600">单价 · {currency}<input aria-label="审批单价" type="number" min="0.01" step="0.01" placeholder="0" className={control} value={cost} onChange={e => setCost(e.target.value.replace(/^0+(?=\d)/, ""))} /></label>
+        {procurementMeta && <><label className="text-xs text-slate-600">供应商<select aria-label="审批供应商" className={control} value={supplier} onChange={e => setSupplier(e.target.value)}><option value="">请选择供应商</option>{procurementMeta.suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</select></label>
+          <label className="text-xs text-slate-600">目标仓库<select aria-label="审批目标仓库" className={control} value={warehouse} onChange={e => setWarehouse(e.target.value)}><option value="">请选择目标仓库</option>{procurementMeta.warehouses.map(w => <option key={w.id} value={w.id}>{w.code} · {w.name}</option>)}</select></label></>}
+        <label className="text-xs text-slate-600 sm:col-span-2 lg:col-span-4">审批备注<input aria-label="审批备注" className={control} value={note} placeholder="记录调整依据或驳回原因" onChange={e => setNote(e.target.value)} /></label>
+      </fieldset>
+      <div className="mt-3 text-sm font-semibold tabular-nums text-slate-900">调整后预估金额：{currency} {(valid ? numericQty * numericCost : 0).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+      <p className="mt-1 text-xs text-slate-500">原始建议：{originalQty} 件 × {currency} {originalCost.toFixed(2)}
+        {(numericQty !== originalQty || numericCost !== originalCost || supplier !== String(draft.payload.supplier_id || "") || warehouse !== String(draft.payload.warehouse_id || "")) && <span className="ml-2 text-amber-700">参数已调整，原值与调整值均会记录在审计日志中。</span>}</p>
+      {!valid && <p role="alert" className="mt-2 text-xs text-rose-700">数量须为正整数，单价须大于 0。</p>}
+    </details>}
+    {approvalMsg && <div role="status" className="mt-3 rounded-md bg-emerald-100 p-3 text-xs text-emerald-800">{approvalMsg}
+      {poId && onOpenPO && <Button size="sm" variant="ghost" onClick={() => onOpenPO(poId)}>查看采购单追溯 →</Button>}</div>}
+    {approvalErr && <div role="alert" className="mt-3 rounded-md bg-rose-100 p-3 text-xs text-rose-800">审批失败：{approvalErr}</div>}
+  </div>;
+}
+
+export function AIPanel({ title, result, loading, error, onDraftExecuted, procurementMeta, canApprove }: AIPanelProps) {
 
   return (
     <Card className="border-indigo-200/80 bg-gradient-to-b from-indigo-50/40 to-white">
@@ -47,13 +114,13 @@ export function AIPanel({ title, result, loading, error, onDraftExecuted }: AIPa
           <span className="text-sm font-semibold text-slate-900">{title}</span>
           {result && (
             <>
-              <Badge tone="indigo">{result.agent_id}</Badge>
               <Badge tone="amber">演示数据</Badge>
             </>
           )}
         </div>
         {result && (
           <div className="flex items-center gap-2 text-xs text-slate-500">
+            <span title="AI 场景与实现标识">{result.agent_id}</span>
             <span>模型：{result.model_used}</span>
             <span>·</span>
             <span>数据截至：{result.data_as_of}</span>
@@ -66,7 +133,7 @@ export function AIPanel({ title, result, loading, error, onDraftExecuted }: AIPa
       <CardContent className="space-y-4">
         {loading && (
           <div className="rounded-lg border border-indigo-100 bg-white p-4 text-sm text-indigo-700">
-            正在执行 LangGraph 编排与白名单工具取证，请稍候...
+            正在核对业务数据、整理采购建议，请稍候…
           </div>
         )}
 
@@ -79,7 +146,7 @@ export function AIPanel({ title, result, loading, error, onDraftExecuted }: AIPa
 
         {!loading && !error && !result && (
           <div className="text-sm text-slate-500">
-            点击上方 AI 场景按钮触发分析。所有结果均强制返回数据证据、置信度、LangGraph 执行轨迹与限制说明。
+            点击上方按钮开始分析，结果会列出建议、数据依据和需要人工确认的事项。
           </div>
         )}
 
@@ -97,52 +164,8 @@ export function AIPanel({ title, result, loading, error, onDraftExecuted }: AIPa
             </div>
 
             {/* HITL Draft Approval Box */}
-            {result.draft_ref && (
-              <div className="rounded-lg border-2 border-indigo-300 bg-indigo-50/70 p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <Badge tone="indigo">LangGraph HITL 已挂起</Badge>
-                      <span className="text-sm font-semibold text-slate-900">{result.draft_ref.title}</span>
-                    </div>
-                    <div className="mt-1 text-xs text-slate-600">
-                      草稿 ID：{result.draft_ref.draft_id} · Thread：{result.draft_ref.graph_thread_id} · 幂等键：
-                      {result.draft_ref.request_key}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      disabled={approving || Boolean(approvalMsg)}
-                      onClick={() => handleDraftDecision(true)}
-                    >
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      人工批准并创建正式 PO
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={approving || Boolean(approvalMsg)}
-                      onClick={() => handleDraftDecision(false)}
-                    >
-                      <XCircle className="h-3.5 w-3.5" />
-                      驳回
-                    </Button>
-                  </div>
-                </div>
-                {approvalMsg && (
-                  <div className="mt-3 rounded-md bg-emerald-100 px-3 py-2 text-xs font-medium text-emerald-800">
-                    {approvalMsg}
-                  </div>
-                )}
-                {approvalErr && (
-                  <div className="mt-3 rounded-md bg-rose-100 px-3 py-2 text-xs font-medium text-rose-800">
-                    审批失败：{approvalErr}
-                  </div>
-                )}
-              </div>
-            )}
+            {result.draft_ref && <PurchaseDraftApproval key={`${result.draft_ref.draft_id}:${result.trace_id}`}
+              draft={result.draft_ref} procurementMeta={procurementMeta} canApprove={canApprove} onExecuted={onDraftExecuted} />}
 
             {/* Findings */}
             {result.findings.length > 0 && (
@@ -156,7 +179,7 @@ export function AIPanel({ title, result, loading, error, onDraftExecuted }: AIPa
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-semibold text-slate-900">{f.title}</span>
                         <Badge tone={f.severity === "high" ? "rose" : f.severity === "medium" ? "amber" : "sky"}>
-                          {f.severity}
+                          {{ high: "高风险", medium: "需关注", low: "低风险", info: "提示" }[f.severity]}
                         </Badge>
                       </div>
                       <p className="mt-1 text-xs text-slate-600">{f.detail}</p>
@@ -229,7 +252,7 @@ export function AIPanel({ title, result, loading, error, onDraftExecuted }: AIPa
               <div>
                 <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500">
                   <GitBranch className="h-3.5 w-3.5" />
-                  LangGraph / Agent 节点执行轨迹
+                  分析过程 <span className="font-normal normal-case text-slate-400">LangGraph / Agent 执行轨迹</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   {result.graph_trace.map((step, idx) => (

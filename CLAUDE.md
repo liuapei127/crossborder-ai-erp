@@ -1,12 +1,8 @@
 # CLAUDE.md — 自动加载项目规则入口
 
-在修改任何代码或执行任何 Git 命令前，**必须先阅读并严格遵守**：
-1. [AI_GIT_RULES.md](./AI_GIT_RULES.md)（Git 零冲突与仓库整洁强制协议）
-2. [AGENTS.md](./AGENTS.md)（五人垂直分工目录白名单、三大硬契约与业务/AI 红线）
-3. 若仓库根目录存在 `.local-member.md`（本地忽略文件），自动读取其中记录的当前用户角色（`leader/A/B/C/D`）与专属分支。
+在编辑文件或执行 Git 操作前，先阅读仓库根目录的 `AGENTS.md` 和 `AI_GIT_RULES.md`。如有 `.local-member.md`，核对本地分支。
 
-核心铁律速记：
-- **严禁**直推 `main`、严禁 `git push --force` / `git reset --hard`、严禁操作他人 `work/*` 分支；
-- **严禁** A/B/C/D 修改公共文件（`models/`、`core/`、`main.py`、`App.tsx`、`package.json`、`pyproject.toml`、`*.lock`）或他人目录；
-- **严禁**提交 `.env`、`*.db`、`node_modules/`、`.venv/` 或临时文件；
-- 推送前必跑检查并优先使用 `.\scripts\safe_push.ps1 -Role <角色> -Message "<说明>"`；遇合并冲突必须立刻 `git merge --abort` 并把冲突文件名交由组长处理。
+- 刘培阳单人开发全部业务模块和 AI 场景。按任务范围维护前后端、公共契约与依赖，验证受影响的调用方，保留无关改动。
+- 开发分支为 `work/liupeiyang`，通过 Gitea Pull Request 合入 `main`。禁止在主干直接提交或推送、强推、破坏性重置和改动其他分支。
+- 开工前核对分支与工作区。上传前检查暂存内容、测试与构建结果。排除密钥、`.env`、数据库、缓存、依赖目录、构建产物和临时文件。
+- 按仓库 Git 规范同步和上传。合并冲突时记录路径，中止本次尚未完成的合并，保留原始改动。

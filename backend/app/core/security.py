@@ -49,16 +49,16 @@ def _split_scope(raw: str | None) -> tuple[str, ...]:
 
 
 def get_current_user(
-    x_demo_user: str | None = Header(default="u-leader", alias="X-Demo-User"),
+    x_demo_user: str | None = Header(default="u-admin", alias="X-Demo-User"),
     db: Session = Depends(get_db),
 ) -> UserContext:
     """
     Demo RBAC & Data-Scope Authentication.
-    Reads X-Demo-User header (defaults to u-leader) from the users table so the frontend
+    Reads X-Demo-User header (defaults to u-admin) from the users table so the frontend
     can switch roles live to test store/warehouse isolation and approval permissions.
     Never falls back to admin when an unknown user id is passed.
     """
-    user_id = (x_demo_user or "u-leader").strip()
+    user_id = (x_demo_user or "u-admin").strip()
     user = db.get(User, user_id)
     if not user or user.status != "active":
         raise HTTPException(

@@ -127,6 +127,6 @@ def list_audit_logs(db: Session = Depends(get_db), _user: UserContext = Depends(
 def api_reset_demo_data(user: UserContext = Depends(get_current_user)):
     if user.role != "admin":
         from fastapi import HTTPException
-        raise HTTPException(status_code=403, detail="仅组长/admin 角色允许重置演示数据")
+        raise HTTPException(status_code=403, detail="仅 admin 角色允许重置演示数据")
     summary = reset_and_seed()
     return {"demo": True, "message": "演示数据库已重置", "summary": summary}

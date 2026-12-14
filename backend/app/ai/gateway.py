@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 """
-【组长核心底座】统一 AI Gateway（严格对齐资料包 07：AI 服务架构与接口协议）：
+【核心底座】统一 AI Gateway（严格对齐资料包 07：AI 服务架构与接口协议）：
 - POST /api/ai/scenarios/{scenario_key} : 执行任意注册的 12 个 Agent
 - POST /api/ai/chat                     : 全局 Copilot（Agent 10 LangGraph 路由图）
 - GET  /api/ai/knowledge/search         : Hybrid RAG（BM25 + 向量 RRF）检索接口
@@ -32,14 +32,14 @@ from app.core.audit import write_audit_log
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import UserContext, get_current_user
-from app.domains.procurement.service import create_purchase_order
+from app.domains.procurement.service import create_purchase_order, require_recommendation_access
 from app.models.entities import AIActionDraft, AIAnalysis
 
 # Ensure all 5 members' tools + 12 Agents + 3 LangGraph workflows are registered
 register_all_agents_and_tools()
 register_all_graphs()
 
-router = APIRouter(prefix="/api/ai", tags=["[组长] 统一 AI Gateway · LangChain / LangGraph / RAG"])
+router = APIRouter(prefix="/api/ai", tags=["统一 AI Gateway · LangChain / LangGraph / RAG"])
 
 
 class ScenarioRunRequest(BaseModel):
@@ -47,6 +47,10 @@ class ScenarioRunRequest(BaseModel):
     question: str | None = None
     store_id: str | None = None
     target_cover_days: int = 30
+    sales_window_days: int = 7
+    transit_days: int = 0  # validated by the deterministic service (0..90 -> HTTP 400)
+    warehouse_id: str | None = None
+    recommendation_id: str | None = None
     extra: dict = Field(default_factory=dict)
 
 
@@ -58,6 +62,10 @@ class ChatRequest(BaseModel):
 class DraftDecisionRequest(BaseModel):
     approved: bool = True
     note: str = ""
+    ordered_qty: int | None = Field(default=None, gt=0)
+    supplier_id: str | None = None
+    warehouse_id: str | None = None
+    unit_cost: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 def _record_trace(
@@ -117,6 +125,9 @@ def run_ai_scenario(
 
     t0 = time.perf_counter()
     params = body.model_dump(exclude_none=True)
+    # Keep omission distinct from an explicit 0 so a linked REP can supply its saved transit time.
+    if "transit_days" not in body.model_fields_set:
+        params.pop("transit_days", None)
     if "extra" in params:
         extra = params.pop("extra")
         params.update(extra)
@@ -224,19 +235,28 @@ def approve_or_reject_draft(
         db.commit()
         raise HTTPException(status_code=400, detail="草稿已过期，请重新生成")
 
-    # Resume paused LangGraph HITL thread if attached
+    original = json.loads(draft.payload_json)
+    payload = {**original, **body.model_dump(include={"ordered_qty", "supplier_id", "warehouse_id", "unit_cost"}, exclude_none=True)}
+    if draft.action_type == "create_purchase_order":
+        payload["estimated_amount"] = float((Decimal(str(payload["unit_cost"])) *
+                                             Decimal(payload["ordered_qty"])).quantize(Decimal("0.01")))
+    try:
+        user.require_warehouse_access(payload.get("warehouse_id", "wh-sz-cn"))
+        rec = require_recommendation_access(db, user, original["source_recommendation_id"]) if original.get("source_recommendation_id") else None
+        if rec and (rec.status != "draft_created" or rec.linked_draft_id != draft.id):
+            raise ValueError("补货建议与当前待审批草稿状态不一致")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     graph_resume = None
-    if draft.graph_thread_id:
-        graph_resume = resume_replenishment_graph(
-            draft.graph_thread_id,
-            approved=body.approved,
-            approver_id=user.user_id,
-            note=body.note,
-        )
 
     if not body.approved:
         draft.status = "rejected"
         draft.approved_by = user.user_id
+        if rec and rec.status == "draft_created":
+            rec.status, rec.linked_draft_id = "open", None
         write_audit_log(
             db,
             user_id=user.user_id,
@@ -246,6 +266,9 @@ def approve_or_reject_draft(
             detail=body.note or "人工驳回草稿",
         )
         db.commit()
+        if draft.graph_thread_id:
+            graph_resume = resume_replenishment_graph(draft.graph_thread_id, approved=False,
+                approver_id=user.user_id, note=body.note, original_values=original, adjusted_values=payload)
         return {
             "demo": True,
             "draft_id": draft.id,
@@ -255,22 +278,24 @@ def approve_or_reject_draft(
         }
 
     # Execute deterministic business action for approved purchase order draft
-    payload = json.loads(draft.payload_json)
     executed_ref_id = None
+    executed_po_id = None
     if draft.action_type == "create_purchase_order":
-        po = create_purchase_order(
-            db,
-            user=user,
-            supplier_id=payload["supplier_id"],
-            warehouse_id=payload.get("warehouse_id", "wh-sz-cn"),
-            sku_id=payload["sku_id"],
-            ordered_qty=int(payload["ordered_qty"]),
-            unit_cost=Decimal(str(payload["unit_cost"])),
-            currency=payload.get("currency", "USD"),
-            status="approved",
-            source_draft_id=draft.id,
-        )
+        try:
+            po = create_purchase_order(
+                db, user=user, supplier_id=payload["supplier_id"],
+                warehouse_id=payload.get("warehouse_id", "wh-sz-cn"), sku_id=payload["sku_id"],
+                ordered_qty=int(payload["ordered_qty"]), unit_cost=Decimal(str(payload["unit_cost"])),
+                currency=payload.get("currency", "USD"), status="approved", source_draft_id=draft.id,
+                source_recommendation_id=payload.get("source_recommendation_id"), note=body.note)
+        except PermissionError as exc:
+            db.rollback()
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            db.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         executed_ref_id = po.po_no
+        executed_po_id = po.id
 
     draft.status = "executed"
     draft.approved_by = user.user_id
@@ -281,14 +306,19 @@ def approve_or_reject_draft(
         action="ai.draft_approve_and_execute",
         resource_type="ai_action_draft",
         resource_id=draft.id,
-        detail=f"executed_ref={executed_ref_id}, note={body.note}",
+        detail=json.dumps({"executed_ref": executed_ref_id, "note": body.note,
+                           "original_values": original, "adjusted_values": payload}, ensure_ascii=False),
     )
     db.commit()
+    if draft.graph_thread_id:
+        graph_resume = resume_replenishment_graph(draft.graph_thread_id, approved=True,
+            approver_id=user.user_id, note=body.note, original_values=original, adjusted_values=payload)
     return {
         "demo": True,
         "draft_id": draft.id,
         "status": draft.status,
         "executed_ref_id": executed_ref_id,
+        "executed_po_id": executed_po_id,
         "graph_resume": graph_resume,
         "message": f"审批通过！LangGraph 线程已恢复并生成正式采购单 {executed_ref_id}",
     }

@@ -22,7 +22,7 @@ client = TestClient(app)
 
 
 def test_b01_b02_b03_b06_purchase_receipt_and_idempotency():
-    headers = {"X-Demo-User": "u-leader"}
+    headers = {"X-Demo-User": "u-admin"}
 
     # B02: Partial receipt (PO-20261201-001 ordered 100, receive 60)
     r1 = client.post(
@@ -56,7 +56,7 @@ def test_b01_b02_b03_b06_purchase_receipt_and_idempotency():
 
 
 def test_b05_order_ship_blocks_insufficient_inventory():
-    headers = {"X-Demo-User": "u-leader"}
+    headers = {"X-Demo-User": "u-admin"}
     orders = client.get("/api/sales-ads/orders", headers=headers).json()["items"]
     paid_order = next(o for o in orders if o["status"] == "paid")
     item = paid_order["items"][0]
@@ -77,7 +77,7 @@ def test_b05_order_ship_blocks_insufficient_inventory():
 
 
 def test_b08_multicurrency_profit_isolation():
-    headers = {"X-Demo-User": "u-leader"}
+    headers = {"X-Demo-User": "u-admin"}
     r = client.get("/api/finance-rma/profit", headers=headers)
     assert r.status_code == 200
     totals = r.json()["totals_by_currency"]
@@ -89,7 +89,7 @@ def test_a01_langgraph_hitl_replenishment_interrupt_and_resume():
     # 1. Run Agent 12 (LangGraph HITL pauses at interrupt() and creates pending draft)
     r = client.post(
         "/api/ai/scenarios/smart_replenishment",
-        headers={"X-Demo-User": "u-leader"},
+        headers={"X-Demo-User": "u-admin"},
         json={"sku_code": "SKU-A100", "target_cover_days": 30},
     )
     assert r.status_code == 200
@@ -108,10 +108,10 @@ def test_a01_langgraph_hitl_replenishment_interrupt_and_resume():
     )
     assert r_forbid.status_code == 403
 
-    # 3. Leader approves -> LangGraph Command(resume=True) + creates real PO!
+    # 3. Admin approves -> LangGraph Command(resume=True) + creates real PO!
     r_ok = client.post(
         f"/api/ai/drafts/{draft_id}/approve",
-        headers={"X-Demo-User": "u-leader"},
+        headers={"X-Demo-User": "u-admin"},
         json={"approved": True, "note": "演示审批通过"},
     )
     assert r_ok.status_code == 200
@@ -125,7 +125,7 @@ def test_a02_a03_a06_a07_copilot_rag_and_rbac():
     # A03/A02: Cross-module profit drop question on SKU-A100
     r1 = client.post(
         "/api/ai/chat",
-        headers={"X-Demo-User": "u-leader"},
+        headers={"X-Demo-User": "u-admin"},
         json={"question": "为什么 SKU-A100 近期利润下降？"},
     )
     assert r1.status_code == 200
@@ -146,7 +146,7 @@ def test_a02_a03_a06_a07_copilot_rag_and_rbac():
     # A06 positive: Knowledge question INSIDE KB (业务名词.md) must return cited chunks
     r_kb_ok = client.post(
         "/api/ai/chat",
-        headers={"X-Demo-User": "u-leader"},
+        headers={"X-Demo-User": "u-admin"},
         json={"question": "FNSKU 和 MSKU 的区别是什么？"},
     )
     assert r_kb_ok.status_code == 200
@@ -156,7 +156,7 @@ def test_a02_a03_a06_a07_copilot_rag_and_rbac():
     # A06 negative: Knowledge question outside KB must refuse instead of hallucinating
     r_refuse = client.post(
         "/api/ai/chat",
-        headers={"X-Demo-User": "u-leader"},
+        headers={"X-Demo-User": "u-admin"},
         json={"question": "公司员工去火星出差的差旅报销标准是多少？"},
     )
     assert r_refuse.status_code == 200
@@ -166,7 +166,7 @@ def test_a02_a03_a06_a07_copilot_rag_and_rbac():
 def test_a11_langgraph_parallel_morning_brief():
     r = client.post(
         "/api/ai/scenarios/morning_brief",
-        headers={"X-Demo-User": "u-leader"},
+        headers={"X-Demo-User": "u-admin"},
         json={},
     )
     assert r.status_code == 200

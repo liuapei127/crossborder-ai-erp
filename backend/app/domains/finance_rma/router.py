@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 """
-【成员 D 业务域】财务分析与售后逆向：
+【财务与售后业务域】财务分析与售后逆向：
 - SKU 贡献利润核算（按币种隔离，显式标注公式与未计入费用项）
 - ReturnOrder 退货单与 Refund 退款记录
 """
@@ -16,7 +16,7 @@ from app.core.database import get_db
 from app.core.security import UserContext, get_current_user
 from app.models.entities import FinancialTransaction, Refund, ReturnOrder, SKU
 
-router = APIRouter(prefix="/api/finance-rma", tags=["[D] 财务分析与售后逆向"])
+router = APIRouter(prefix="/api/finance-rma", tags=["财务分析与售后逆向"])
 
 
 def compute_profit_breakdown(

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 """
-【成员 A 业务域】商品中心与多平台 Listing：
+【商品中心业务域】商品中心与多平台 Listing：
 Product / SKU / Platform / Store / Listing（SKU ↔ ASIN/MSKU 映射）
 """
 
@@ -13,7 +13,7 @@ from app.core.database import get_db
 from app.core.security import UserContext, get_current_user
 from app.models.entities import Listing, Platform, Product, SKU, Store
 
-router = APIRouter(prefix="/api/catalog", tags=["[A] 商品中心与多平台 Listing"])
+router = APIRouter(prefix="/api/catalog", tags=["商品中心与多平台 Listing"])
 
 
 @router.get("/skus")

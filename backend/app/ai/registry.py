@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 """
-【组长公共契约】ToolRegistry & AgentRegistry：
-- 全组 5 人把各自领域的只读查询/指标计算工具注册到这里，供 LangGraph（Agent 10 Copilot / Agent 11 晨报）统一编排。
+【公共契约】ToolRegistry & AgentRegistry：
+- 各业务域将只读查询/指标计算工具统一注册到这里，供 LangGraph（Agent 10 Copilot / Agent 11 晨报）统一编排。
 - 所有工具执行前自动透传 UserContext，捕获 PermissionError 并显式上抛（绝不把 403 当作空数据）。
-- 同时维护 12 个 Agent 的元数据注册表（编号、负责人、优先级、能力类型、处理函数）。
+- 同时维护 12 个 Agent 的元数据注册表（编号、归属业务域、优先级、能力类型、处理函数）。
 """
 
 from dataclasses import dataclass, field
@@ -18,7 +18,7 @@ from app.core.security import UserContext
 @dataclass
 class RegisteredTool:
     name: str
-    owner: str  # leader | A | B | C | D
+    owner: str  # 业务域归属（如 procurement | catalog | sales_ads | inventory | finance_rma | core）
     domain: str
     description: str
     mode: str  # read_only | calc | draft_only

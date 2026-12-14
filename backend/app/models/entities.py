@@ -23,7 +23,7 @@ def utcnow() -> datetime:
 
 
 # ============================================================
-# 0. 系统治理：用户、角色、数据权限、审计日志（组长维护）
+# 0. 系统治理：用户、角色、数据权限、审计日志
 # ============================================================
 class User(Base):
     __tablename__ = "users"
@@ -53,7 +53,7 @@ class AuditLog(Base):
 
 
 # ============================================================
-# 1. 商品中心与多平台 Listing（成员 A 负责）
+# 1. 商品中心与多平台 Listing
 # ============================================================
 class Product(Base):
     __tablename__ = "products"
@@ -127,7 +127,7 @@ class Listing(Base):
 
 
 # ============================================================
-# 2. 采购供应链全闭环（组长负责）
+# 2. 采购供应链全闭环
 # ============================================================
 class Supplier(Base):
     __tablename__ = "suppliers"
@@ -154,9 +154,14 @@ class PurchaseOrder(Base):
     expected_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     currency: Mapped[str] = mapped_column(String(8), default="USD")
     status: Mapped[str] = mapped_column(String(32), default="draft")
-    # draft | submitted | approved | partially_received | received | closed
+    # draft | submitted | approved | rejected | partially_received | received | closed | cancelled
     source_draft_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
-    created_by: Mapped[str] = mapped_column(String(40), default="u-leader")
+    source_recommendation_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    approved_by: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    closed_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[str] = mapped_column(String(40), default="u-admin")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     items: Mapped[list["PurchaseOrderItem"]] = relationship(back_populates="purchase_order", cascade="all, delete-orphan")
@@ -185,6 +190,7 @@ class PurchaseReceipt(Base):
     request_key: Mapped[str] = mapped_column(String(80), unique=True, index=True)
     status: Mapped[str] = mapped_column(String(24), default="posted")
     received_by: Mapped[str] = mapped_column(String(40))
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -197,10 +203,46 @@ class PurchaseReceiptItem(Base):
     sku_id: Mapped[str] = mapped_column(ForeignKey("skus.id"))
     received_qty: Mapped[int] = mapped_column(Integer)
     qc_status: Mapped[str] = mapped_column(String(24), default="passed")  # passed | damaged | hold
+    passed_qty: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    damaged_qty: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    hold_qty: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    inventory_txn_nos: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class ReplenishmentRecommendation(Base):
+    __tablename__ = "replenishment_recommendations"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    rec_no: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    sku_id: Mapped[str] = mapped_column(ForeignKey("skus.id"), index=True)
+    target_warehouse_id: Mapped[str | None] = mapped_column(ForeignKey("warehouses.id"), nullable=True)
+    supplier_id: Mapped[str | None] = mapped_column(ForeignKey("suppliers.id"), nullable=True)
+    priority: Mapped[str] = mapped_column(String(8))
+    risk_level: Mapped[str] = mapped_column(String(16))
+    sales_window_days: Mapped[int] = mapped_column(Integer, default=7)
+    target_cover_days: Mapped[int] = mapped_column(Integer, default=30)
+    transit_days: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    daily_sales: Mapped[Decimal] = mapped_column(Numeric(10, 2))
+    available_qty: Mapped[int] = mapped_column(Integer)
+    effective_inbound_qty: Mapped[int] = mapped_column(Integer)
+    open_po_qty: Mapped[int] = mapped_column(Integer, default=0)
+    net_shortage: Mapped[int] = mapped_column(Integer)
+    recommended_qty: Mapped[int] = mapped_column(Integer)
+    estimated_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    currency: Mapped[str] = mapped_column(String(8))
+    formula_text: Mapped[str] = mapped_column(Text)
+    snapshot_json: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(24), default="open")
+    linked_draft_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    linked_po_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    dismiss_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_by: Mapped[str] = mapped_column(String(40), default="u-admin")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
 # ============================================================
-# 3. 库存仓储与物流履约（成员 C 负责）
+# 3. 库存仓储与物流履约
 # ============================================================
 class Warehouse(Base):
     __tablename__ = "warehouses"
@@ -272,7 +314,7 @@ class Shipment(Base):
 
 
 # ============================================================
-# 4. 销售订单与广告投放（成员 B 负责）
+# 4. 销售订单与广告投放
 # ============================================================
 class SalesOrder(Base):
     __tablename__ = "sales_orders"
@@ -333,7 +375,7 @@ class AdDailyFact(Base):
 
 
 # ============================================================
-# 5. 财务分析与售后逆向（成员 D 负责）
+# 5. 财务分析与售后逆向
 # ============================================================
 class FinancialTransaction(Base):
     __tablename__ = "financial_transactions"
@@ -388,7 +430,7 @@ class Refund(Base):
 
 
 # ============================================================
-# 6. AI 引擎沉淀表：分析记录与草稿审批（组长维护）
+# 6. AI 引擎沉淀表：分析记录与草稿审批
 # ============================================================
 class AIAnalysis(Base):
     __tablename__ = "ai_analyses"

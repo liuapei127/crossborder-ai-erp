@@ -40,7 +40,7 @@ export function CatalogPage({ userVersion }: { userVersion: number }) {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-slate-900">商品中心 & 多平台 Listing 映射</h1>
-          <p className="text-xs text-slate-500">负责人：成员 A · 内部 SKU 为唯一主粒度，负责 Agent 01（商品资料生成）与 Agent 03（Listing 优化）</p>
+          <p className="text-xs text-slate-500">内部 SKU 为唯一主粒度，内置 Agent 01（商品资料生成）与 Agent 03（Listing 优化）</p>
         </div>
         <div className="flex gap-2">
           <Button size="sm" onClick={() => runAgent("product_enrichment")} disabled={loadingAi}>
@@ -53,7 +53,7 @@ export function CatalogPage({ userVersion }: { userVersion: number }) {
         </div>
       </div>
 
-      <AIPanel title="成员 A · 商品与 Listing AI 面板" result={aiResult} loading={loadingAi} error={err} />
+      <AIPanel title="商品与 Listing AI 面板" result={aiResult} loading={loadingAi} error={err} />
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 """
-【成员 A 独占 AI 目录】商品中心与多平台 Listing：
+【商品中心 AI 模块】商品中心与多平台 Listing：
 - 只读工具：get_sku_catalog
 - Agent 01：商品资料生成（LangChain Structured Output / 草稿，未知属性留空）
 - Agent 03：Listing 优化（标题/五点/关键词草稿，不直接覆盖正式 Listing）
@@ -20,7 +20,7 @@ from app.models.entities import Listing, Product, SKU, Store
 
 @tool_registry.register(
     name="get_sku_catalog",
-    owner="A",
+    owner="catalog",
     domain="catalog",
     description="查询 SKU 主档、成本、售价及用户权限范围内的店铺 Listing 映射",
 )
@@ -61,7 +61,7 @@ def get_sku_catalog(db: Session, user: UserContext, sku_code: str | None = None)
     scenario_key="product_enrichment",
     agent_id="Agent 01",
     name="商品资料生成",
-    owner="A",
+    owner="catalog",
     priority="P1",
     tech_stack=["LangChain", "Qwen", "Pydantic Structured Output"],
     description="基于可信商品信息抽取属性并生成描述草稿，未知参数留空不编造",
@@ -74,7 +74,7 @@ def run_agent_01(db: Session, user: UserContext, params: dict) -> AIScenarioResp
             success=False,
             scenario="product_enrichment",
             agent_id="Agent 01",
-            owner="A",
+            owner="catalog",
             summary=f"未找到 SKU {sku_code}，无法生成商品资料草稿。",
             data_as_of=date.today().isoformat(),
             confidence=0.2,
@@ -95,7 +95,7 @@ def run_agent_01(db: Session, user: UserContext, params: dict) -> AIScenarioResp
     return AIScenarioResponse(
         scenario="product_enrichment",
         agent_id="Agent 01",
-        owner="A",
+        owner="catalog",
         summary=summary,
         findings=[
             FindingItem(title="属性完整度待补齐", severity="medium", detail="缺少精确长宽高(cm)与包装毛重，易引发买家尺寸退货。", sku_code=sku_code)
@@ -119,7 +119,7 @@ def run_agent_01(db: Session, user: UserContext, params: dict) -> AIScenarioResp
     scenario_key="listing_optimization",
     agent_id="Agent 03",
     name="Listing 优化",
-    owner="A",
+    owner="catalog",
     priority="P1",
     tech_stack=["LangChain", "Qwen"],
     description="检查 Amazon Listing 标题/五点并生成优化草稿",
@@ -133,7 +133,7 @@ def run_agent_03(db: Session, user: UserContext, params: dict) -> AIScenarioResp
             success=False,
             scenario="listing_optimization",
             agent_id="Agent 03",
-            owner="A",
+            owner="catalog",
             summary=f"当前账号无权查看或未找到 {sku_code} 的店铺 Listing。",
             data_as_of=date.today().isoformat(),
             confidence=0.2,
@@ -153,7 +153,7 @@ def run_agent_03(db: Session, user: UserContext, params: dict) -> AIScenarioResp
     return AIScenarioResponse(
         scenario="listing_optimization",
         agent_id="Agent 03",
-        owner="A",
+        owner="catalog",
         summary=summary,
         findings=[FindingItem(title="五点要点缺少尺寸与使用边界说明", severity="medium", detail=f"ASIN {lst['asin']} 当前五点偏简略。", sku_code=sku_code)],
         recommendations=[RecommendationItem(action="更新 Listing 五点草稿并提交运营复核", priority="P1", rationale="降低因尺寸误解导致的退货率", requires_approval=True)],

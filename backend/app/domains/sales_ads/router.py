@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 """
-【成员 B 业务域】销售订单与广告投放：
-- SalesOrder / OrderItem、订单发货（调用成员 C 的 post_outbound）
+【销售与广告业务域】销售订单与广告投放：
+- SalesOrder / OrderItem、订单发货（调用库存模块的 post_outbound）
 - AdCampaign / AdDailyFact（严格按店铺、SKU、币种、归因窗口聚合分子分母后再算 ACOS/ROAS）
 """
 
@@ -19,7 +19,7 @@ from app.core.security import UserContext, get_current_user
 from app.domains.inventory.service import post_outbound
 from app.models.entities import AdCampaign, AdDailyFact, SKU, SalesOrder, Shipment, Store
 
-router = APIRouter(prefix="/api/sales-ads", tags=["[B] 销售订单与广告投放"])
+router = APIRouter(prefix="/api/sales-ads", tags=["销售订单与广告投放"])
 
 
 class ShipOrderRequest(BaseModel):

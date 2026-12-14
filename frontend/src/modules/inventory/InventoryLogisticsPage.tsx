@@ -50,7 +50,7 @@ export function InventoryLogisticsPage({ mode, userVersion }: { mode: "inventory
             {mode === "inventory" ? "库存仓储（五口径余额 & 幂等流水）" : "物流履约（FBA 头程模拟 & ETA 追踪）"}
           </h1>
           <p className="text-xs text-slate-500">
-            负责人：成员 C · 维护全组唯一库存事务服务，负责 Agent 06（库存健康 P0）与 Agent 07（物流 ETA 风险）
+            统一库存事务服务与在途追踪，内置 Agent 06（库存健康 P0）与 Agent 07（物流 ETA 风险）
           </p>
         </div>
         <Button size="sm" onClick={() => runAgent(mode === "inventory" ? "inventory_health" : "logistics_eta_risk")} disabled={loadingAi}>
@@ -59,7 +59,7 @@ export function InventoryLogisticsPage({ mode, userVersion }: { mode: "inventory
         </Button>
       </div>
 
-      <AIPanel title="成员 C · 库存与物流 AI 风控面板" result={aiResult} loading={loadingAi} error={err} />
+      <AIPanel title="库存与物流 AI 风控面板" result={aiResult} loading={loadingAi} error={err} />
 
       {mode === "inventory" ? (
         <div className="space-y-4">

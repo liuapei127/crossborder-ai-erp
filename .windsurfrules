@@ -1,7 +1,8 @@
 # Windsurf / Trae 自动生效项目规则
 
-在编辑代码或执行 Git 操作前，必须先阅读仓库根目录的 `AI_GIT_RULES.md` 和 `AGENTS.md`（若存在 `.local-member.md` 则自动读取当前用户角色与分支）：
-1. 仅在个人专属分支 `work/<姓名>` 上工作，严禁直推 `main`、严禁 `git push -f` / `--force`、严禁 `git reset --hard`。
-2. 成员 A/B/C/D 严禁修改他人目录、公共文件（`models/`、`core/`、`main.py`、`App.tsx`、`layouts/`、`components/`）及依赖/锁文件（`package.json`、`pyproject.toml`、`uv.lock`、`pnpm-lock.yaml`）。
-3. 严禁提交 `.env`、`*.db`、`*.sqlite3`、`.venv/`、`node_modules/`、`dist/` 或临时脚本。
-4. 同步主分支用 `.\scripts\sync_main.ps1`，上传代码用 `.\scripts\safe_push.ps1 -Role <角色> -Message "<说明>"`；遇冲突立刻 `git merge --abort` 交给组长处理。
+在编辑文件或执行 Git 操作前，先阅读仓库根目录的 `AGENTS.md` 和 `AI_GIT_RULES.md`。如有 `.local-member.md`，核对本地分支。
+
+- 刘培阳单人开发全部业务模块和 AI 场景。按任务范围维护前后端、公共契约与依赖，验证受影响的调用方，保留无关改动。
+- 开发分支为 `work/liupeiyang`，通过 Gitea Pull Request 合入 `main`。禁止在主干直接提交或推送、强推、破坏性重置和改动其他分支。
+- 开工前核对分支与工作区。上传前检查暂存内容、测试与构建结果。排除密钥、`.env`、数据库、缓存、依赖目录、构建产物和临时文件。
+- 按仓库 Git 规范同步和上传。合并冲突时记录路径，中止本次尚未完成的合并，保留原始改动。

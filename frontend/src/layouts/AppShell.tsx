@@ -29,17 +29,17 @@ export type NavKey =
   | "rma"
   | "ai_workbench";
 
-export const NAV_ITEMS: { key: NavKey; label: string; owner: string; icon: typeof LayoutDashboard }[] = [
-  { key: "dashboard", label: "经营驾驶舱 & 晨报", owner: "组长", icon: LayoutDashboard },
-  { key: "catalog", label: "商品中心 & Listing", owner: "A", icon: Package },
-  { key: "procurement", label: "采购供应链 & 补货", owner: "组长", icon: ShoppingCart },
-  { key: "sales", label: "销售中心", owner: "B", icon: BarChart3 },
-  { key: "inventory", label: "库存仓储", owner: "C", icon: Boxes },
-  { key: "logistics", label: "物流履约", owner: "C", icon: Truck },
-  { key: "ads", label: "广告中心", owner: "B", icon: Megaphone },
-  { key: "finance", label: "财务中心", owner: "D", icon: DollarSign },
-  { key: "rma", label: "售后中心", owner: "D", icon: RotateCcw },
-  { key: "ai_workbench", label: "AI 工作台", owner: "组长", icon: Sparkles },
+export const NAV_ITEMS: { key: NavKey; label: string; icon: typeof LayoutDashboard }[] = [
+  { key: "dashboard", label: "经营驾驶舱 & 晨报", icon: LayoutDashboard },
+  { key: "catalog", label: "商品中心 & Listing", icon: Package },
+  { key: "procurement", label: "采购供应链 & 补货", icon: ShoppingCart },
+  { key: "sales", label: "销售中心", icon: BarChart3 },
+  { key: "inventory", label: "库存仓储", icon: Boxes },
+  { key: "logistics", label: "物流履约", icon: Truck },
+  { key: "ads", label: "广告中心", icon: Megaphone },
+  { key: "finance", label: "财务中心", icon: DollarSign },
+  { key: "rma", label: "售后中心", icon: RotateCcw },
+  { key: "ai_workbench", label: "AI 工作台", icon: Sparkles },
 ];
 
 interface AppShellProps {
@@ -117,7 +117,7 @@ export function AppShell({
       </header>
 
       <div className="flex flex-1">
-        {/* Left Navigation (10 Single-Owner Modules) */}
+        {/* Left Navigation (10 Business & AI Modules) */}
         <aside className="w-60 shrink-0 border-r border-slate-200 bg-white p-3">
           <div className="mb-2 px-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
             业务与 AI 垂直导航 (V1.3)
@@ -139,15 +139,6 @@ export function AppShell({
                   <span className="flex items-center gap-2.5">
                     <Icon className="h-4 w-4 shrink-0" />
                     {item.label}
-                  </span>
-                  <span
-                    className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                      item.owner === "组长"
-                        ? "bg-indigo-100 text-indigo-700"
-                        : "bg-slate-100 text-slate-600"
-                    }`}
-                  >
-                    {item.owner}
                   </span>
                 </button>
               );

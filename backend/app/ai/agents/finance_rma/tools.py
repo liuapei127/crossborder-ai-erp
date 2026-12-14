@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 """
-【成员 D 独占 AI 目录】财务分析与售后逆向：
+【财务与售后 AI 模块】财务分析与售后逆向：
 - 只读工具：get_profit_breakdown / get_return_insights
 - Agent 08：利润分析与归因（P0 核心：后端确定性差异分解 + Qwen 归因摘要）
 - Agent 09：售后与退货洞察（P1 演示：枚举分类聚类 + 质量风险提示）
@@ -22,7 +22,7 @@ from app.models.entities import ReturnOrder, SKU
 
 @tool_registry.register(
     name="get_profit_breakdown",
-    owner="D",
+    owner="finance_rma",
     domain="finance_rma",
     mode="calc",
     description="计算各 SKU 近 7 天与前 7 天的收入、COGS、平台费、广告费、退款及贡献利润差异（按币种隔离）",
@@ -33,7 +33,7 @@ def get_profit_breakdown(db: Session, user: UserContext, sku_code: str | None = 
 
 @tool_registry.register(
     name="get_return_insights",
-    owner="D",
+    owner="finance_rma",
     domain="finance_rma",
     description="按权限范围统计退货原因枚举分布、次品数量和代表性客户反馈文本",
 )
@@ -68,7 +68,7 @@ def get_return_insights(db: Session, user: UserContext, sku_code: str | None = N
     scenario_key="profit_attribution",
     agent_id="Agent 08",
     name="利润分析与归因",
-    owner="D",
+    owner="finance_rma",
     priority="P0",
     tech_stack=["LangChain", "Qwen", "Deterministic Variance Decomposition"],
     description="基于服务端差异分解解释贡献利润变化（明确贡献利润≠最终净利润，严禁跨币种混算）",
@@ -120,7 +120,7 @@ def run_agent_08(db: Session, user: UserContext, params: dict) -> AIScenarioResp
     return AIScenarioResponse(
         scenario="profit_attribution",
         agent_id="Agent 08",
-        owner="D",
+        owner="finance_rma",
         summary=summary,
         findings=findings,
         recommendations=[
@@ -140,7 +140,7 @@ def run_agent_08(db: Session, user: UserContext, params: dict) -> AIScenarioResp
     scenario_key="return_insights",
     agent_id="Agent 09",
     name="售后与退货洞察",
-    owner="D",
+    owner="finance_rma",
     priority="P1",
     tech_stack=["LangChain", "Qwen", "Enum Classification"],
     description="基于结构化原因枚举统计退货聚类与质量风险提示",
@@ -174,7 +174,7 @@ def run_agent_09(db: Session, user: UserContext, params: dict) -> AIScenarioResp
     return AIScenarioResponse(
         scenario="return_insights",
         agent_id="Agent 09",
-        owner="D",
+        owner="finance_rma",
         summary=summary,
         findings=[
             FindingItem(title="退货高度集中在尺寸不符与包装压损", severity="high", detail=f"样本分布：{dist}（总计 {rma['sample_count']} 单）。", sku_code=sku_code or "SKU-A100")

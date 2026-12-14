@@ -25,6 +25,8 @@ from app.models.entities import (
     Product,
     PurchaseOrder,
     PurchaseOrderItem,
+    PurchaseReceipt,
+    PurchaseReceiptItem,
     Refund,
     ReturnOrder,
     SKU,
@@ -51,9 +53,9 @@ def reset_and_seed(db: Session | None = None) -> dict[str, int]:
         # 1. Users (RBAC + Store/Warehouse data scope)
         users = [
             User(
-                id="u-leader",
-                username="leader",
-                display_name="组长（经营/采购总控）",
+                id="u-admin",
+                username="admin",
+                display_name="管理员（全模块总控）",
                 role="admin",
                 allowed_store_ids="*",
                 allowed_warehouse_ids="*",
@@ -228,7 +230,7 @@ def reset_and_seed(db: Session | None = None) -> dict[str, int]:
                     ref_type="seed_opening",
                     ref_id="SEED-V1.3",
                     request_key=f"seed-init-{b.id}",
-                    operator_id="u-leader",
+                    operator_id="u-admin",
                     note="演示期初库存建账",
                     created_at=now - timedelta(days=30),
                 )
@@ -244,7 +246,7 @@ def reset_and_seed(db: Session | None = None) -> dict[str, int]:
             expected_date=today + timedelta(days=4),
             currency="USD",
             status="approved",
-            created_by="u-leader",
+            created_by="u-admin",
             items=[
                 PurchaseOrderItem(id="poi-001", sku_id="sku-a100", ordered_qty=100, received_qty=0, unit_cost=Decimal("9.20")),
             ],
@@ -264,6 +266,23 @@ def reset_and_seed(db: Session | None = None) -> dict[str, int]:
             ],
         )
         session.add_all([po1, po2])
+        session.add(PurchaseOrder(
+            id="po-2026-003", po_no="PO-20261211-003", supplier_id="sup-yw-kit",
+            warehouse_id="wh-sz-cn", order_date=today, expected_date=today + timedelta(days=20),
+            currency="USD", status="draft", created_by="u-buyer", note="演示数据：待采购专员完善并提交",
+            items=[PurchaseOrderItem(id="poi-003", sku_id="sku-a200", ordered_qty=80,
+                                     received_qty=0, unit_cost=Decimal("4.80"))]))
+        session.flush()
+        session.add(PurchaseReceipt(
+            id="rcpt-seed-002", receipt_no="RCV-20261205-002", po_id=po2.id,
+            warehouse_id=po2.warehouse_id, request_key="seed-rcpt-po-002", status="posted",
+            received_by="u-warehouse", received_at=now - timedelta(days=6),
+            note="演示历史收货 60 件；期初库存已包含历史业务结果，历史逐笔库存流水未导入，本记录不重复过账"))
+        session.flush()
+        session.add(PurchaseReceiptItem(
+            id="rcpti-seed-002", receipt_id="rcpt-seed-002", po_item_id="poi-002",
+            sku_id="sku-a300", received_qty=60, passed_qty=60, damaged_qty=0, hold_qty=0,
+            qc_status="passed", inventory_txn_nos="[]"))
 
         # 9. Shipments (including delayed FBA shipment for SKU-A400)
         session.add_all([
@@ -474,7 +493,7 @@ def reset_and_seed(db: Session | None = None) -> dict[str, int]:
         session.add(
             AuditLog(
                 id="aud-seed-001",
-                user_id="u-leader",
+                user_id="u-admin",
                 action="seed_database",
                 resource_type="system",
                 resource_id="SEED-V1.3",

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Cross-platform (Windows/macOS/Linux) beginner-proof Git helper for 0914/group_liupeiyang_cross_border.
+Cross-platform (Windows/macOS/Linux) Git helper for 0914/group_liupeiyang_cross_border (solo development).
 Zero PowerShell ExecutionPolicy issues; enforces AGENTS.md & AI_GIT_RULES.md automatically.
 
 Usage:
-  python scripts/git_helper.py setup --role A --branch work/luye
+  python scripts/git_helper.py setup --branch work/liupeiyang
   python scripts/git_helper.py sync
-  python scripts/git_helper.py push --role A -m "feat(catalog): add SKU search"
+  python scripts/git_helper.py push -m "feat(catalog): add SKU search"
 """
 
 from __future__ import annotations
@@ -18,33 +18,7 @@ import subprocess
 import sys
 
 REPO_URL_PR_BASE = "http://47.106.207.27:3000/0914/group_liupeiyang_cross_border/compare/main..."
-
-ALLOWED_PREFIXES: dict[str, tuple[str, ...]] = {
-    "A": (
-        "backend/app/domains/catalog/",
-        "backend/app/ai/agents/member_a/",
-        "frontend/src/modules/member_a/",
-        "backend/tests/test_member_a",
-    ),
-    "B": (
-        "backend/app/domains/sales_ads/",
-        "backend/app/ai/agents/member_b/",
-        "frontend/src/modules/member_b/",
-        "backend/tests/test_member_b",
-    ),
-    "C": (
-        "backend/app/domains/inventory/",
-        "backend/app/ai/agents/member_c/",
-        "frontend/src/modules/member_c/",
-        "backend/tests/test_member_c",
-    ),
-    "D": (
-        "backend/app/domains/finance_rma/",
-        "backend/app/ai/agents/member_d/",
-        "frontend/src/modules/member_d/",
-        "backend/tests/test_member_d",
-    ),
-}
+DEFAULT_BRANCH = "work/liupeiyang"
 
 FORBIDDEN_RE = re.compile(
     r"(^|/)\.env$|\.db$|\.sqlite3$|^backend/\.venv/|^frontend/node_modules/|^frontend/dist/|\.tsbuildinfo$"
@@ -66,21 +40,22 @@ def current_branch() -> str:
 def cmd_setup(args: argparse.Namespace) -> None:
     run_git("config", "core.hooksPath", ".githooks")
     Path(".local-member.md").write_text(
-        "# 本地成员身份配置（仅本机有效，已被 .gitignore 忽略，绝不提交到 Gitea）\n"
-        f"- 当前成员角色：{args.role}\n"
-        f"- 当前专属分支：{args.branch}\n"
-        f"- 日常同步命令：python scripts/git_helper.py sync\n"
-        f"- 安全上传命令：python scripts/git_helper.py push --role {args.role} -m \"<type>(<scope>): <说明>\"\n",
+        "# 本地开发配置\n\n"
+        "本文件仅供本机使用（已被 .gitignore 忽略），不提交到 Gitea。\n\n"
+        "- 开发模式：刘培阳单人开发，覆盖全仓。\n"
+        f"- 工作分支：`{args.branch}`\n"
+        "- 日常同步命令：`python scripts/git_helper.py sync`\n"
+        "- 安全上传命令：`python scripts/git_helper.py push -m \"<type>(<scope>): <说明>\"`\n",
         encoding="utf-8",
     )
     print("[1/2] 已启用本地 Git 硬拦截钩子 (.githooks/pre-commit & pre-push)。")
-    print(f"[2/2] 已生成 .local-member.md（角色={args.role}，分支={args.branch}）。以后新开任何 AI 对话都将自动生效！")
+    print(f"[2/2] 已生成 .local-member.md（单人开发，分支={args.branch}）。以后新开任何 AI 对话都将自动生效！")
 
 
 def cmd_sync(_args: argparse.Namespace) -> None:
     branch = current_branch()
     if branch in ("main", "master"):
-        print(f"[拦截] 当前处于 {branch} 分支！请先切回你自己的 work/<姓名> 分支后再同步。")
+        print(f"[拦截] 当前处于 {branch} 分支！请先切回开发分支 {DEFAULT_BRANCH} 后再同步。")
         sys.exit(1)
     if run_git("status", "--porcelain").stdout.strip():
         print("[拦截] 你有未提交的本地修改，请先提交（或运行 push）后再同步 main。")
@@ -92,7 +67,7 @@ def cmd_sync(_args: argparse.Namespace) -> None:
     merge = run_git("merge", "origin/main", "--no-edit", check=False)
     if merge.returncode != 0:
         run_git("merge", "--abort", check=False)
-        print("[检测到冲突] 已自动回滚本次合并 (git merge --abort) 保护你的代码，请将以下信息发给组长：")
+        print("[检测到冲突] 已自动回滚本次合并 (git merge --abort) 保护本地代码，请按 AI_GIT_RULES.md 逐项排查冲突文件：")
         print(merge.stdout + merge.stderr)
         sys.exit(1)
     print(f"[完成] 当前分支 {branch} 已安全同步到最新 origin/main！")
@@ -101,7 +76,7 @@ def cmd_sync(_args: argparse.Namespace) -> None:
 def cmd_push(args: argparse.Namespace) -> None:
     branch = current_branch()
     if branch in ("main", "master") or not branch.startswith("work/"):
-        print(f"[拦截] 只能在个人分支 work/<姓名> 上推送！当前分支为：{branch}")
+        print(f"[拦截] 只能在开发分支 work/* 上推送！当前分支为：{branch}")
         sys.exit(1)
 
     status_out = run_git("status", "--porcelain").stdout.splitlines()
@@ -121,19 +96,6 @@ def cmd_push(args: argparse.Namespace) -> None:
                 print(f"  - {f}")
             sys.exit(1)
 
-        if args.role != "leader" and not args.allow_shared:
-            prefixes = ALLOWED_PREFIXES[args.role]
-            violations = [f for f in changed if not any(f.startswith(p) for p in prefixes)]
-            if violations:
-                print(f"[拦截] 角色 {args.role} 修改了不属于自己目录的文件（极易引发冲突！）：")
-                for f in violations:
-                    print(f"  - {f}")
-                print("\n允许修改的目录白名单：")
-                for p in prefixes:
-                    print(f"  * {p}")
-                print("如确需改动公共文件，请先与组长确认后再加 --allow-shared 参数。")
-                sys.exit(1)
-
         print("[1/3] 暂存并提交本地变更...")
         run_git("add", "-A")
         run_git("commit", "-m", args.message)
@@ -145,32 +107,29 @@ def cmd_push(args: argparse.Namespace) -> None:
     merge = run_git("merge", "origin/main", "--no-edit", check=False)
     if merge.returncode != 0:
         run_git("merge", "--abort", check=False)
-        print("[检测到与 main 冲突] 你的本地提交已安全保留，已自动取消合并，请将以下信息发给组长：")
+        print("[检测到与 main 冲突] 你的本地提交已安全保留，已自动取消合并，请按 AI_GIT_RULES.md 逐项核对冲突：")
         print(merge.stdout + merge.stderr)
         sys.exit(1)
 
     print(f"[3/3] 安全推送到远端分支 origin/{branch}（严禁 force push）...")
     run_git("push", "origin", branch)
     print(f"\n[上传成功] 已安全推送到 {branch}！")
-    print(f"请打开以下链接发起 Pull Request（由组长审核合并）：\n{REPO_URL_PR_BASE}{branch}")
+    print(f"请打开以下链接发起 Pull Request 合入 main：\n{REPO_URL_PR_BASE}{branch}")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="跨境电商 AI ERP 安全 Git 助手")
+    parser = argparse.ArgumentParser(description="跨境电商 AI ERP 安全 Git 助手（单人开发版）")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_setup = sub.add_parser("setup", help="启用本地 .githooks 并写入 .local-member.md")
-    p_setup.add_argument("--role", required=True, choices=["leader", "A", "B", "C", "D"])
-    p_setup.add_argument("--branch", required=True)
+    p_setup = sub.add_parser("setup", help="启用本地 .githooks 并写入单人开发配置 .local-member.md")
+    p_setup.add_argument("--branch", default=DEFAULT_BRANCH)
     p_setup.set_defaults(func=cmd_setup)
 
     p_sync = sub.add_parser("sync", help="安全同步 origin/main 到当前分支")
     p_sync.set_defaults(func=cmd_sync)
 
-    p_push = sub.add_parser("push", help="目录越界校验 + 冲突预检 + 安全推送")
-    p_push.add_argument("--role", required=True, choices=["leader", "A", "B", "C", "D"])
+    p_push = sub.add_parser("push", help="敏感文件拦截 + 冲突预检 + 安全推送")
     p_push.add_argument("-m", "--message", required=True)
-    p_push.add_argument("--allow-shared", action="store_true")
     p_push.set_defaults(func=cmd_push)
 
     parsed = parser.parse_args()

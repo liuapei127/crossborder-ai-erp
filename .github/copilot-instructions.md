@@ -1,8 +1,8 @@
 # GitHub Copilot Repository Instructions
 
-在修改任何代码或生成 Git 命令前，必须遵守仓库根目录的 `AI_GIT_RULES.md` 与 `AGENTS.md`（若存在 `.local-member.md` 则优先读取当前成员角色与分支）：
+在编辑文件或执行 Git 操作前，先阅读仓库根目录的 `AGENTS.md` 和 `AI_GIT_RULES.md`。如有 `.local-member.md`，核对本地分支。
 
-- 只在个人专属分支 `work/<姓名>` 上提交和推送，严禁直推 `main`、严禁 `git push --force`、严禁 `git reset --hard`。
-- 成员 A/B/C/D 只能修改各自白名单目录，严禁修改公共 Schema、全局入口文件、他人目录或 `package.json`/`pyproject.toml`/锁文件。
-- 严禁提交 `.env`、`*.db`、`node_modules/`、`.venv/`、`dist/` 或临时文件。
-- 推送代码统一通过 `.\scripts\safe_push.ps1 -Role <leader|A|B|C|D> -Message "<说明>"`；遇到合并冲突必须立刻 `git merge --abort` 并通知组长。
+- 刘培阳单人开发全部业务模块和 AI 场景。按任务范围维护前后端、公共契约与依赖，验证受影响的调用方，保留无关改动。
+- 开发分支为 `work/liupeiyang`，通过 Gitea Pull Request 合入 `main`。禁止在主干直接提交或推送、强推、破坏性重置和改动其他分支。
+- 开工前核对分支与工作区。上传前检查暂存内容、测试与构建结果。排除密钥、`.env`、数据库、缓存、依赖目录、构建产物和临时文件。
+- 按仓库 Git 规范同步和上传。合并冲突时记录路径，中止本次尚未完成的合并，保留原始改动。

@@ -2,18 +2,18 @@ import { useEffect, useState } from "react";
 import { apiFetch, setCurrentDemoUser, type DemoUser } from "@/lib/api";
 import { AppShell, type NavKey } from "@/layouts/AppShell";
 import { CopilotDrawer } from "@/components/ai/CopilotDrawer";
-import { DashboardPage } from "@/modules/leader/DashboardPage";
-import { ProcurementPage } from "@/modules/leader/ProcurementPage";
-import { AIWorkbenchPage } from "@/modules/leader/AIWorkbenchPage";
-import { CatalogPage } from "@/modules/member_a/CatalogPage";
-import { SalesAdsPage } from "@/modules/member_b/SalesAdsPage";
-import { InventoryLogisticsPage } from "@/modules/member_c/InventoryLogisticsPage";
-import { FinanceRmaPage } from "@/modules/member_d/FinanceRmaPage";
+import { DashboardPage } from "@/modules/core/DashboardPage";
+import { ProcurementPage } from "@/modules/core/ProcurementPage";
+import { AIWorkbenchPage } from "@/modules/core/AIWorkbenchPage";
+import { CatalogPage } from "@/modules/catalog/CatalogPage";
+import { SalesAdsPage } from "@/modules/sales_ads/SalesAdsPage";
+import { InventoryLogisticsPage } from "@/modules/inventory/InventoryLogisticsPage";
+import { FinanceRmaPage } from "@/modules/finance_rma/FinanceRmaPage";
 
 export function App() {
   const [activeNav, setActiveNav] = useState<NavKey>("dashboard");
   const [users, setUsers] = useState<DemoUser[]>([]);
-  const [currentUserId, setCurrentUserId] = useState("u-leader");
+  const [currentUserId, setCurrentUserId] = useState("u-admin");
   const [userVersion, setUserVersion] = useState(0);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [qwenStatus, setQwenStatus] = useState({

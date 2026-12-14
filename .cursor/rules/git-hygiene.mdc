@@ -1,16 +1,11 @@
 ---
-description: 跨境电商 AI ERP 仓库强制 Git 零冲突与目录隔离规范（所有对话自动生效）
+description: 跨境电商 AI ERP 单人开发与 Git 安全规范
 alwaysApply: true
 ---
 
-在修改任何代码或执行任何 Git 命令前，你必须阅读并遵守仓库根目录的 `AI_GIT_RULES.md` 与 `AGENTS.md`（若存在 `.local-member.md` 则自动读取当前成员的角色与分支）：
+在编辑文件或执行 Git 操作前，先阅读仓库根目录的 `AGENTS.md` 和 `AI_GIT_RULES.md`。如有 `.local-member.md`，核对本地分支。
 
-1. **禁止直推主干**：绝对禁止在 `main` 分支提交或执行 `git push origin main`；绝对禁止 `git push --force` / `-f` 与 `git reset --hard`。
-2. **严格目录隔离**：
-   - 成员 A 仅限：`backend/app/domains/catalog/`、`backend/app/ai/agents/member_a/`、`frontend/src/modules/member_a/`、`backend/tests/test_member_a*`
-   - 成员 B 仅限：`backend/app/domains/sales_ads/`、`backend/app/ai/agents/member_b/`、`frontend/src/modules/member_b/`、`backend/tests/test_member_b*`
-   - 成员 C 仅限：`backend/app/domains/inventory/`、`backend/app/ai/agents/member_c/`、`frontend/src/modules/member_c/`、`backend/tests/test_member_c*`
-   - 成员 D 仅限：`backend/app/domains/finance_rma/`、`backend/app/ai/agents/member_d/`、`frontend/src/modules/member_d/`、`backend/tests/test_member_d*`
-3. **禁止非组长修改公共文件与依赖**：禁止 A/B/C/D 修改 `package.json`、`pnpm-lock.yaml`、`pyproject.toml`、`uv.lock`、`backend/app/models/*`、`backend/app/core/*`、`backend/app/main.py`、`frontend/src/App.tsx`、`frontend/src/layouts/*`、`frontend/src/components/*`。
-4. **安全上传与冲突自救**：上传优先使用 `.\scripts\safe_push.ps1 -Role <leader|A|B|C|D> -Message "<说明>"`；若 `git merge origin/main` 报错 `CONFLICT`，立刻执行 `git merge --abort` 保护现场并报告冲突文件名给组长。
-5. **保持仓库整洁**：绝不提交 `.env`、`*.db`、`*.sqlite3`、`.venv/`、`node_modules/`、`dist/` 或临时脚本/截图。
+- 刘培阳单人开发全部业务模块和 AI 场景。按任务范围维护前后端、公共契约与依赖，验证受影响的调用方，保留无关改动。
+- 开发分支为 `work/liupeiyang`，通过 Gitea Pull Request 合入 `main`。禁止在主干直接提交或推送、强推、破坏性重置和改动其他分支。
+- 开工前核对分支与工作区。上传前检查暂存内容、测试与构建结果。排除密钥、`.env`、数据库、缓存、依赖目录、构建产物和临时文件。
+- 按仓库 Git 规范同步和上传。合并冲突时记录路径，中止本次尚未完成的合并，保留原始改动。

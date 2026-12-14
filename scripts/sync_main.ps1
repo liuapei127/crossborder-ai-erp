@@ -25,7 +25,7 @@ Write-Host "[2/2] 将 origin/main 合并到当前分支 $branch..." -ForegroundC
 $mergeOutput = git merge origin/main --no-edit 2>&1
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[检测到冲突] 为保护你的代码，已自动取消本次合并 (git merge --abort)。" -ForegroundColor Red
-    Write-Host "冲突详情如下，请截图或复制冲突文件名发给组长处理：" -ForegroundColor Yellow
+    Write-Host "冲突详情如下，请按 AI_GIT_RULES.md 逐项核对并解决：" -ForegroundColor Yellow
     Write-Host $mergeOutput
     git merge --abort 2>$null
     exit 1

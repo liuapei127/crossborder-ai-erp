@@ -51,7 +51,7 @@ export function SalesWorkspace({
   const [skus, setSkus] = useState<any[]>([]);
   const [warehouses, setWarehouses] = useState<any[]>([]);
 
-  const [q, setQ] = useState("");
+  const [q, setQ] = useState(deepLink?.module === "sales" ? deepLink.refId ?? "" : "");
   const [statusFilter, setStatusFilter] = useState("");
   const [reviewFilter, setReviewFilter] = useState("");
   const [storeFilter, setStoreFilter] = useState("");

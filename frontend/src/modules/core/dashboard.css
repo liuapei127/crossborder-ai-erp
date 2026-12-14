@@ -1,0 +1,107 @@
+.bi-desk { --gap:18px; color:#182440 }
+.bi-head,.bi-heading,.bi-actions,.bi-water,.bi-title,.bi-legend,.bi-legend span,.bi-key>div,.bi-kpi>span,.bi-kpi small {
+  display:flex; align-items:center;
+}
+.bi-head,.bi-title,.bi-water { justify-content:space-between; flex-wrap:wrap; gap:8px 12px }
+.bi-head { margin-bottom:14px }
+.bi-heading { gap:10px; flex-wrap:wrap }
+.bi-heading h1 { font-weight:700; font-size:22px; line-height:1.32; letter-spacing:-.025em }
+.bi-heading>div>button { padding:2px 9px; color:#506280; font-size:11.5px; font-weight:550; border-radius:20px; min-height:24px; background:#ffffff7a; border:1px solid #cbd6eb }
+.bi-heading>div>button svg { display:none }
+.bi-heading>div>button::before { content:"?" }
+.bi-head p { font-size:12px; margin-top:4px; color:#586886 }
+.bi-actions { gap:8px; flex-wrap:wrap }
+.bi-actions>button,.bi-more summary {
+  font-size:13px; line-height:1.4; font-weight:550; padding:7px 12px; height:34px; cursor:pointer;
+  background:#ffffffc9; border:1px solid #cad6ef; color:#354462; border-radius:8px;
+}
+.bi-actions>.bi-ai { color:#514dcc; background:#f5f3ff; border-color:#d5d2fe }
+.bi-actions>.bi-primary { color:white; background:#514dda; border-color:#514dda }
+.bi-actions>button:hover,.bi-more summary:hover,.bi-more[open] summary { border-color:#7676ee; box-shadow:0 2px 8px #514dda22 }
+.bi-more { position:relative }
+.bi-more summary { display:flex; align-items:center; gap:5px }
+.bi-more>div { position:absolute; top:calc(100% + 4px); right:0; z-index:24; width:165px; padding:6px; border:1px solid #dce3f1; border-radius:9px; background:white; box-shadow:0 8px 24px #1726461a }
+.bi-more button { display:flex; width:100%; padding:8px; border-radius:6px; justify-content:start; text-align:left; font-size:13px }
+.bi-more button:hover { background:#f0f3ff }
+.bi-desk>nav { justify-content:space-between; margin:4px 0 16px; gap:6px; border-bottom:1px solid #bbc7dfab; scrollbar-width:thin }
+.bi-desk>nav button { height:41px; padding:9px 3px; font-size:12.5px; line-height:1.45; font-weight:500; color:#364361; border-bottom:3px solid transparent }
+.bi-desk>nav button:is(:hover,[aria-current]) { color:#403bbd; border-color:#514dda }
+.bi-desk>nav button[aria-current] { font-weight:680 }
+.bi-water { min-height:32px; margin-bottom:15px; gap:3px 14px; padding:3px 14px; border:1px solid #ffffffb3; background:#ffffff78; border-radius:10px; font-size:12px; color:#40516f; line-height:1.35; box-shadow:0 5px 24px #25367508 }
+.bi-water b { color:#117968; font-size:11px; margin-right:4px }
+.bi-water strong { color:#252f4b; font-weight:550 }
+.bi-water button:hover { text-decoration:underline }
+.bi-water .bi-late { color:#a74711 }
+.bi-late b { color:#a74711; background:#fff0dd; border-radius:5px; padding:2px 6px; margin-right:0 }
+.bi-board,.bi-kpis,.bi-pair { display:grid; grid-template-columns:minmax(0,1fr); gap:var(--gap) }
+.bi-kpis { grid-template-columns:repeat(4,minmax(0,1fr)) }
+.bi-pair { grid-template-columns:7fr 5fr }
+.bi-panel,.bi-kpi,.bi-detail {
+  border:1px solid #ffffffec; background:#ffffffe3; border-radius:15px; box-shadow:0 5px 24px #25367508;
+  padding:18px 20px; color:#172644; min-width:0; line-height:1.5;
+}
+.bi-panel,.bi-kpi { display:flex; flex-direction:column }
+.bi-kpi { padding:14px 17px; min-height:109px; background:linear-gradient(120deg,#fffffff2,#ffffffc9); position:relative; text-align:left; justify-content:center; gap:3px; container-type:inline-size }
+.bi-kpi:hover { border-color:#c0c4ee; box-shadow:0 5px 24px #25367514 }
+.bi-kpi>span { gap:6px; color:#485b79; font-weight:550 }
+.bi-kpi i { border-radius:50%; width:15px; height:15px; line-height:13px; text-align:center; font-size:10px; font-style:normal; color:#6a7a9a; border:1px solid #cbd6eb }
+.bi-kpi strong { font-weight:650; font-size:clamp(21px,1.83vw,29px); line-height:1.3; letter-spacing:-.6px; color:#172844 }
+.bi-kpi strong span { font-size:.58em; color:#506280; letter-spacing:normal }
+@container (max-width:215px) { .bi-kpi>strong { font-size:clamp(15px,11cqw,22px) } }
+.bi-kpi small { font-size:11.5px; color:#596b83; gap:5px; min-height:20px }
+.bi-kpi small b { border-radius:6px; padding:1px 6px; background:#e1f6ee; color:#007759; font-weight:600 }
+.bi-kpi small b.worse { color:#c62e54; background:#ffebf0 }
+.bi-kpi svg { position:absolute; width:25%; max-width:94px; right:9px; bottom:10px }
+.bi-title { min-height:31px; gap:6px 14px }
+.bi-title h3 { font-weight:650; font-size:16px; line-height:1.45; color:#182841 }
+.bi-switch { display:inline-flex; padding:3px; gap:3px; background:#eff2f9; border-radius:9px }
+.bi-switch button { font-size:12px; font-weight:550; color:#566482; padding:4px 10px; border-radius:6px }
+.bi-switch button[aria-pressed=true] { background:white; color:#453ec8; box-shadow:0 1px 5px #25367514 }
+.bi-sub { font-size:12px; color:#60718a; margin-top:3px }
+.bi-legend { flex-wrap:wrap; margin:15px 0 8px; gap:6px 14px; font-size:12px; color:#334667 }
+.bi-legend span { gap:7px }
+.bi-legend i { border-top:2.5px solid currentColor; width:18px; position:relative }
+.bi-legend i:after { content:""; position:absolute; left:6px; top:-4px; width:6px; height:6px; border-radius:50%; background:currentColor }
+.bi-plot { margin:auto 0 0; width:100%; position:relative; line-height:0 }
+.bi-plot svg { display:block; font-size:11.5px; fill:#64738d; overflow:visible }
+.bi-tip { position:absolute; top:20px; padding:9px; border-radius:7px; box-shadow:0 4px 14px #25367520; background:#fffffff2; font-size:12px; line-height:1.65; pointer-events:none }
+.bi-donut { display:grid; grid-template-columns:1fr 1.05fr; align-items:center; gap:16px; margin:auto 0 }
+.bi-donut svg { width:100%; height:202px }
+.bi-key>div { gap:7px; padding:8px 0; border-bottom:1px solid #e8ecf4; font-size:12px; line-height:1.4; color:#415271 }
+.bi-key i { width:10px; height:10px; border-radius:3px }
+.bi-key b { margin-left:auto; color:#203352 }
+.bi-detail { padding:12px 16px; font-size:12px }
+.bi-detail summary { font-size:13px; font-weight:600; cursor:pointer }
+.bi-detail[open] summary { margin-bottom:12px }
+.bi-detail table { width:100%; white-space:nowrap; text-align:right }
+.bi-detail :is(th,td) { padding:6px 10px; text-align:right; border-bottom:1px solid #e8ecf4 }
+.bi-detail p { margin-top:10px; color:#60718a }
+@media (max-width:1250px) {
+  .bi-panel,.bi-kpi { padding:14px 15px }
+  .bi-donut { grid-template-columns:1fr; gap:0 }
+  .bi-key { display:grid; grid-template-columns:1fr 1fr; column-gap:12px }
+  .bi-key>div { padding:4px 0 }
+}
+@media (max-width:980px) {
+  .bi-pair { grid-template-columns:minmax(0,1fr) }
+  .bi-kpis { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .bi-donut { grid-template-columns:1fr 1fr }
+  .bi-key { display:block }
+}
+@media (max-width:600px) {
+  .bi-desk { --gap:10px }
+  .bi-actions { position:relative }
+  .bi-more { position:static }
+  .bi-tip { font-size:11px; padding:6px }
+  .bi-heading { position:relative }
+  .bi-heading>div { position:static }
+  .bi-heading>div>div { left:0; max-width:100% }
+  .bi-heading h1 { font-size:18px }
+  .bi-actions>button,.bi-more summary { padding:6px; font-size:12px }
+  .bi-panel,.bi-kpi { padding:10px }
+  .bi-kpi { min-height:96px }
+  .bi-kpi small { font-size:10px }
+  .bi-donut { grid-template-columns:1fr }
+  .bi-water { padding:7px }
+}
+@container (max-width:130px) { .bi-kpi svg { width:18% } }

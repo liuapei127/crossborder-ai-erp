@@ -32,7 +32,7 @@ export function App() {
   const [userVersion, setUserVersion] = useState(0);
 
   const [executiveView, setExecutiveView] = useState(false);
-  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [loggedOut, setLoggedOut] = useState(() => sessionStorage.getItem("ae-logout") === "true");
   const [todoDrawerOpen, setTodoDrawerOpen] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [copilotPrompt, setCopilotPrompt] = useState<string | null>(null);
@@ -78,6 +78,8 @@ export function App() {
   }, [refreshIdentity]);
 
   function applyIdentitySwitch(uid: string, nextProfile?: UserProfile) {
+    sessionStorage.removeItem("ae-logout");
+    setLoggedOut(false);
     setCurrentDemoUser(uid);
     setCurrentUserId(uid);
     setProfile(null);
@@ -112,6 +114,13 @@ export function App() {
     }
   }
 
+  if (loggedOut) return (
+    <div className="grid min-h-screen place-items-center bg-[#252f4b] text-slate-800">
+      <AuthModal open users={users} currentUserId="" onClose={() => {}} loginRequired
+        onLoggedIn={me => applyIdentitySwitch(me.user_id, me)} />
+    </div>
+  );
+
   return (
     <Fragment key={userVersion}>
       <AppShell
@@ -124,11 +133,15 @@ export function App() {
         currentUserId={currentUserId}
         profile={profile}
         onChangeUser={(uid) => applyIdentitySwitch(uid)}
-        onOpenAuthModal={() => setAuthModalOpen(true)}
+        onNavigate={handleNavigateDeepLink}
+        onLogout={() => {
+          sessionStorage.setItem("ae-logout", "true");
+          setLoggedOut(true);
+          setProfile(null);
+          setCurrentDemoUser("");
+        }}
         onOpenTodos={() => setTodoDrawerOpen(true)}
         unreadTodoCount={unreadTodos}
-        executiveView={executiveView}
-        onToggleExecutiveView={() => setExecutiveView((v) => !v)}
         qwenStatus={qwenStatus}
         onOpenCopilot={() => {
           setCopilotPrompt(null);
@@ -154,12 +167,13 @@ export function App() {
                 userVersion={userVersion}
                 profile={profile}
                 executiveView={executiveView}
+                onToggleExecutiveView={() => setExecutiveView(v => !v)}
                 onOpenTodos={() => setTodoDrawerOpen(true)}
                 onAskCopilot={(prompt) => {
                   setCopilotPrompt(prompt);
                   setCopilotOpen(true);
                 }}
-                onNavigate={(m) => setActiveNav(m)}
+                onNavigate={handleNavigateDeepLink}
               />
             )}
             {activeNav === "catalog" && (
@@ -172,7 +186,7 @@ export function App() {
               />
             )}
             {activeNav === "sales" && (
-              <SalesAdsPage mode="sales" userVersion={userVersion} profile={profile} deepLink={deepLink} />
+              <SalesAdsPage key={deepLink?.nonce} mode="sales" userVersion={userVersion} profile={profile} deepLink={deepLink} />
             )}
             {activeNav === "ads" && (
               <SalesAdsPage mode="ads" userVersion={userVersion} profile={profile} deepLink={deepLink} />
@@ -190,7 +204,7 @@ export function App() {
               <FinanceRmaPage mode="rma" userVersion={userVersion} profile={profile} deepLink={deepLink} />
             )}
             {activeNav === "ai_workbench" && (
-              <AIWorkbenchPage userVersion={userVersion} profile={profile} />
+              <AIWorkbenchPage userVersion={userVersion} profile={profile} deepLink={deepLink} />
             )}
             {activeNav === "system" && (
               <SystemPage
@@ -203,14 +217,6 @@ export function App() {
           </Suspense>
         )}
       </AppShell>
-
-      <AuthModal
-        open={authModalOpen}
-        onClose={() => setAuthModalOpen(false)}
-        users={users}
-        currentUserId={currentUserId}
-        onLoggedIn={(nextProfile) => applyIdentitySwitch(nextProfile.user_id, nextProfile)}
-      />
 
       <HandoffDrawer
         open={todoDrawerOpen}

@@ -9,16 +9,18 @@ export function AuthModal({
   users,
   currentUserId,
   onLoggedIn,
+  loginRequired = false,
 }: {
   open: boolean;
   onClose: () => void;
   users: DemoUser[];
   currentUserId: string;
   onLoggedIn: (profile: UserProfile) => void;
+  loginRequired?: boolean;
 }) {
   const current = users.find((u) => u.id === currentUserId);
-  const [username, setUsername] = useState(current?.username || "admin");
-  const [password, setPassword] = useState("123456");
+  const [username, setUsername] = useState(current?.username || "");
+  const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -49,7 +51,8 @@ export function AuthModal({
 
   return (
     <AccessibleModal
-      title="员工岗位登录与身份切换（动态 RBAC）"
+      title="Aether ERP · 员工登录"
+      dismissible={!loginRequired}
       subtitle="默认演示密码均为 123456；停用账号登录将触发 403 拦截并写入审计日志"
       onClose={onClose}
       maxWidth="max-w-3xl"

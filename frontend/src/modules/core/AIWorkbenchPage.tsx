@@ -12,11 +12,13 @@ import {
   Wrench,
 } from "lucide-react";
 import {
+  BOSS_AGENT_KEYS,
   apiFetch,
   approveDraft,
   fmtMoney,
   runAIScenario,
   type AIScenarioResponse,
+  type DeepLinkTarget,
   type UserProfile,
 } from "@/lib/api";
 import {
@@ -55,18 +57,12 @@ interface CheckResult {
   ms: number;
 }
 
-const BOSS_AGENT_KEYS = new Set([
-  "morning_brief",
-  "global_copilot",
-  "profit_attribution",
-  "inventory_health",
-  "smart_replenishment",
-]);
-
 export function AIWorkbenchPage({
   userVersion,
   profile,
+  deepLink,
 }: {
+  deepLink?: DeepLinkTarget | null;
   userVersion: number;
   profile?: UserProfile | null;
 }) {
@@ -120,10 +116,18 @@ export function AIWorkbenchPage({
   }, [profile?.can_view_cost]);
 
   useEffect(() => {
-    setTab(profile?.role === "approver" ? "approvals" : "agents");
+    setTab(deepLink?.tab === "runner" && isAdmin ? "runner" : deepLink?.tab === "agents" ? "agents" :
+      profile?.role === "approver" ? "approvals" : "agents");
+    if (deepLink?.refId) setSelectedScenario(deepLink.refId);
     setRunResult(null);
     void loadAll();
-  }, [loadAll, profile?.role, userVersion]);
+  }, [loadAll, profile?.role, userVersion, deepLink, isAdmin]);
+
+  useEffect(() => {
+    if (tab === "agents" && deepLink?.refId && registry) {
+      document.getElementById("scenario-" + deepLink.refId)?.scrollIntoView({block: "center"});
+    }
+  }, [deepLink, registry, tab]);
 
   async function searchRag(qOverride?: string) {
     const query = (qOverride ?? ragQuery).trim();
@@ -559,7 +563,7 @@ export function AIWorkbenchPage({
               </CardHeader>
               <CardContent className="grid gap-2.5 sm:grid-cols-2 text-xs">
                 {visibleAgents.map((a) => (
-                  <div key={a.scenario_key} className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/50 p-3">
+                  <div key={a.scenario_key} id={"scenario-" + a.scenario_key} className={`flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/50 p-3 ${deepLink?.refId === a.scenario_key ? "ring-2 ring-indigo-500" : ""}`}>
                     <div>
                       <div className="flex items-center justify-between gap-1">
                         <span className="font-bold text-[#171826]">

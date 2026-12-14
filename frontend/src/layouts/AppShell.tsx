@@ -1,269 +1,181 @@
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
-  BarChart3,
-  Bell,
-  Bot,
-  Boxes,
-  DollarSign,
-  Eye,
-  KeyRound,
-  LayoutDashboard,
-  Megaphone,
-  Package,
-  RefreshCcw,
-  RotateCcw,
-  ShieldCheck,
-  ShoppingCart,
-  Sparkles,
-  Truck,
-  UserCheck,
+  ArrowRight, Box, FileText, LayoutGrid, ListEnd, PanelLeft, RotateCcw,
+  Search, ShieldCheck, Sparkles, Target, Truck, Wallet, type LucideIcon,
 } from "lucide-react";
-import type { DemoUser, NavModuleKey, UserProfile } from "@/lib/api";
-import { Badge, Button } from "@/components/ui/primitives";
+import { BOSS_AGENT_KEYS, apiFetch, type DemoUser, type NavModuleKey, type UserProfile } from "@/lib/api";
+import { AccessibleModal } from "@/components/ui/primitives";
+import "./shell.css";
 
 export type NavKey = NavModuleKey;
-
-export const NAV_ITEMS: { key: NavKey; label: string; shortLabel: string; icon: typeof LayoutDashboard }[] = [
-  { key: "dashboard", label: "经营驾驶舱 & 晨报", shortLabel: "驾驶舱", icon: LayoutDashboard },
-  { key: "catalog", label: "商品中心 & Listing", shortLabel: "商品", icon: Package },
-  { key: "procurement", label: "采购供应链 & 补货", shortLabel: "采购", icon: ShoppingCart },
-  { key: "sales", label: "销售中心", shortLabel: "销售", icon: BarChart3 },
-  { key: "inventory", label: "库存仓储", shortLabel: "仓储", icon: Boxes },
-  { key: "logistics", label: "物流履约", shortLabel: "物流", icon: Truck },
-  { key: "ads", label: "广告中心", shortLabel: "广告", icon: Megaphone },
-  { key: "finance", label: "财务中心", shortLabel: "财务", icon: DollarSign },
-  { key: "rma", label: "售后中心", shortLabel: "售后", icon: RotateCcw },
-  { key: "ai_workbench", label: "AI 工作台", shortLabel: "AI", icon: Sparkles },
-  { key: "system", label: "系统管理与审计", shortLabel: "系统", icon: ShieldCheck },
+const sections: { title: string; items: [NavKey, string, LucideIcon][] }[] = [
+  { title: "经营管理", items: [
+    ["dashboard", "经营驾驶舱", LayoutGrid], ["catalog", "商品中心", Box],
+    ["procurement", "采购供应链", ListEnd], ["sales", "销售中心", FileText], ["ads", "广告中心", Target],
+  ] },
+  { title: "履约与财务", items: [
+    ["inventory", "库存仓储", Box], ["logistics", "物流履约", Truck],
+    ["finance", "财务中心", Wallet], ["rma", "售后中心", RotateCcw],
+  ] },
+  { title: "智能协作", items: [["ai_workbench", "AI 工作台", Sparkles], ["system", "系统管理", ShieldCheck]] },
 ];
 
-function shortRoleLabel(u: DemoUser): string {
-  const parts = u.display_name.split("·").map((s) => s.trim());
-  return parts.length > 1 ? `${parts[0]} · ${parts[1].replace(/\(.*\)/, "")}` : u.display_name;
-}
-
+type Navigate = (key: NavKey, tab?: string, ref?: string) => void;
 interface AppShellProps {
   activeNav: NavKey;
   onSelectNav: (key: NavKey) => void;
+  onNavigate: Navigate;
   users: DemoUser[];
   currentUserId: string;
   profile: UserProfile | null;
   onChangeUser: (userId: string) => void;
-  onOpenAuthModal: () => void;
+  onLogout: () => void;
   onOpenTodos: () => void;
   unreadTodoCount: number;
-  executiveView: boolean;
-  onToggleExecutiveView: () => void;
   qwenStatus: { qwen_enabled: boolean; llm_model: string; rag_chunks: number };
   onOpenCopilot: () => void;
   onResetDemo: () => void;
   children: ReactNode;
 }
 
+type Hit = { label: string; key: NavKey; tab?: string; ref?: string };
+
+function GlobalSearch({ profile, close, navigate }: { profile: UserProfile; close: () => void; navigate: Navigate }) {
+  const [query, setQuery] = useState("");
+  const [hits, setHits] = useState<Hit[]>([]);
+  const [error, setError] = useState("");
+  const q = query.trim().toLowerCase();
+  const modules: Hit[] = sections.flatMap(s => s.items)
+    .filter(([key, label]) => profile.allowed_modules.includes(key) && label.toLowerCase().includes(q))
+    .map(([key, label]) => ({ label, key }));
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const load = async () => {
+      const lists: Promise<Hit[]>[] = [];
+      if (profile.allowed_modules.includes("catalog")) {
+        lists.push(apiFetch<{items: { sku_code: string; title: string }[]}>("/api/catalog/skus", { signal })
+          .then(r => r.items.map(s => ({ label: s.sku_code + " · " + s.title, key: "catalog" as const, ref: s.sku_code }))));
+      }
+      if (profile.allowed_modules.includes("ai_workbench")) {
+        lists.push(apiFetch<{agents: {name: string; agent_id: string; scenario_key: string}[]}>("/api/ai/registry", { signal })
+          .then(r => r.agents.filter(a => profile.role !== "approver" || BOSS_AGENT_KEYS.has(a.scenario_key)).map(a => ({ label: a.agent_id + " · " + a.name, key: "ai_workbench" as const, tab: "agents", ref: a.scenario_key }))));
+      }
+      if (profile.allowed_modules.includes("sales") && q) {
+        lists.push(apiFetch<{items: {order_no: string; platform_order_no: string}[]}>("/api/sales-ads/orders?limit=10&q=" + encodeURIComponent(q), { signal })
+          .then(r => r.items.map(o => ({ label: o.order_no + " · " + o.platform_order_no, key: "sales" as const, ref: o.order_no }))));
+      }
+      const results = await Promise.allSettled(lists);
+      if (signal.aborted) return;
+      setError(results.some(r => r.status === "rejected") ? "部分搜索结果暂时无法加载" : "");
+      setHits(results.flatMap(r => r.status === "fulfilled" ? r.value : []));
+    };
+    const timer = window.setTimeout(load, 150);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [profile, q]);
+
+  const results = [...modules, ...hits.filter(h => h.label.toLowerCase().includes(q))];
+  function choose(hit: Hit) {
+    close();
+    navigate(hit.key, hit.tab, hit.ref);
+  }
+  return <AccessibleModal title="全局搜索" subtitle="搜索当前岗位可访问的模块、SKU、销售订单和 Agent" onClose={close}>
+    <input className="w-full rounded-lg border border-slate-300 p-3" aria-label="搜索内容" placeholder="搜索 SKU / 单据 / Agent"
+      value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => {
+        if (e.key === "Enter" && !e.nativeEvent.isComposing && results.length) choose(results[0]);
+      }} />
+    {error && <p role="alert">{error}</p>}
+    <div className="mt-3 max-h-[48vh] overflow-y-auto">
+      {results.map(h => <button className="flex w-full items-center justify-between gap-2 rounded-lg p-2.5 text-left hover:bg-indigo-50"
+        key={h.key + (h.ref ?? "")} onClick={() => choose(h)}>{h.label}<ArrowRight size={14} /></button>)}
+      {!results.length && <p className="p-4 text-slate-500">未找到匹配的授权内容</p>}
+    </div>
+  </AccessibleModal>;
+}
+
 export function AppShell({
-  activeNav,
-  onSelectNav,
-  users,
-  currentUserId,
-  profile,
-  onChangeUser,
-  onOpenAuthModal,
-  onOpenTodos,
-  unreadTodoCount,
-  executiveView,
-  onToggleExecutiveView,
-  qwenStatus,
-  onOpenCopilot,
-  onResetDemo,
-  children,
+  activeNav, onSelectNav, onNavigate, users, currentUserId, profile, onChangeUser,
+  onOpenTodos, unreadTodoCount, qwenStatus, onOpenCopilot, onResetDemo, onLogout, children,
 }: AppShellProps) {
-  const visibleNavItems = profile
-    ? NAV_ITEMS.filter((item) => profile.allowed_modules.includes(item.key))
-    : [];
+  const [collapsed, setCollapsed] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [visited, setVisited] = useState(new Set<NavKey>());
+  const groups = sections.map(g => ({ ...g, items: g.items.filter(([k]) => profile?.allowed_modules.includes(k)) }));
+  const items = groups.flatMap(g => g.items);
+  const scope = profile?.allowed_store_ids;
+  const scopeText = scope?.includes("*") ? "全店铺" : scope?.map(v => v.replace("store-amz-", "").toUpperCase()).join(" / ");
+  const toggle = () => setCollapsed(v => !v);
 
-  const activeUsers = users.filter((u) => u.status !== "disabled" || u.id === currentUserId);
+  useEffect(() => {
+    if (profile?.allowed_modules.includes(activeNav)) setVisited(prev => new Set(prev).add(activeNav));
+    window.scrollTo(0, 0);
+  }, [activeNav, profile]);
 
-  return (
-    <div className="flex min-h-screen flex-col bg-[#F6F7FB] text-[#4A4D63]">
-      <header className="sticky top-0 z-30 flex flex-wrap items-center justify-between gap-2.5 border-b border-[#E7E9F1] bg-white/95 px-4 py-2.5 backdrop-blur sm:px-5">
-        <div className="flex items-center gap-3">
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-xs font-bold tracking-tight text-white shadow-xs">
-            AE
-          </div>
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-sm font-bold text-[#171826]">Aether 跨境电商 AI ERP</span>
-              <Badge tone="amber">演示数据 · V2.14</Badge>
-              <Badge tone={qwenStatus.qwen_enabled ? "emerald" : "slate"} className="hidden sm:inline-flex">
-                {qwenStatus.qwen_enabled ? `Qwen: ${qwenStatus.llm_model}` : "确定性规则+模板降级"}
-              </Badge>
-              <Badge tone="sky" className="hidden md:inline-flex">
-                RAG 知识切片: {qwenStatus.rag_chunks}
-              </Badge>
-            </div>
-            <div className="hidden text-[11px] text-[#64748B] sm:block">
-              Amazon 自营多站点 · 8 岗位动态 RBAC · 统一库存幂等事务 · 12 Agent 人机协同
-            </div>
-          </div>
-        </div>
+  useEffect(() => {
+    function shortcut(e: KeyboardEvent) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && !document.querySelector('[role="dialog"]')) {
+        e.preventDefault();
+        setSearching(true);
+      }
+    }
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, []);
 
-        <div className="flex flex-wrap items-center gap-2">
-          {profile?.role === "admin" && activeNav === "dashboard" && (
-            <button
-              type="button"
-              aria-pressed={executiveView}
-              onClick={onToggleExecutiveView}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition cursor-pointer ${
-                executiveView
-                  ? "border-indigo-300 bg-indigo-50 text-indigo-700"
-                  : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
-              }`}
-            >
-              <Eye className="h-3.5 w-3.5" />
-              管理层视角
-            </button>
-          )}
+  function navButton([key, label, Icon]: [NavKey, string, LucideIcon]) {
+    return <button key={key} title={label} aria-label={label} aria-current={key === activeNav ? "page" : undefined}
+      onClick={() => onSelectNav(key)}><Icon size={18} strokeWidth={1.75} /><span>{label}</span></button>;
+  }
 
-          <button
-            type="button"
-            onClick={onOpenTodos}
-            className="relative inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50/40 cursor-pointer"
-          >
-            <Bell className="h-3.5 w-3.5 text-indigo-600" />
-            <span>待办</span>
-            {unreadTodoCount > 0 && (
-              <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-600 px-1 text-[10px] font-bold text-white tabular-nums">
-                {unreadTodoCount}
-              </span>
-            )}
+  return <div className={collapsed ? "aether compact" : "aether"}>
+    <aside className="ae-side">
+      <div className="ae-brand">
+        <svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true">
+          <path fill="#949aff" d="M1 32 15 4q3-5 6 0l3.6 7.2L14.5 32z" />
+          <path fill="#f1f3ff" d="M15 4q3-5 6 0l14 28h-9L14 8z" />
+          <path fill="#65d6de" d="M15 23h8l-4.5 9H10.5z" />
+        </svg>
+        <span>Aether ERP<small>AI COMMERCE OS</small></span>
+      </div>
+      <nav aria-label="主模块导航">
+        {groups.filter(g => g.items.length).map(g => <div key={g.title}>
+          <div className="ae-group">{g.title}</div>{g.items.map(navButton)}
+        </div>)}
+      </nav>
+      <div className="ae-tools">
+        <button onClick={toggle} title={collapsed ? "展开导航" : "折叠导航"}><PanelLeft size={17}/><span>{collapsed ? "展开导航" : "折叠导航"}</span></button>
+        {profile?.role === "admin" && <button title="重置演示数据" onClick={() => {
+          if (window.confirm("将清空当前演示库的业务单据和授权改动，恢复期初数据。确认重置？")) onResetDemo();
+        }}><RotateCcw size={17}/><span>重置演示数据 · <b>{visited.size}/{items.length}</b></span></button>}
+      </div>
+    </aside>
+    <div className="ae-main">
+      <header className="ae-top">
+        <div className="ae-left">
+          <button className="ae-toggle" onClick={toggle} aria-label="切换侧栏" aria-expanded={!collapsed}><PanelLeft size={17}/></button>
+          <strong>{items.find(([k]) => k === activeNav)?.[1]}</strong>
+          <button className="ae-search" onClick={() => setSearching(true)} aria-label="全局搜索" title="全局搜索 (Ctrl+K)">
+            <Search size={17}/><span>搜索 SKU / 单据 / Agent</span><kbd>Ctrl K</kbd>
           </button>
-
-          <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1">
-            <UserCheck className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
-            <select
-              aria-label="切换演示岗位"
-              value={currentUserId}
-              onChange={(e) => onChangeUser(e.target.value)}
-              className="max-w-[168px] sm:max-w-[210px] bg-transparent text-xs font-semibold text-[#171826] focus:outline-none cursor-pointer"
-            >
-              {activeUsers.map((u) => (
-                <option key={u.id} value={u.id}>
-                  {shortRoleLabel(u)}
-                </option>
-              ))}
+        </div>
+        <div className="ae-right">
+          <span className="ae-demo" title={qwenStatus.llm_model + " · RAG " + qwenStatus.rag_chunks + " 条"}>● 演示数据 · V2.14</span>
+          <label className="ae-user" title="切换演示岗位">
+            <span>{profile?.display_name.split("·")[0].trim()} <b>{profile?.job_title}</b></span>
+            <small>{scopeText} · 演示</small>
+            <select value={currentUserId} aria-label="切换演示岗位" onChange={e => onChangeUser(e.target.value)}>
+              {users.filter(u => u.status !== "disabled").map(u => <option key={u.id} value={u.id}>{u.display_name}</option>)}
             </select>
-            <button
-              type="button"
-              title="打开账号密码登录与全岗位授权详情"
-              onClick={onOpenAuthModal}
-              className="rounded p-1 text-slate-500 hover:bg-white hover:text-indigo-600 cursor-pointer"
-              aria-label="账号密码登录"
-            >
-              <KeyRound className="h-3.5 w-3.5" />
-            </button>
-          </div>
-
-          {profile?.role === "admin" && (
-            <Button size="sm" variant="outline" onClick={onResetDemo} title="重置演示数据库至期初状态">
-              <RefreshCcw className="h-3.5 w-3.5" />
-              <span className="hidden lg:inline">重置演示数据</span>
-            </Button>
-          )}
-
-          <Button size="sm" variant="primary" onClick={onOpenCopilot}>
-            <Bot className="h-3.5 w-3.5" />
-            <span>全局 Copilot</span>
-          </Button>
+          </label>
+          <button className="ae-todos" onClick={onOpenTodos}>待办{unreadTodoCount > 0 && <b>{unreadTodoCount}</b>}</button>
+          <button className="ae-exit" onClick={onLogout}>退出登录</button>
+          <button className="ae-copilot" aria-label="全局 Copilot" onClick={onOpenCopilot}><Sparkles size={17}/><span>全局 Copilot</span></button>
         </div>
       </header>
-
-      {/* Mobile / Narrow-screen horizontal module bar */}
-      <nav
-        aria-label="移动端业务导航"
-        className="flex gap-1 overflow-x-auto border-b border-[#E7E9F1] bg-white px-3 py-2 lg:hidden"
-      >
-        {visibleNavItems.map((item) => {
-          const Icon = item.icon;
-          const active = activeNav === item.key;
-          return (
-            <button
-              key={item.key}
-              type="button"
-              onClick={() => onSelectNav(item.key)}
-              className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
-                active ? "bg-indigo-50 text-indigo-700" : "text-slate-600 hover:bg-slate-100"
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              <span>{item.shortLabel}</span>
-            </button>
-          );
-        })}
-      </nav>
-
-      <div className="flex min-w-0 flex-1">
-        <aside className="hidden w-60 shrink-0 flex-col justify-between border-r border-[#E7E9F1] bg-white p-3 lg:flex">
-          <div>
-            <div className="mb-2 px-2.5 text-[11px] font-semibold tracking-wider text-[#64748B]">
-              业务域导航（按岗位授权）
-            </div>
-            <nav aria-label="主模块导航" className="space-y-0.5">
-              {visibleNavItems.map((item) => {
-                const Icon = item.icon;
-                const active = activeNav === item.key;
-                return (
-                  <button
-                    key={item.key}
-                    type="button"
-                    aria-current={active ? "page" : undefined}
-                    onClick={() => onSelectNav(item.key)}
-                    className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium transition cursor-pointer ${
-                      active
-                        ? "border-l-[3px] border-l-indigo-600 bg-indigo-50/80 pl-[9px] font-semibold text-indigo-700"
-                        : "text-[#4A4D63] hover:bg-slate-50 hover:text-[#171826]"
-                    }`}
-                  >
-                    <span className="flex items-center gap-2.5">
-                      <Icon className="h-4 w-4 shrink-0" />
-                      {item.label}
-                    </span>
-                  </button>
-                );
-              })}
-            </nav>
-          </div>
-
-          {profile && (
-            <div className="mt-4 rounded-xl border border-slate-200/90 bg-slate-50/80 p-3 text-xs">
-              <div className="flex items-center justify-between gap-1">
-                <span className="font-bold text-[#171826]">{profile.job_title}</span>
-                <Badge tone="indigo">{profile.username}</Badge>
-              </div>
-              <div className="mt-2 space-y-1 text-[11px] text-[#64748B]">
-                <div>
-                  店铺范围:{" "}
-                  <span className="font-mono text-slate-700">
-                    {profile.allowed_store_ids.join(", ") || "—"}
-                  </span>
-                </div>
-                <div>
-                  仓库范围:{" "}
-                  <span className="font-mono text-slate-700">
-                    {profile.allowed_warehouse_ids.join(", ") || "—"}
-                  </span>
-                </div>
-              </div>
-              {profile.sop_hint && (
-                <p className="mt-2 border-t border-slate-200/80 pt-2 text-[11px] leading-relaxed text-[#64748B]">
-                  SOP：{profile.sop_hint}
-                </p>
-              )}
-            </div>
-          )}
-        </aside>
-
-        <main className="min-w-0 flex-1 p-4 sm:p-6">{children}</main>
-      </div>
+      <nav className="ae-mobile" aria-label="移动端业务导航">{items.map(navButton)}</nav>
+      <main className="ae-content">{children}</main>
     </div>
-  );
+    {searching && profile && <GlobalSearch profile={profile} close={() => setSearching(false)} navigate={onNavigate}/>}
+  </div>;
 }

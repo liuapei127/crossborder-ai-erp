@@ -92,6 +92,14 @@ export interface AuditLogItem {
   created_at: string;
 }
 
+export const BOSS_AGENT_KEYS = new Set([
+  "morning_brief",
+  "global_copilot",
+  "profit_attribution",
+  "inventory_health",
+  "smart_replenishment",
+]);
+
 export interface DeepLinkTarget {
   module: NavModuleKey;
   tab?: string | null;

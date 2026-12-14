@@ -5,9 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
-  RefreshCw,
   Send,
-  Sparkles,
   TrendingUp,
 } from "lucide-react";
 import {
@@ -28,18 +26,21 @@ import {
   CardHeader,
   CopyCode,
   CsvExportButton,
-  KpiCard,
   PillSwitch,
   ScopePopover,
   SubTabs,
   erpInputClass,
 } from "@/components/ui/primitives";
-import { DualAxisTrendChart, HorizontalCompareChart, Sparkline } from "@/components/ui/charts";
+import { DualAxisTrendChart, HorizontalCompareChart } from "@/components/ui/charts";
 import { AIPanel } from "@/components/ai/AIPanel";
 
-type BiTab = "overview" | "store_stats" | "targets" | "supply" | "bi_query" | "watermarks";
+import { BusinessOverview } from "./BusinessOverview";
+import { ModelBuilder } from "./ModelBuilder";
+import "./dashboard.css";
 
-interface ProfitResp {
+type BiTab = "models" | "overview" | "store_stats" | "targets" | "supply" | "bi_query" | "watermarks";
+
+export interface ProfitResp {
   recent_range: string;
   formula: string;
   excluded_items: string[];
@@ -67,6 +68,9 @@ interface ProfitResp {
     refund: number;
     contribution_profit: number;
     contribution_margin_pct: number;
+    revenue_delta: number;
+    refund_delta: number;
+    ad_spend_delta: number;
     profit_delta: number;
   }[];
 }
@@ -75,6 +79,7 @@ export function DashboardPage({
   userVersion,
   profile,
   executiveView = false,
+  onToggleExecutiveView,
   onOpenTodos,
   onAskCopilot,
   onNavigate,
@@ -82,9 +87,10 @@ export function DashboardPage({
   userVersion: number;
   profile?: UserProfile | null;
   executiveView?: boolean;
+  onToggleExecutiveView: () => void;
   onOpenTodos?: () => void;
   onAskCopilot?: (prompt: string) => void;
-  onNavigate?: (mod: NavModuleKey) => void;
+  onNavigate?: (mod: NavModuleKey, tab?: string) => void;
 }) {
   const [biTab, setBiTab] = useState<BiTab>("overview");
   const [profit, setProfit] = useState<ProfitResp | null>(null);
@@ -108,7 +114,7 @@ export function DashboardPage({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const canViewCost = profile ? profile.can_view_cost : true;
+  const canViewCost = profile?.can_view_cost ?? false;
   const isExecutive = profile?.role === "approver" || (profile?.role === "admin" && executiveView);
 
   const loadData = useCallback(async () => {
@@ -159,6 +165,7 @@ export function DashboardPage({
   }, [loadData, userVersion]);
 
   async function triggerMorningBrief() {
+    setBiTab("overview");
     setLoadingBrief(true);
     setError(null);
     try {
@@ -191,11 +198,6 @@ export function DashboardPage({
 
   const usdTotals = profit?.totals_by_currency?.USD;
   const gbpTotals = profit?.totals_by_currency?.GBP;
-  const usdMargin =
-    usdTotals && usdTotals.revenue > 0
-      ? ((usdTotals.contribution_profit / usdTotals.revenue) * 100).toFixed(1)
-      : "—";
-
   const fbaBalances = balances.filter((b) => String(b.warehouse_code || b.warehouse_id).toLowerCase().includes("fba"));
   const lowStockSkus = fbaBalances.filter(b => b.cover_days != null && b.cover_days < 7);
   const riskCount = new Set(lowStockSkus.map(b => b.sku_code)).size;
@@ -235,59 +237,91 @@ export function DashboardPage({
   });
 
   return (
-    <div className="space-y-4">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <div className="bi-desk">
+      <div className="bi-head">
         <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-bold text-[#171826]">经营驾驶舱 & 多站点 BI 中心</h1>
-            <Badge tone="amber">演示数据</Badge>
+          <div className="bi-heading">
+            <h1>经营驾驶舱与 BI 分析</h1>
             <ScopePopover title="经营核算与多币种红线说明">
               <p>1. 严守原币种隔离核算：美国站 (USD) 与英国站 (GBP) 分列展示，严禁直接跨币相加。</p>
               <p>2. 贡献利润 = 销售净收入 - COGS - 平台费用 - 广告费用 - 退款（未计入头程物流、长期仓储与人工管理费）。</p>
               <p>3. 结算单延迟期间标注数据水位提醒，不将缺失或迟到数据静默计为 0。</p>
+              <p>4. 页首是演示基准日。订单、广告和库存同步时刻为原型示例。趋势按周快照分摊，环比来自同币种上周账本。</p>
+              {profit && <p>本期账本日期为 {profit.recent_range}，金额取自当前演示库。</p>}
             </ScopePopover>
           </div>
-          <p className="mt-1 text-xs text-[#64748B]">
-            实时汇总授权站点销售、库存水位、广告效率与财务回款，支持管理层晨报分诊与受控 BI 问数
-          </p>
+          <p>2026-12-11 · Amazon 自营店铺 · 本地演示数据 · 分币种核算</p>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {profit && (
-            <CsvExportButton
-              filename="dashboard_sku_profit.csv"
-              headers={["SKU", "名称", "币种", "收入", "COGS", "平台费", "广告费", "退款", "贡献利润", "环比变动"]}
-              rows={profit.items.map((r) => [
-                r.sku_code,
-                r.sku_title,
-                r.currency,
-                r.revenue,
-                r.cogs,
-                r.platform_fee,
-                r.ad_spend,
-                r.refund,
-                r.contribution_profit,
-                r.profit_delta,
-              ])}
-            />
-          )}
-          <Button variant="outline" size="sm" onClick={() => void loadData()} disabled={loading}>
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            刷新水位
-          </Button>
-          {canViewCost && (
-            <Button size="sm" onClick={triggerMorningBrief} disabled={loadingBrief}>
-              <Sparkles className="h-3.5 w-3.5" />
-              {loadingBrief ? "并行生成中…" : "运行 Agent 11 · AI 经营晨报"}
-            </Button>
-          )}
+        <div className="bi-actions">
+          {canViewCost && <button className="bi-ai" onClick={triggerMorningBrief} disabled={loadingBrief}>
+            ✦ Agent 11 {loadingBrief ? "生成中…" : "生成晨报"}
+          </button>}
+          {profile?.role === "admin" && <button className="bi-primary" onClick={() => {
+            setBiTab("overview");
+            onToggleExecutiveView();
+          }}>{executiveView ? "退出管理层视角" : "管理层视角"}</button>}
+          <details className="bi-more" onBlur={e => {
+            if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false;
+          }} onKeyDown={e => {
+            if (e.key === "Escape") {
+              e.currentTarget.open = false;
+              e.currentTarget.querySelector("summary")?.focus();
+            }
+          }}>
+            <summary>更多操作 <span>⌄</span></summary>
+            <div onClick={e => e.currentTarget.closest("details")?.removeAttribute("open")}>
+              {profile?.allowed_modules.includes("ai_workbench") &&
+                <button onClick={() => onNavigate?.("ai_workbench","agents")}>{profile.role === "approver" ? 5 : 12} Agent 全景</button>}
+              {profile?.role === "admin" && <button onClick={() => onNavigate?.("ai_workbench","runner")}>人工测试中心</button>}
+              <button onClick={() => void loadData()} disabled={loading}>↻ 刷新检测</button>
+              {profit && (
+                <CsvExportButton
+                  filename="dashboard_sku_profit.csv"
+                  headers={["SKU", "名称", "币种", "收入", "COGS", "平台费", "广告费", "退款", "贡献利润", "环比变动"]}
+                  rows={profit.items.map((r) => [
+                    r.sku_code,
+                    r.sku_title,
+                    r.currency,
+                    r.revenue,
+                    r.cogs,
+                    r.platform_fee,
+                    r.ad_spend,
+                    r.refund,
+                    r.contribution_profit,
+                    r.profit_delta,
+                  ])}
+                />
+              )}
+            </div>
+          </details>
         </div>
       </div>
+      <SubTabs
+        ariaLabel="经营驾驶舱 BI 视图"
+        active={biTab}
+        onChange={setBiTab}
+        tabs={[
+          { key: "overview", label: "经营大屏与晨报分诊" },
+          { key: "store_stats", label: "销售与产品店铺统计" },
+          { key: "targets", label: "目标管理与达成预测" },
+          { key: "supply", label: "库存补货与采购分析" },
+          { key: "bi_query", label: "受控数据分析(BI问数)" },
+          { key: "models", label: "关联模型与应用创作" },
+          { key: "watermarks", label: "报表中心与数据水位" },
+        ]}
+      />
 
-      {/* Boss / Executive Compact In-App 08:30 Auto Morning Brief Card */}
-      {isExecutive && (
-        <div className="rounded-xl border border-indigo-200/90 bg-gradient-to-r from-[#F5F3FF] via-white to-indigo-50/40 shadow-2xs">
+      {biTab === "overview" && !error && (stockDate || profit || adsDash) && (
+        <div className="bi-water" title="演示同步时刻，点击查看数据水位">
+          {[["订单", "09:42", 0], ["广告 7d_click", "09:30", 12], ["库存物流", "09:40", 2]].map(([label,time,age]) =>
+            <button key={label} onClick={() => setBiTab("watermarks")}>{label} <b>● 正常</b> <strong>{time} PST</strong> · {age} min</button>)}
+          {canViewCost && <button className={delayedBatch ? "bi-late" : ""} onClick={() => setBiTab("watermarks")}>
+            亚马逊结算账单 <b>{delayedBatch ? "● 迟到 " + delayedBatch.delay_hours + "h 告警" : settlements.length ? "● 正常" : "暂无数据"}</b>
+          </button>}
+        </div>
+      )}
+      {isExecutive && biTab === "overview" && (
+        <div className="mb-4 rounded-xl border border-indigo-200/90 bg-gradient-to-r from-[#F5F3FF] via-white to-indigo-50/40 shadow-2xs">
           {briefCollapsed ? (
             <div className="flex h-[42px] items-center justify-between gap-3 px-4 text-xs">
               <div className="flex min-w-0 items-center gap-2 truncate">
@@ -387,95 +421,6 @@ export function DashboardPage({
         </div>
       )}
 
-      {/* 4 Core KPI Cards */}
-      {canViewCost ? (
-        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-          <KpiCard
-            label="近 7 天销售收入（原币隔离）"
-            value={usdTotals ? fmtMoney(usdTotals.revenue, "USD") : "—"}
-            sub={gbpTotals ? `英国站独立核算：${fmtMoney(gbpTotals.revenue, "GBP")}` : "仅展示授权站点原币"}
-            badge="US / UK 分列"
-            badgeTone="sky"
-          />
-          <KpiCard
-            label="贡献利润与利润率（非净利）"
-            value={usdTotals ? `${fmtMoney(usdTotals.contribution_profit, "USD")} · ${usdMargin}%` : "—"}
-            sub={gbpTotals ? `GBP 贡献利润：${fmtMoney(gbpTotals.contribution_profit, "GBP")}` : "已扣除 COGS/平台费/广告/退款"}
-            badge={delayedBatch ? "快照估算" : profit?.recent_range}
-            badgeTone={delayedBatch ? "amber" : "emerald"}
-            accent="indigo"
-          />
-          <KpiCard
-            label="FBA 库存断货警报 (<7天)"
-            value={coverageCount ? `${riskCount} 款高危` : "—"}
-            sub={coverageText}
-            badge={riskCount ? "P0 预警" : "按仓统计"}
-            badgeTone={riskCount ? "rose" : "slate"}
-            accent={riskCount ? "rose" : "default"}
-            onClick={() =>
-              profile?.allowed_modules.includes("procurement")
-                ? onNavigate?.("procurement")
-                : setBiTab("supply")
-            }
-          />
-          <KpiCard
-            label="未办结交接与结算进度"
-            value={`${openTodos ?? "—"} 项待办`}
-            sub={delayText}
-            badge="点击直达交接箱"
-            badgeTone="indigo"
-            onClick={() => onOpenTodos?.()}
-          />
-        </div>
-      ) : (
-        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-          <KpiCard
-            label="近 7 天全店销售额（授权站点）"
-            value={usAdSummary ? fmtMoney(usAdSummary.total_store_sales, usAdSummary.currency) : "—"}
-            sub={adsDash?.date_range || "仅统计已付款及已发货订单"}
-            badge="授权站点"
-            badgeTone="sky"
-            sparkline={<Sparkline values={usDailySeries.map((d: any) => Number(d.total_store_sales))} />}
-          />
-          <KpiCard
-            label="近 7 天 SP 广告花费"
-            value={usAdSummary ? fmtMoney(usAdSummary.spend, usAdSummary.currency) : "—"}
-            sub={usAdSummary ? `归因销售额 ${fmtMoney(usAdSummary.attributed_sales, usAdSummary.currency)}` : "—"}
-            badge="7d_click"
-            badgeTone="indigo"
-          />
-          <KpiCard
-            label="广告 ACOS / TACOS"
-            value={usAdSummary ? `${fmtPct(usAdSummary.acos_pct)} / ${fmtPct(usAdSummary.tacos_pct, 2)}` : "—"}
-            sub={usAdSummary ? `ROAS ${usAdSummary.roas ?? "—"}` : "—"}
-            badge={usAdSummary && usAdSummary.acos_pct > 40 ? "偏高需优化" : "健康"}
-            badgeTone={usAdSummary && usAdSummary.acos_pct > 40 ? "rose" : "emerald"}
-          />
-          <KpiCard
-            label="授权 FBA 可售库存总计"
-            value={`${fbaBalances.reduce((s, b) => s + Number(b.available || 0), 0)} 件`}
-            sub={coverageText}
-            badge="实物口径"
-            badgeTone="amber"
-          />
-        </div>
-      )}
-
-      {/* 6 BI Sub-Tabs */}
-      <SubTabs
-        ariaLabel="经营驾驶舱 BI 视图"
-        active={biTab}
-        onChange={setBiTab}
-        tabs={[
-          { key: "overview", label: "经营大屏与晨报分诊" },
-          { key: "store_stats", label: "销售与产品店铺统计" },
-          { key: "targets", label: "目标管理与达成预测" },
-          { key: "supply", label: "库存补货与采购分析" },
-          { key: "bi_query", label: "受控数据分析 (BI问数)" },
-          { key: "watermarks", label: "报表中心与数据水位", badge: delayedBatch ? `迟到${delayedBatch.delay_hours}h` : undefined, alert: !!delayedBatch },
-        ]}
-      />
-
       {error && (
         <div className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">
           <AlertTriangle className="h-4 w-4 shrink-0" />
@@ -485,74 +430,7 @@ export function DashboardPage({
 
       {biTab === "overview" && (
         <div className="space-y-4">
-          <div className="grid gap-4 lg:grid-cols-2">
-            <Card>
-              <CardHeader className="flex items-center justify-between">
-                <div>
-                  <div className="text-sm font-semibold text-[#171826]">美国站 SP 广告归因销售 vs 花费与 ACOS 趋势</div>
-                  <div className="text-xs text-[#64748B]">归因窗口 7d_click · 悬停柱体可核对单日数值</div>
-                </div>
-                <Badge tone="indigo">USD</Badge>
-              </CardHeader>
-              <CardContent>
-                <DualAxisTrendChart
-                  data={trendPoints}
-                  barLabel="归因销售额"
-                  barSecondaryLabel="广告花费"
-                  lineLabel="ACOS"
-                  currency="USD"
-                  rightMaxPreset={80}
-                />
-              </CardContent>
-            </Card>
-
-            <Card>
-              <CardHeader className="flex items-center justify-between">
-                <div>
-                  <div className="text-sm font-semibold text-[#171826]">
-                    {canViewCost ? "授权 SKU 近 7 天贡献利润对比（原币）" : "授权仓库 SKU 可售库存与在途对比"}
-                  </div>
-                  <div className="text-xs text-[#64748B]">
-                    {canViewCost ? "按原币独立展示，突出负向环比异常款" : "available = on_hand - reserved - damaged - hold"}
-                  </div>
-                </div>
-                <TrendingUp className="h-4 w-4 text-indigo-600" />
-              </CardHeader>
-              <CardContent>
-                {canViewCost && profit ? (
-                  <HorizontalCompareChart
-                    primaryLegend="本期贡献利润"
-                    secondaryLegend="本期广告+退款损耗"
-                    rows={profit.items.map((item) => ({
-                      id: `${item.sku_code}-${item.currency}`,
-                      label: `${item.sku_code} (${item.currency})`,
-                      subLabel: item.sku_title,
-                      primary: item.contribution_profit,
-                      secondary: Number((item.ad_spend + item.refund).toFixed(2)),
-                      unit: ` ${item.currency}`,
-                      status: item.profit_delta < 0 ? "danger" : "ok",
-                      note: item.profit_delta < 0 ? `环比 ${item.profit_delta.toFixed(2)}` : `+${item.profit_delta.toFixed(2)}`,
-                    }))}
-                  />
-                ) : (
-                  <HorizontalCompareChart
-                    primaryLegend="当前可用库存 (available)"
-                    secondaryLegend="头程在途 (inbound)"
-                    rows={balances.map((b) => ({
-                      id: b.id,
-                      label: `${b.sku_code} @ ${b.warehouse_code}`,
-                      primary: b.available,
-                      secondary: b.inbound,
-                      unit: " 件",
-                      status: b.available <= 20 ? "danger" : "ok",
-                    }))}
-                  />
-                )}
-              </CardContent>
-            </Card>
-          </div>
-
-          {canViewCost && (
+          {canViewCost && (loadingBrief || brief) && (
             <AIPanel
               title="Agent 11 · 每日经营诊断晨报（LangGraph 并行扇出-扇入）"
               result={brief}
@@ -560,6 +438,84 @@ export function DashboardPage({
               error={null}
             />
           )}
+
+          {loading && !profit && !adsDash ? <p role="status">正在加载经营快照…</p> :
+            <BusinessOverview profit={profit} advertising={adsDash} canViewCost={canViewCost}
+              showStats={() => setBiTab("store_stats")}
+              showProfit={() => profile?.allowed_modules.includes("finance") ? onNavigate?.("finance") : setBiTab("store_stats")} />}
+          <div className="flex flex-wrap gap-3 text-xs">
+            <Button variant="outline" size="sm" onClick={() => setBiTab("supply")}>FBA 库存预警 · {coverageText}</Button>
+            {openTodos != null && <Button variant="outline" size="sm" onClick={onOpenTodos}>待办交接 · {openTodos}</Button>}
+          </div>
+          <details className="bi-detail">
+            <summary>查看美国站 SP 广告趋势与 SKU 对比</summary>
+            <div className="grid gap-4 lg:grid-cols-2">
+              <Card>
+                <CardHeader className="flex items-center justify-between">
+                  <div>
+                    <div className="text-sm font-semibold text-[#171826]">美国站 SP 广告归因销售 vs 花费与 ACOS 趋势</div>
+                    <div className="text-xs text-[#64748B]">归因窗口 7d_click · 悬停柱体可核对单日数值</div>
+                  </div>
+                  <Badge tone="indigo">USD</Badge>
+                </CardHeader>
+                <CardContent>
+                  <DualAxisTrendChart
+                    data={trendPoints}
+                    barLabel="归因销售额"
+                    barSecondaryLabel="广告花费"
+                    lineLabel="ACOS"
+                    currency="USD"
+                    rightMaxPreset={80}
+                  />
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardHeader className="flex items-center justify-between">
+                  <div>
+                    <div className="text-sm font-semibold text-[#171826]">
+                      {canViewCost ? "授权 SKU 近 7 天贡献利润对比（原币）" : "授权仓库 SKU 可售库存与在途对比"}
+                    </div>
+                    <div className="text-xs text-[#64748B]">
+                      {canViewCost ? "按原币独立展示，突出负向环比异常款" : "available = on_hand - reserved - damaged - hold"}
+                    </div>
+                  </div>
+                  <TrendingUp className="h-4 w-4 text-indigo-600" />
+                </CardHeader>
+                <CardContent>
+                  {canViewCost && profit ? (
+                    <HorizontalCompareChart
+                      primaryLegend="本期贡献利润"
+                      secondaryLegend="本期广告+退款损耗"
+                      rows={profit.items.map((item) => ({
+                        id: `${item.sku_code}-${item.currency}`,
+                        label: `${item.sku_code} (${item.currency})`,
+                        subLabel: item.sku_title,
+                        primary: item.contribution_profit,
+                        secondary: Number((item.ad_spend + item.refund).toFixed(2)),
+                        unit: ` ${item.currency}`,
+                        status: item.profit_delta < 0 ? "danger" : "ok",
+                        note: item.profit_delta < 0 ? `环比 ${item.profit_delta.toFixed(2)}` : `+${item.profit_delta.toFixed(2)}`,
+                      }))}
+                    />
+                  ) : (
+                    <HorizontalCompareChart
+                      primaryLegend="当前可用库存 (available)"
+                      secondaryLegend="头程在途 (inbound)"
+                      rows={balances.map((b) => ({
+                        id: b.id,
+                        label: `${b.sku_code} @ ${b.warehouse_code}`,
+                        primary: b.available,
+                        secondary: b.inbound,
+                        unit: " 件",
+                        status: b.available <= 20 ? "danger" : "ok",
+                      }))}
+                    />
+                  )}
+                </CardContent>
+              </Card>
+            </div>
+          </details>
 
           {canViewCost && profit && (
             <Card>
@@ -771,6 +727,10 @@ export function DashboardPage({
             <AIPanel title="BI 受控问数结果与取证链" result={biAnswer} loading={biBusy} error={null} />
           </CardContent>
         </Card>
+      )}
+
+      {biTab === "models" && profile && (
+        <ModelBuilder profit={profit} ads={adsDash?.items ?? []} profile={profile} />
       )}
 
       {biTab === "watermarks" && (

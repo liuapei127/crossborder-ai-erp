@@ -298,6 +298,7 @@ export function AccessibleModal({
   children,
   onClose,
   drawer = false,
+  dismissible = true,
   maxWidth = "max-w-2xl",
 }: {
   title: string;
@@ -305,6 +306,7 @@ export function AccessibleModal({
   children: ReactNode;
   onClose: () => void;
   drawer?: boolean;
+  dismissible?: boolean;
   maxWidth?: string;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
@@ -333,7 +335,7 @@ export function AccessibleModal({
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (dismissible && e.key === "Escape") {
         e.stopPropagation();
         closeRef.current();
         return;
@@ -359,7 +361,7 @@ export function AccessibleModal({
       document.removeEventListener("keydown", onKeyDown);
       previousFocus?.focus();
     };
-  }, []);
+  }, [dismissible]);
 
   return (
     <div
@@ -368,7 +370,7 @@ export function AccessibleModal({
         drawer ? "justify-end" : "items-center justify-center p-4",
       )}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (dismissible && e.target === e.currentTarget) onClose();
       }}
     >
       <div
@@ -389,9 +391,9 @@ export function AccessibleModal({
             </h2>
             {subtitle && <p className="mt-0.5 text-xs text-[#64748B]">{subtitle}</p>}
           </div>
-          <Button variant="ghost" size="sm" aria-label="关闭弹窗" onClick={onClose}>
+          {dismissible && <Button variant="ghost" size="sm" aria-label="关闭弹窗" onClick={onClose}>
             <X className="h-4 w-4" />
-          </Button>
+          </Button>}
         </div>
         <div className="flex-1 overflow-y-auto p-5">{children}</div>
       </div>

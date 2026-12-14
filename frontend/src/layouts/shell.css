@@ -1,0 +1,91 @@
+body {
+  background: radial-gradient(ellipse at 20% 0,#e4e8ff99,transparent 50%),
+    radial-gradient(ellipse at 85% 0,#def4f3a3,transparent 45%),#f3f5fb;
+  font: 13px/1.55 "Segoe UI","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+  font-variant-numeric: tabular-nums;
+  color: #182440;
+}
+button:not(:disabled),select { cursor: pointer }
+button:focus-visible, summary:focus-visible, .ae-user:focus-within { outline:2px solid #6564ed; outline-offset:2px }
+.aether { --rail:216px; --gutter:clamp(18px,1.85vw,32px); min-height:100vh }
+.ae-side {
+  display:flex; flex-direction:column; position:fixed; inset:0 auto 0 0; z-index:31;
+  width:var(--rail); background:rgba(20,30,61,.91); color:white;
+  border-right:1px solid #ffffff26; transition:width .18s ease-out; overflow:hidden;
+}
+.ae-brand,.ae-side button,.ae-left,.ae-right,.ae-top,.ae-top button { display:flex; align-items:center; white-space:nowrap }
+.ae-brand { flex:none; height:70px; border-bottom:1px solid #ffffff21; gap:11px; padding:0 19px; font-weight:680; font-size:17px; line-height:1.25; letter-spacing:-.4px }
+.ae-brand svg,.ae-side svg { flex:none }
+.ae-brand small { display:block; font:600 11px/1.25 "Segoe UI",sans-serif; letter-spacing:.6px; color:#b0bdd9; margin-top:4px }
+.ae-side nav { flex:1; overflow:auto; padding:4px 0 14px; scrollbar-color:#414d68 transparent; scrollbar-width:thin; scrollbar-gutter:stable }
+.ae-group { color:#9baac8; font-size:11px; font-weight:500; letter-spacing:.08em; padding:21px 24px 7px }
+.ae-side nav button {
+  padding:9px 12px; margin:3px 12px; gap:12px; width:calc(100% - 24px); min-height:42px; font-size:14px;
+  color:#d7dff0; border-radius:8px; line-height:1.45; transition:background .15s,color .15s;
+}
+.ae-side nav svg { width:20px; padding:0 1px; color:#b3c1e1 }
+.ae-side button:hover { color:white; background:#ffffff12 }
+.ae-side nav button[aria-current] { background:#6062e7; font-weight:600; color:white }
+.ae-side nav button:is([aria-current],:hover) svg { color:inherit }
+.ae-tools { border-top:1px solid #ffffff21; padding:10px 12px 14px }
+.ae-tools button { width:100%; padding:9px 10px; border:1px solid transparent; margin:2px 0; gap:10px; color:#c4cfe7; font-size:12px; border-radius:7px }
+.ae-tools b { color:#e0e5ff; font-weight:650 }
+.ae-main { margin-left:var(--rail); min-width:0; transition:margin-left .18s ease-out }
+.ae-top {
+  position:sticky; top:0; z-index:30; gap:14px; justify-content:space-between; height:62px; padding:0 var(--gutter);
+  background:#ffffffb0; backdrop-filter:blur(18px); border-bottom:1px solid #ffffffa6;
+}
+.ae-left,.ae-right { gap:12px }
+.ae-left>strong { font-size:14px; font-weight:600; letter-spacing:-.15px }
+.ae-top button { border:1px solid #cfd7e6; background:#ffffffca; color:#35415b; height:34px; padding:0 9px; border-radius:7px; font-size:12px; font-weight:550; gap:5px; justify-content:center }
+.ae-top .ae-toggle { width:34px; padding:0 }
+.ae-top .ae-search { width:clamp(240px,19vw,348px); justify-content:space-between; height:36px; padding:0 10px; border-color:#dfe6f1; border-radius:8px; font-size:13px; color:#586886; font-weight:400 }
+.ae-search kbd { color:#5c6880; font:11px "Segoe UI",sans-serif; border:1px solid #dce2ee; padding:1px 4px; border-radius:4px }
+.ae-top button:hover { background:white; color:#403bbd; border-color:#abaef0 }
+.ae-demo { color:#535f78; padding:5px 8px; font-size:11px; font-weight:600; border-radius:6px; background:#f1f3fa; letter-spacing:.02em }
+.ae-user { position:relative; display:grid; font-size:12px; line-height:1.5 }
+.ae-user b { color:#403bbd }
+.ae-user small { font-size:11px; color:#586886 }
+.ae-user select { position:absolute; inset:0; opacity:0; width:100%; height:100% }
+.ae-todos b { font-weight:900; line-height:1.4; background:#ce3559; color:white; border-radius:20px; min-width:18px; padding:1px 3px }
+.ae-top .ae-copilot { background:#262e57; border:0; height:36px; padding:7px 13px; gap:6px; color:white; font-size:13px; font-weight:600; border-radius:8px }
+.ae-copilot svg { color:#c4c3ff }
+.ae-top .ae-copilot:hover { background:#373e74; color:white }
+.ae-content { padding:22px var(--gutter) 48px }
+.ae-mobile { display:none }
+@media(max-width:1340px) {
+  .aether { --rail:196px; --gutter:18px }
+  .ae-side nav button { margin-inline:9px; padding-inline:11px; gap:9px; width:calc(100% - 18px) }
+  .ae-left,.ae-right { gap:9px }
+  .ae-top .ae-search { width:212px }
+  .ae-search kbd { display:none }
+}
+@media(min-width:1024px) {
+  .aether.compact { --rail:68px }
+  .compact :is(.ae-side span,.ae-group) { display:none }
+  .compact .ae-side :is(button,.ae-brand) { justify-content:center; padding-inline:0 }
+}
+@media(max-width:1150px) {
+  .ae-top .ae-search { width:36px; padding:0; justify-content:center }
+  .ae-search span { display:none }
+}
+@media(max-width:1023px) {
+  .aether { --rail:0px; --gutter:14px }
+  .ae-side,.ae-top .ae-toggle { display:none }
+  .ae-mobile { display:flex; padding:6px var(--gutter); gap:6px; overflow:auto; scrollbar-width:thin; background:#ffffff91 }
+  .ae-mobile button { flex:none; display:flex; gap:5px; align-items:center; padding:6px 9px; border-radius:7px }
+  .ae-mobile [aria-current] { color:white; background:#6062e7 }
+}
+@media(max-width:800px) {
+  .ae-top { height:auto; flex-wrap:wrap; padding-block:8px; gap:8px }
+  .ae-top .ae-copilot span { display:none }
+  .ae-top .ae-copilot { padding:0 9px }
+  .ae-right { gap:6px; flex-wrap:wrap }
+  .ae-content { padding-top:16px }
+}
+@media(max-width:680px) {
+  .ae-right { width:100%; justify-content:space-between }
+  .ae-demo { position:absolute; right:var(--gutter); top:12px }
+  .ae-user small { display:none }
+  .ae-top button { padding-inline:6px }
+}

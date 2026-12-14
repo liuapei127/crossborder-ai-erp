@@ -125,3 +125,71 @@
 .v-dialog-body:has(table) {overflow-x:auto}
 .v-dialog-body input[type=checkbox] {width:auto}
 .v214.ads-detail .v-filters label {max-width:100%}
+
+
+.record-form {display:grid;gap:12px;padding-bottom:12px}
+.record-form .d-note {background:#f0f3fc;border-color:#dbe3f8;padding:11px 14px}
+.record-form [role=alert],.v214 .v-card>p[role=alert] {color:#b21541;font-size:13px}
+.record-form .d-fields {row-gap:23px}
+.record-form#capture-competitor {padding-top:12px}
+#capture-competitor .d-fields {margin-bottom:12px}
+.record-form#add-node {gap:23px}
+.goal-card .d-stats>div:first-child,.track-stats>div:first-child {padding-left:0;border:0}
+.goal-card .d-stats>div:last-child strong,.track-stats>div:last-child strong,.goal-card .d-note b,
+.goal-card summary,.snapshot-summary b {color:#4944d9}
+.goal-card .d-note,.snapshot-summary,.snapshot-pair {font-size:12px;line-height:1.7}
+.goal-card .d-note {padding:12px 14px}
+.goal-card summary {cursor:pointer;font-size:12px;font-weight:600;margin-top:14px}
+.goal-bar {height:8px;background:#e9edf7;border-radius:6px;position:relative;margin:12px 0 16px}
+.goal-bar i {display:block;height:100%;border-radius:6px;background:#5757ec}
+.goal-bar::after {position:absolute;left:35.5%;top:-4px;height:16px;width:2px;background:#202e4e;box-shadow:0 0 0 1px white;content:""}
+.snapshot-pair {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-bottom:12px}
+.snapshot-pair section {border:1px solid #dbe3f6;border-radius:10px;padding:14px;color:#1d2b47;overflow-wrap:anywhere}
+.snapshot-pair section+section {border-color:#d5cfff;background:#f7f6ff}
+.snapshot-pair p {margin:6px 0 0}
+.snapshot-pair section+section p:last-child {color:#5c6e90}
+.snapshot-summary {margin:14px 0;padding:17px}
+.snapshot-summary>div {display:grid;grid-template-columns:1.5fr 1.5fr 1.1fr .8fr;gap:12px;margin-top:10px}
+.track-tabs button[aria-pressed=true] {color:#344466;background:#edf0ff;border-color:#cdd7ef}
+.v214 .track-list :is(td,th) {font-size:12px;padding:10px 8px;white-space:nowrap}
+.track-list small,.track-node small {display:block;color:#5c6e90;margin-top:4px;font-size:12px}
+.track-stats>div {min-width:120px;line-height:1.7}
+.track-node {border-left:2px solid #c7d2fe;padding:6px 0 12px 14px;margin-left:8px;position:relative;font-size:13px;overflow-wrap:anywhere}
+.track-node:last-child {border-left-color:transparent}
+.track-node::before {content:"";position:absolute;left:-6px;top:9px;width:10px;height:10px;border-radius:50%;background:#4f46e5;border:2px solid white;box-shadow:0 0 0 2px #c7d2fe}
+.track-node[data-alert=true]::before {background:#e11d48;box-shadow:0 0 0 2px #fecdd3}
+@media(max-width:760px) {
+ .snapshot-pair,.snapshot-summary>div {grid-template-columns:minmax(0,1fr)}
+ .record-form#add-node,.record-form .d-fields {gap:12px}
+}
+
+
+.v214 .sku-chips button[aria-pressed=true] {color:#344466;background:#edf0ff;border-color:#cdd7ef}
+.v214 .d-water button {position:relative;padding-left:50px;flex:1 1 0}
+.v214 .d-water button:last-child.late {flex-grow:1.6}
+.d-water button svg {position:absolute;left:10px;width:31px;height:31px;padding:7px;border-radius:9px;background:#edf0ff;color:#514cf0}
+.d-water button:nth-child(2) svg {background:#f0eaff;color:#8a42da}
+.d-water button:nth-child(3) svg {background:#d9f8f5;color:#008a8a}
+.d-water button.late svg {background:#ffe3ad;color:#b45309}
+.d-water button>span {display:flex;justify-content:space-between;width:100%;font-weight:600}
+.d-water button strong {font-size:13px}
+#publish-goal {padding-bottom:9px}
+#capture-competitor {padding-bottom:9px}
+@media(min-width:1100px){
+  .v214 .sku-chips {display:flex;gap:10px}
+  .v214 .sku-chips button {padding-inline:11px;font-size:12px}
+}
+@media(max-width:760px){
+  .v214 .d-water button {padding-left:9px;font-size:12px}
+  .d-water button>span {flex-wrap:wrap}
+  .d-water button svg {display:none}
+}
+
+#add-node:not(:has(.d-fields)) {gap:13px;padding-bottom:11px}
+#freight-bill {gap:22px}
+#freight-bill .d-note:last-child {margin-top:-9px;font-size:12px;color:#4344c5}
+@media(min-width:761px) {
+  #freight-bill .invoice-costs {grid-template-columns:repeat(4,minmax(0,1fr))}
+  #freight-bill .invoice-costs label:nth-child(n+5) {grid-column:span 2}
+  #freight-bill label>span {font-size:12px}
+}

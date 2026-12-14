@@ -15,6 +15,7 @@ from app.domains.finance_rma.router import router as finance_router
 from app.domains.inventory.router import router as inventory_router
 from app.domains.procurement.router import router as procurement_router
 from app.domains.sales_ads.router import router as sales_ads_router
+from app.domains.system.goals import router as goals_router
 from app.domains.system.router import router as system_router
 from app.models.entities import SKU
 from app.seed import reset_and_seed, upgrade_demo
@@ -50,6 +51,7 @@ app.add_middleware(
 )
 
 app.include_router(system_router)
+app.include_router(goals_router)
 app.include_router(catalog_router)
 app.include_router(sales_ads_router)
 app.include_router(inventory_router)

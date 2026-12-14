@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -13,7 +14,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.audit import write_audit_log
+from app.core.changes import Change, change_fields, commit_change, replay
 from app.core.database import get_db
+from app.models.entities import CompetitorSnapshot
 from app.core.security import UserContext, get_current_user
 from app.domains.catalog.service import (
     MARKETS, CatalogScope, archive_precheck, compliance_of, listing_item, market_of,
@@ -448,3 +451,60 @@ def pricing_calc(body: Pricing, scope: Scope):
         "margin_pct": margin, "cost_masked": masked, "notice": notice,
         "compliance_risk": risk, "compliance_warning": f"{market} 站点 {compliance}" if risk else None,
     }
+
+
+class SnapshotInput(Change):
+    store_id: str
+    asin: str = Field(pattern=r"^[a-zA-Z0-9]{1,32}$")
+    price: Money
+    source: str = Field(min_length=1, max_length=255)
+    captured_at: date
+    rating: str = Field(default="", max_length=80)
+    specs: str = Field(default="", max_length=255)
+
+
+def _snapshot_store(scope, sku_id, store_id):
+    scope.user.require_module_access("catalog")
+    scope.user.require_store_access(store_id)
+    if not scope.user.can_view_money or scope.user.role == "ads_specialist":
+        raise PermissionError("无竞品资料查看权限")
+    sku = scope.db.get(SKU, sku_id)
+    if not sku:
+        raise HTTPException(404, "商品不存在")
+    scope.require_sku(sku)
+    store = scope.stores.get(store_id)
+    if not store or not scope.db.scalar(select(Listing.id).where(
+        Listing.sku_id == sku_id, Listing.store_id == store_id
+    )):
+        raise HTTPException(422, "请先关联本站 Listing")
+    return store
+
+
+def _snapshot(row):
+    return dict(id=row.id, store_id=row.store_id, sku_id=row.sku_id, asin=row.asin,
+                currency=row.currency, price=float(row.price), captured_at=row.captured_at,
+                rating=row.rating, specs=row.specs, source=row.source, author=row.author)
+
+
+@router.get("/skus/{sku_id}/competitors")
+def snapshots(sku_id: str, store_id: str, scope: Scope):
+    _snapshot_store(scope, sku_id, store_id)
+    model = CompetitorSnapshot
+    rows = scope.db.scalars(select(model).where(model.sku_id == sku_id, model.store_id == store_id)
+                            .order_by(model.captured_at.desc(), model.created_at.desc(), model.id))
+    return {"demo": True, "items": [_snapshot(row) for row in rows]}
+
+
+@router.post("/skus/{sku_id}/competitors")
+def add_snapshot(sku_id: str, body: SnapshotInput, scope: ListingEditor):
+    store = _snapshot_store(scope, sku_id, body.store_id)
+    if body.captured_at > date.today():
+        raise HTTPException(422, "抓取日期不能晚于今天")
+    fields = change_fields(scope.user, body, sku_id, "COMP-" + market_of(store))
+    old = replay(scope.db, CompetitorSnapshot, fields)
+    if old:
+        return _snapshot(old)
+    row = CompetitorSnapshot(**fields, sku_id=sku_id, store_id=store.id, currency=store.currency,
+                             asin=body.asin.upper(), price=body.price, rating=body.rating, specs=body.specs,
+                             source=body.source, captured_at=body.captured_at)
+    return _snapshot(commit_change(scope.db, row, "catalog.competitor.add", sku_id, fields))

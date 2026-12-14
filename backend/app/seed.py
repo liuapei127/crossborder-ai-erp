@@ -262,6 +262,31 @@ def _seed_extensions(db: Session):
     _seed_finance_and_service(db, now)
 
 
+def _seed_workspace(db):
+    from app.domains.system.goals import seed_goals
+    from app.models.entities import CompetitorSnapshot, TrackingNode
+
+    seed_goals(db)
+    if db.get(Listing, "lst-100-us") and not db.get(CompetitorSnapshot, "COMP-US-100"):
+        db.add(CompetitorSnapshot(
+            id="COMP-US-100", sku_id="sku-a100", store_id=US, asin="B0COMP100US", currency="USD",
+            price=Decimal("31.99"), rating="4.5 ★ (312 评)", specs="碳钢喷塑 · 48×24×32 cm（竞品页面标注）",
+            source="Amazon US 公开商品页授权采集（演示）", captured_at=date(2026, 12, 10),
+            author="美区运营 · 演示", author_id="u-us-ops", request_key="seed-comp-100", fingerprint="seed",
+            created_at=datetime(2026, 12, 10, tzinfo=timezone.utc)))
+    for key, stage, detail, exc in (
+        ("400", "查验延误", "目的港清关查验，等待放行预约派送（演示）", "目的港清关查验"),
+        ("100", "干线起运", "华东口岸干线已起运，承运商回传提单（演示）", "无异常"),
+    ):
+        shipment = db.get(Shipment, "shp-fba-" + key)
+        if shipment and not db.scalar(select(TrackingNode.id).where(TrackingNode.shipment_id == shipment.id)):
+            db.add(TrackingNode(
+                id="ND-" + key, sequence=1, shipment_id=shipment.id, stage=stage, detail=detail,
+                eta=shipment.estimated_eta, exception=exc, owner="物流专员", author="物流专员 · 演示",
+                author_id="u-admin", request_key="seed-node-" + key, fingerprint="seed",
+                created_at=datetime(2026, 12, 10, 8, tzinfo=timezone.utc)))
+
+
 def upgrade_demo(db: Session):
     """create_all 不会向旧表加列。仅对已有演示库补列，保留交易、库存及已有授权。"""
     connection = db.connection()
@@ -283,6 +308,7 @@ def upgrade_demo(db: Session):
         _seed_employees(db)
         if db.get(InventoryBalance, "inv-a100-cn") and db.get(SalesOrder, "so-0011"):
             _seed_extensions(db)
+    _seed_workspace(db)
     db.commit()
 
 
@@ -708,6 +734,8 @@ def reset_and_seed(db: Session | None = None) -> dict[str, int]:
             )
         )
         _seed_extensions(session)
+        session.flush()
+        _seed_workspace(session)
         session.commit()
         return {"skus": 5, "stores": 2, "warehouses": 3, "suppliers": 3, "orders": order_seq - 1, "ad_facts": ad_seq - 1}
     finally:

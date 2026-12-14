@@ -807,3 +807,48 @@ class ProductReview(Base):
     content: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(24), default="open")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class RecordedChange:
+    """Append-only business history with a retry key and the actor at write time."""
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    request_key: Mapped[str] = mapped_column(String(80), unique=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    author_id: Mapped[str] = mapped_column(String(40))
+    author: Mapped[str] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class CompetitorSnapshot(RecordedChange, Base):
+    __tablename__ = "competitor_snapshots"
+    sku_id: Mapped[str] = mapped_column(ForeignKey("skus.id"), index=True)
+    store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"))
+    asin: Mapped[str] = mapped_column(String(32))
+    currency: Mapped[str] = mapped_column(String(8))
+    price: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    captured_at: Mapped[date] = mapped_column(Date)
+    source: Mapped[str] = mapped_column(String(255))
+    rating: Mapped[str] = mapped_column(String(80))
+    specs: Mapped[str] = mapped_column(String(255))
+
+
+class GoalVersion(RecordedChange, Base):
+    __tablename__ = "goal_versions"
+    __table_args__ = (UniqueConstraint("goal", "version"),)
+    goal: Mapped[str] = mapped_column(String(32))
+    version: Mapped[int] = mapped_column(Integer)
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    unit: Mapped[str] = mapped_column(String(8))
+    reason: Mapped[str] = mapped_column(String(120))
+
+
+class TrackingNode(RecordedChange, Base):
+    __tablename__ = "tracking_nodes"
+    __table_args__ = (UniqueConstraint("shipment_id", "sequence"),)
+    shipment_id: Mapped[str] = mapped_column(ForeignKey("shipments.id"))
+    sequence: Mapped[int] = mapped_column(Integer)
+    stage: Mapped[str] = mapped_column(String(32))
+    detail: Mapped[str] = mapped_column(String(255))
+    eta: Mapped[date | None] = mapped_column(Date)
+    exception: Mapped[str] = mapped_column(String(64))
+    owner: Mapped[str] = mapped_column(String(64))

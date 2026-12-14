@@ -19,7 +19,23 @@ from sqlalchemy.orm import Session
 
 from app.core.audit import write_audit_log
 from app.core.security import UserContext
-from app.models.entities import InventoryBalance, InventoryTransaction, SKU, Warehouse, utcnow
+from app.models.entities import InventoryBalance, InventoryTransaction, Shipment, SKU, Warehouse, utcnow
+
+
+def refresh_inbound_eta(db: Session, sku_id: str, warehouse_id: str):
+    """Only metadata changes. Do not count the full pool before its last shipment arrives."""
+    db.flush()
+    balance = db.scalar(select(InventoryBalance).where(
+        InventoryBalance.sku_id == sku_id, InventoryBalance.warehouse_id == warehouse_id
+    ).with_for_update())
+    if not balance or not balance.inbound:
+        return
+    dates = db.scalars(select(Shipment.estimated_eta).where(
+        Shipment.sku_id == sku_id, Shipment.warehouse_id == warehouse_id,
+        Shipment.shipment_type == "fba_inbound", Shipment.status.in_(("shipped", "delayed"))
+    )).all()
+    if dates:
+        balance.inbound_eta = max(dates) if all(dates) else None
 
 
 def _get_or_create_balance(db: Session, sku_id: str, warehouse_id: str) -> InventoryBalance:

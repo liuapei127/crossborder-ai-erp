@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
-  AlertTriangle,
+  AlertTriangle, ReceiptText, Megaphone, Package, TriangleAlert,
   Bot,
   ChevronDown,
   ChevronUp,
@@ -34,6 +34,7 @@ import {
 import { DualAxisTrendChart, HorizontalCompareChart } from "@/components/ui/charts";
 import { AIPanel } from "@/components/ai/AIPanel";
 
+import { Goals } from "./Goals";
 import { BusinessOverview } from "./BusinessOverview";
 import { ModelBuilder } from "./ModelBuilder";
 import "./dashboard.css";
@@ -220,25 +221,8 @@ export function DashboardPage({
 
   const usAdSummary = (adsDash?.items || []).find((g: any) => g.currency === "USD");
   const [storeCurrency,filterCurrency]=useState("");
-  const [targetForm,adjust]=useState<{store:string;amount:string;reason:string;currency:string}|null>(null);
-  const [changes,setChanges]=useState<Record<string,{amount:number;reason:string}>>({});
   const [dimensions,setDimensions]=useState(["销售额","按站点原币","近 7 天","按店铺"]);
-  const targets = [
-    { store: "store-amz-us", currency: "USD", target: 8500 },
-    { store: "store-amz-uk", currency: "GBP", target: 4200 },
-  ].flatMap(({ store, currency, target }) => {
-    const sales = adsDash?.items.find((g: any) =>
-      g.store_id === store && g.currency === currency && g.attribution_window === "7d_click"
-    )?.total_store_sales;
-    if (sales == null) return [];
-    const forecast = Math.round(sales / 7 * 31);
-    return [{
-      id: store, label: `${store} (${currency})`, subLabel: `月度目标 ${fmtMoney(target, currency)}`,
-      primary: forecast, secondary: target, unit: ` ${currency}`,
-      status: forecast >= target ? "ok" as const : "warn" as const,
-      note: `预计达成率 ${fmtPct(forecast / target * 100)}`,
-    }];
-  });
+  const currencies = Array.from(new Set<string>((adsDash?.items ?? []).map((r: {currency:string}) => r.currency)));
 
   return (
     <div className={biTab==="overview"?"bi-desk":"bi-desk v214 d-bi"}>
@@ -257,10 +241,12 @@ export function DashboardPage({
           <p>2026-12-11 · Amazon 自营店铺 · 本地演示数据 · 分币种核算</p>
         </div>
         <div className="bi-actions">
-          {canViewCost && <button className="bi-ai" onClick={triggerMorningBrief} disabled={loadingBrief}>
+          {biTab !== "overview" && profile?.allowed_modules.includes("ai_workbench") &&
+            <button onClick={() => onNavigate?.("ai_workbench","agents")}>{profile.role === "approver" ? 5 : 12} Agent 全景</button>}
+          {canViewCost && <button className={biTab === "overview" ? "bi-ai" : "bi-primary"} onClick={triggerMorningBrief} disabled={loadingBrief}>
             ✦ Agent 11 {loadingBrief ? "生成中…" : "生成晨报"}
           </button>}
-          {profile?.role === "admin" && <button className="bi-primary" onClick={() => {
+          {biTab === "overview" && profile?.role === "admin" && <button className="bi-primary" onClick={() => {
             setBiTab("overview");
             onToggleExecutiveView();
           }}>{executiveView ? "退出管理层视角" : "管理层视角"}</button>}
@@ -326,17 +312,10 @@ export function DashboardPage({
       )}
       {biTab!=="overview"&&<div className="d-water">
         {["订单","广告 7d_click","库存物流",...(canViewCost?["亚马逊结算账单"]:[])].map((label,i)=><button key={label} className={i===3&&delayedBatch?"late":""} onClick={()=>setBiTab("watermarks")}>
+          {[ReceiptText, Megaphone, Package, TriangleAlert].map((Icon,k)=>k===i && <Icon key={k} aria-hidden="true" />)}
           <span>{label}　<b>{i===3&&delayedBatch?"● 迟到 "+delayedBatch.delay_hours+"h 告警":"● 正常"}</b></span>
           <strong>{["09:42 PST · 0 min","09:30 PST · 12 min","09:40 PST · 2 min","2026-12-10 15:00 PST"][i]}</strong></button>)}
       </div>}
-      {targetForm&&<AccessibleModal title={"调整目标 · "+targetForm.currency+" · 12 月销售目标"} onClose={()=>adjust(null)} footer={<>
-        <Button variant="outline" onClick={()=>adjust(null)}>取消</Button>
-        <Button disabled={!targetForm.reason.trim()||!(Number(targetForm.amount)>0)||!Number.isFinite(Number(targetForm.amount))}
-          onClick={()=>{setChanges({...changes,[targetForm.store]:{amount:Number(targetForm.amount),reason:targetForm.reason}});adjust(null)}}>确认本页调整</Button></>}>
-        <div className="grid gap-4"><div className="d-note">原版目标保留，累计完成不变。调整仅用于本页模拟预测。</div>
-        <label><span>新目标 · {targetForm.currency}</span><input type="number" value={targetForm.amount} onChange={e=>adjust({...targetForm,amount:e.target.value})}/></label>
-        <label><span>纠偏动作 / 调整依据</span><textarea value={targetForm.reason} onChange={e=>adjust({...targetForm,reason:e.target.value})}/></label></div>
-      </AccessibleModal>}
       {isExecutive && biTab === "overview" && (
         <div className="mb-4 rounded-xl border border-indigo-200/90 bg-gradient-to-r from-[#F5F3FF] via-white to-indigo-50/40 shadow-2xs">
           {briefCollapsed ? (
@@ -590,7 +569,7 @@ export function DashboardPage({
         <>
           <div className="d-pad">
             <div className="d-head"><div><h3>销售总览 · 有效订单样本</h3><p>{adsDash?.date_range} · 以授权站点的销售和广告归因报告为准，按原币分列。</p></div>
-              <label>站点 / 币种　<select value={storeCurrency} onChange={e=>filterCurrency(e.target.value)}><option value="">全部</option>{targets.map(t=><option key={t.id}>{t.unit.trim()}</option>)}</select></label></div>
+              <label>站点 / 币种　<select value={storeCurrency} onChange={e=>filterCurrency(e.target.value)}><option value="">全部</option>{currencies.map(c=><option key={c}>{c}</option>)}</select></label></div>
             <div className="overflow-auto"><table><thead><tr><th>站点 / 币种</th><th>全店销售额</th><th>归因销售额</th><th>广告花费</th><th>ACOS</th><th>TACOS</th><th>ROAS</th></tr></thead>
               <tbody>{adsDash?.items.filter((g:any)=>!storeCurrency||storeCurrency===g.currency).map((g:any)=><tr key={g.store_id}><td>{g.store_id} / {g.currency}</td><td>{fmtMoney(g.total_store_sales,g.currency)}</td><td>{fmtMoney(g.attributed_sales,g.currency)}</td><td>{fmtMoney(g.spend,g.currency)}</td><td>{fmtPct(g.acos_pct)}</td><td>{fmtPct(g.tacos_pct,2)}</td><td>{g.roas??"—"}</td></tr>)}</tbody></table></div>
           </div>
@@ -600,21 +579,7 @@ export function DashboardPage({
         </>
       )}
 
-      {biTab === "targets" && (
-        <div className="pt-2.5">
-          <div className="d-note mb-4">12 月目标独立于当期销售快照。按近 7 天日均销售额 × 31 天预测，调整值只在本页有效。</div>
-          {targets.map(t=>{
-            const change=changes[t.id],goal=change?.amount??t.secondary,c=t.unit.trim();
-            return <div className="d-pad" key={t.id}>
-              <div className="d-head"><div><h3>{c==="USD"?"US":"UK"} / {c} · 12 月销售目标</h3><p>{change?.reason||"月度目标基线 · "+fmtMoney(t.secondary,c)}</p></div>
-              {profile?.role==="admin"&&<Button variant="outline" onClick={()=>adjust({store:t.id,amount:String(goal),currency:c,reason:""})}>调整目标</Button>}</div>
-              <div className="d-stats">{[["目标",fmtMoney(goal,c)],["月末预测",fmtMoney(t.primary,c)],["预计达成率",fmtPct(t.primary/goal*100)],["预测缺口",fmtMoney(Math.max(0,goal-t.primary),c)]].map(([k,v])=><div key={k}>{k}<strong>{v}</strong></div>)}</div>
-              <progress className="my-4 w-full accent-indigo-600" max={goal} value={t.primary}/>
-              <div className="d-note">{t.primary>=goal?"预计达标":"未达目标 · 请核对广告效率与缺货风险"}</div>
-            </div>
-          })}
-        </div>
-      )}
+      {biTab === "targets" && <Goals admin={profile?.role === "admin"} key={String(loading)} />}
 
       {biTab === "supply" && (
         <Card>
@@ -668,7 +633,7 @@ export function DashboardPage({
             <Badge tone="indigo">Agent 10 只读工具编排</Badge>
           </CardHeader>
           <CardContent className="space-y-3">
-            <div className="grid gap-3 sm:grid-cols-4 mb-4">{[["销售额","贡献利润","广告花费","可用库存"],["按站点原币",...targets.map(t=>t.unit.trim())],["近 7 天","昨日","本月"],["按店铺","按 SKU","按仓库"]].map((arr,i)=>
+            <div className="grid gap-3 sm:grid-cols-4 mb-4">{[["销售额","贡献利润","广告花费","可用库存"],["按站点原币",...currencies],["近 7 天","昨日","本月"],["按店铺","按 SKU","按仓库"]].map((arr,i)=>
               <label key={i}>{["指标","站点 / 币种","时间范围","分组维度"][i]}<select className="mt-2 w-full" value={dimensions[i]} onChange={e=>{const values=dimensions.map((x,j)=>i===j?e.target.value:x);setDimensions(values);setBiQuestion(values.join(" · "))}}>{arr.map(v=><option key={v}>{v}</option>)}</select></label>)}</div>
             <div className="flex flex-wrap gap-1.5">
               {(!profile || profile.role === "admin" || profile.allowed_store_ids.includes("*") || profile.allowed_store_ids.includes("store-amz-uk")

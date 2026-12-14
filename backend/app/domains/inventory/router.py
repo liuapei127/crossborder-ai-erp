@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Annotated
+from decimal import Decimal
+from hashlib import sha256
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -11,7 +13,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.audit import write_audit_log
+from app.core.changes import Change, change_fields, commit_change, replay
 from app.core.database import get_db
+from app.models.entities import TrackingNode
 from app.core.security import UserContext, get_current_user
 from app.domains.inventory import operations as ops, service
 from app.domains.system.router import create_handoff_todo
@@ -396,6 +400,8 @@ def ship_plan(plan_id: str, db: DB, user: Actor):
             request_key=f"fba-shipment:{item.id}",
         ))
     plan.status = "shipped"
+    for item in plan.items:
+        service.refresh_inbound_eta(db, item.sku_id, plan.to_warehouse_id)
     return _save_plan(db, plan)
 
 
@@ -427,12 +433,14 @@ def receive_plan(plan_id: str, body: PlanReceive, db: DB, user: Actor):
             item.received_qty += body.receive_qty
             complete = all(i.received_qty == i.shipped_qty for i in plan.items)
             plan.status = "received" if complete else "partially_received"
-            if complete:
-                keys = [f"fba-shipment:{i.id}" for i in plan.items]
+            if item.received_qty == item.shipped_qty:
+                keys = [f"fba-shipment:{item.id}"]
                 for shipment in db.scalars(select(Shipment).where(
+                    Shipment.sku_id == item.sku_id,
                     (Shipment.shipment_no == plan.shipment_no) | Shipment.request_key.in_(keys)
                 )):
                     shipment.status = "delivered"
+                service.refresh_inbound_eta(db, item.sku_id, plan.to_warehouse_id)
         db.commit()
     return {"demo": True, "idempotent_replay": replay, "plan_status": plan.status,
             "plan_no": plan.plan_no, "shipment_no": plan.shipment_no, "txn_no": txn.txn_no,
@@ -527,6 +535,8 @@ def post_stocktake(stocktake_id: str, db: DB, user: Actor):
 @router.get("/logistics-overview")
 def logistics_overview(db: DB, user: Actor):
     shipments = ops.shipments(db, user)
+    if user.can_access_module("logistics"):
+        ops.attach_tracking(db, shipments)
     _, balances = ops.balances(db, user)
     return {"demo": True, "as_of": ops.DEMO_DATE, "pending_plans": ops.plans(db, user, pending=True),
             "shipments": shipments, "eta_vs_stockout_chart": ops.eta_chart(shipments, balances),
@@ -576,3 +586,108 @@ def confirm_freight(bill_id: str, db: DB, user: Actor):
                         detail=f"确认物流费用 {bill.total_amount} {bill.currency}")
         db.commit()
     return {"demo": True, "idempotent_replay": replay, **_bill_row(bill)}
+
+
+class TrackingInput(Change):
+    sequence: int = Field(strict=True, ge=0)
+    stage: Literal["已揽收", "干线起运", "目的港清关", "查验延误", "预约派送", "已到达目的仓", "异常更新"]
+    detail: str = Field(min_length=1, max_length=255)
+    eta: date | None = None
+    exception: Literal["无异常", "目的港清关查验", "港口拥堵滞留", "预约派送排队", "航司甩柜顺延", "短收待核对"] = "无异常"
+    owner: str = Field(default="物流专员", min_length=1, max_length=64)
+
+
+@router.post("/shipments/{shipment_id}/tracking")
+def record_tracking(shipment_id: str, data: TrackingInput, db: DB, user: Actor):
+    user.require_module_access("logistics")
+    user.require_roles(["admin"])
+    shipment = _document(db, Shipment, shipment_id, Shipment.shipment_no)
+    user.require_warehouse_access(shipment.warehouse_id)
+    fields = change_fields(user, data, shipment.id, "ND")
+    old = replay(db, TrackingNode, fields)
+    if old:
+        return ops.node_row(old)
+    if shipment.shipment_type != "fba_inbound" or shipment.status not in ("shipped", "delayed"):
+        raise HTTPException(409, "仅在途头程货件可以录入轨迹")
+    last = db.scalar(select(func.max(TrackingNode.sequence)).where(TrackingNode.shipment_id == shipment.id)) or 0
+    if last != data.sequence:
+        raise HTTPException(409, "货件轨迹已变更，请刷新后核对最新节点")
+    if data.eta:
+        if (ops.DEMO_DATE - data.eta).days > 30:
+            raise HTTPException(422, "请核对预计到货日期，不能早于演示日 30 天以上")
+        if not shipment.planned_eta:
+            shipment.planned_eta = data.eta
+        shipment.estimated_eta = data.eta
+        shipment.status = "delayed" if data.eta > shipment.planned_eta else "shipped"
+        service.refresh_inbound_eta(db, shipment.sku_id, shipment.warehouse_id)
+    exception = data.exception
+    if data.stage == "查验延误" and exception == "无异常":
+        exception = "目的港清关查验"
+    row = TrackingNode(**fields, shipment_id=shipment.id, sequence=last+1,
+                       stage=data.stage, detail=data.detail, eta=shipment.estimated_eta,
+                       exception=exception, owner=data.owner)
+    # 到仓只记录承运状态。签收及库存过账仍走 receive_plan。
+    return ops.node_row(commit_change(db, row, "logistics.tracking.add", shipment.shipment_no, fields))
+
+
+Fee = Annotated[Decimal, Field(ge=0, decimal_places=2, max_digits=12)]
+
+
+class CarrierInvoice(Change):
+    shipment_id: str
+    bill_no: str = Field(min_length=1, max_length=64)
+    currency: Literal["USD", "GBP"]
+    weight: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
+    quote: Fee
+    base: Fee
+    fuel: Fee
+    inspection: Fee
+    other: Fee
+    note: str = Field(default="", max_length=255)
+
+
+@router.post("/freight-bills")
+def register_invoice(data: CarrierInvoice, db: DB, user: Actor):
+    user.require_module_access("logistics")
+    user.require_roles(["admin", "finance"])
+    _require_money(user)
+    s = _document(db, Shipment, data.shipment_id, Shipment.shipment_no)
+    user.require_warehouse_access(s.warehouse_id)
+    if s.shipment_type != "fba_inbound":
+        raise HTTPException(422, "请选择头程货件")
+    site = {"wh-fba-us": "store-amz-us", "wh-fba-uk": "store-amz-uk"}.get(s.warehouse_id)
+    if not site:
+        raise HTTPException(422, "目的仓未绑定结算站点")
+    user.require_store_access(site)
+    store = db.get(Store, site)
+    if data.currency != store.currency:
+        raise HTTPException(422, "账单币种与货件站点不一致")
+    bill_no = data.bill_no.upper()
+    pk = "bill-" + sha256(data.request_key.encode()).hexdigest()[:32]
+    if (db.get(FreightBill, pk) or db.scalar(select(FreightBill.id).where(FreightBill.bill_no == bill_no))
+            or db.scalar(select(HandoffTodo.id).where(HandoffTodo.ref_id == bill_no))):
+        raise HTTPException(409, "账单号或 request_key 已登记，请核对原账单")
+    total = data.base + data.inspection + data.fuel + data.other
+    if total <= 0 or total >= 10**10 or data.quote <= 0:
+        raise HTTPException(422, "请核对有效报价与账单总金额")
+    reference = db.scalar(select(FreightBill).where(FreightBill.shipment_ref == s.shipment_no,
+                                                    FreightBill.store_id == site))
+    if reference and reference.quote_amount != data.quote:
+        raise HTTPException(409, "报价与货件关联渠道不符，请刷新核对")
+    plan = db.scalar(select(FbaShipmentPlan).where(FbaShipmentPlan.shipment_no == s.tracking_no))
+    channel = reference.channel_code if reference else (plan.channel_code if plan else "手工核价")
+    row = FreightBill(id=pk, bill_no=bill_no, store_id=site, marketplace=store.marketplace,
+                      shipment_ref=s.shipment_no, sku_code=db.get(SKU, s.sku_id).sku_code, qty=s.qty,
+                      carrier=s.carrier, channel_code=channel, currency=store.currency,
+                      base_amount=data.base, inspection_fee=data.inspection, total_amount=total,
+                      quote_amount=data.quote, status="pending_approval",
+                      note=f"{data.weight} kg · 燃油/清关 {data.fuel} · 其他 {data.other} · {data.note}")
+    db.add(row)
+    create_handoff_todo(db, title="承运商账单待复核 " + bill_no, target_role="finance",
+                        target_module="logistics", target_tab="bills", ref_id=bill_no,
+                        store_id=site, source_role=user.role, source_user_id=user.user_id)
+    write_audit_log(db, user_id=user.user_id, action="inventory.register_freight_bill",
+                    resource_type="freight_bill", resource_id=bill_no,
+                    detail=f"{s.shipment_no} 送审 {total} {store.currency}")
+    db.commit()
+    return _bill_row(row)

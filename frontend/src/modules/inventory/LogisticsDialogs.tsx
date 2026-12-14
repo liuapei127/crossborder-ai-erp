@@ -68,23 +68,78 @@ export function ShipmentPlanDialog({close,saved}:{close:()=>void;saved:(no:strin
   </AccessibleModal>
 }
 
-export type TrackEvent={status:string;eta:string;note:string;exception:string};
-export function TrackDialog({shipment,close,preview}:{
-  shipment:string;close:()=>void;preview:(item:TrackEvent)=>void;
-}){
-  const [entry,update]=useState<TrackEvent>({status:"已揽收",eta:"",note:"",exception:""});
-  return <AccessibleModal title={"录入头程轨迹节点 · "+shipment} onClose={close} footer={<>
+
+type Inbound = {
+  id: string; shipment_no: string; sku_code: string; qty: number;
+  warehouse_id: string; carrier: string; shipment_type: string;
+};
+type Bill = {shipment_ref: string; quote_amount: number; channel_code: string; currency: string; bill_no: string};
+
+export function FreightDialog({shipments, bills, preset, close, saved}: {
+  shipments: Inbound[]; bills: Bill[]; preset: string; close: ()=>void; saved: (bill: Bill)=>void;
+}) {
+  const inbound = shipments.filter(s=>s.shipment_type==="fba_inbound");
+  const [id, pick] = useState(preset);
+  const [requestKey] = useState(()=>crypto.randomUUID());
+  const [error, report] = useState("");
+  const [busy, pending] = useState(false);
+  const selected = inbound.find(s=>s.id===id) ?? inbound[0];
+  const ref = bills.find(b=>b.shipment_ref===selected?.shipment_no);
+  const currency = ref?.currency ?? (selected?.warehouse_id==="wh-fba-uk" ? "GBP" : "USD");
+  const [totals, setTotals] = useState<{total: number; quote: number} | null>(null);
+  const total = totals?.total ?? ref?.quote_amount;
+  const quote = totals?.quote ?? ref?.quote_amount;
+  const delta = total != null && quote != null ? Math.round((total - quote)*100)/100 : null;
+  function fee(key: string, text: string) {
+    return <label><span>{text}</span><input type="number" name={key} step=".01" min="0" required
+      defaultValue={key==="base" ? ref?.quote_amount.toFixed(2) : "0.00"} /></label>;
+  }
+  function preview(form: HTMLFormElement) {
+    const fields = new FormData(form);
+    const cents = (key: string) => Math.round(Number(fields.get(key))*100);
+    setTotals({ total:(cents("base")+cents("fuel")+cents("other")+cents("inspection"))/100, quote:cents("quote")/100 });
+  }
+  return <AccessibleModal title="登记承运商账单（演示）" onClose={close} footer={<>
     <Button variant="outline" onClick={close}>取消</Button>
-    <Button disabled={!entry.note.trim()} onClick={()=>preview(entry)}>保存本页预览</Button>
+    <Button type="submit" form="freight-bill" disabled={busy || !selected}>提交财务审批草稿</Button>
   </>}>
-    <div className="grid gap-4">
-      <div className="d-note">{shipment} · 当前仅在本页预览轨迹，不更改仓库在途数量或后台 ETA，退出模块后清除。</div>
-      <label><span>节点状态</span><select value={entry.status} onChange={e=>update({...entry,status:e.target.value})}>
-        {["已揽收","干线起运","目的港清关","查验延误","预约派送","已到达目的仓"].map(x=><option key={x}>{x}</option>)}
-      </select></label>
-      <label><span>更新后头程 ETA（可选）</span><input type="date" value={entry.eta} onChange={e=>update({...entry,eta:e.target.value})}/></label>
-      <label><span>地点 / 承运说明（必填）</span><textarea value={entry.note} onChange={e=>update({...entry,note:e.target.value})}/></label>
-      <label><span>异常原因标记</span><input value={entry.exception} onChange={e=>update({...entry,exception:e.target.value})}/></label>
-    </div>
-  </AccessibleModal>
+    <form className="record-form" id="freight-bill" onChange={e=>{if(e.target instanceof HTMLInputElement) preview(e.currentTarget)}}
+      onSubmit={async e=>{
+        e.preventDefault();
+        if (busy) return;
+        pending(true);
+        report("");
+        try {
+          const body = Object.fromEntries(new FormData(e.currentTarget));
+          saved(await apiFetch<Bill>("/api/inventory/freight-bills",{method:"POST",body:JSON.stringify(body)}));
+        } catch (err) { report(err instanceof Error ? err.message : String(err)); }
+        finally { pending(false); }
+      }}>
+      <div className="d-note">自动对照货件关联渠道报价。无历史报价时需人工核价。重复账单号或 request_key 将被拦截，提交后等待财务复核。</div>
+      <div className="d-fields">
+        <label><span>关联货件</span><select name="shipment_id" value={selected?.id} onChange={e=>{pick(e.target.value);setTotals(null);}}>
+          {inbound.map(s=><option key={s.id} value={s.id}>{s.shipment_no} · {s.sku_code} × {s.qty}</option>)}</select></label>
+        <label><span>对照渠道与报价</span><input readOnly value={ref ? ref.channel_code+" · "+currency+" "+ref.quote_amount.toFixed(2) : selected?.carrier || "待核对"}/></label>
+        <label><span>账单号（全局唯一）</span><input name="bill_no" maxLength={64} defaultValue={"BILL-LOG-"+requestKey.slice(0,8).toUpperCase()} required /></label>
+        <label><span>request_key（幂等键）</span><input name="request_key" maxLength={80} defaultValue={requestKey} required /></label>
+      </div>
+      <div className="d-fields invoice-costs" key={selected?.id}>
+        <label><span>原币种</span><input name="currency" readOnly value={currency}/></label>
+        <label><span>账单计费重 (kg)</span><input name="weight" type="number" min=".01" step=".01" required/></label>
+        {fee("base","基础运费")}
+        {fee("fuel","燃油 / 清关附加费")}
+        {fee("inspection","查验附加费")}
+        {fee("other","其他附加费（偏远/滞港等）")}
+        {ref ? <input type="hidden" name="quote" value={ref.quote_amount}/> :
+          <label><span>合同报价（人工核实）</span><input name="quote" type="number" min=".01" step=".01" required /></label>}
+      </div>
+      <label><span>附加费说明 / 账单备注</span><input name="note" maxLength={255}/></label>
+      {delta != null && total != null && quote != null && <div className="d-note">
+        报价估算　<b>{currency} {quote.toFixed(2)}</b>　 |　 账单申报　<b>{currency} {total.toFixed(2)}</b>　 |　 差额　
+        <b className={delta > 0 ? "text-rose-700" : "text-emerald-700"}>{delta>=0?"+":""}{currency} {delta.toFixed(2)}</b>
+        <p>分摊后单位头程费　<b>{currency} {(total/selected.qty).toFixed(2)} / 件</b>（按本票 {selected.qty} 件分摊，不改写历史财务快照）</p>
+      </div>}
+      {error && <p role="alert">{error}</p>}
+    </form>
+  </AccessibleModal>;
 }

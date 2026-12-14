@@ -1,3 +1,4 @@
+import { Competitors } from "./Competitors";
 import { useWorkspace } from "@/components/ui/WorkspaceContext";
 import { Head, actor, Metrics } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
@@ -411,9 +412,6 @@ export function CatalogPage({
   const {go}=useWorkspace();
   const [filter,setFilter]=useState("");
   const [quoteOpen,setQuoteOpen]=useState(false);
-  const [compOpen,setCompOpen]=useState(false);
-  const [competitors,setCompetitors]=useState<Record<string,string[]>>({});
-  const [comp,setComp]=useState(["","","","","",""]);
   const current=skus.find(s=>s.sku_code===selectedSkuCode);
   function chooseSku(s:any){
     setSelectedSkuCode(s.sku_code);
@@ -488,7 +486,7 @@ export function CatalogPage({
       <SubTabs active={tab} onChange={setTab} tabs={visibleTabs} ariaLabel="商品中心子页签" />
 
       {tab!=="master"&&tab!=="listings"&&<div className="d-chips sku-chips">
-        {skus.map(s=><button key={s.id} aria-pressed={selectedSkuCode===s.sku_code} title={s.title} onClick={()=>chooseSku(s)}>{s.sku_code} · {s.title}</button>)}
+        {skus.map(s=><button key={s.id} aria-pressed={selectedSkuCode===s.sku_code} title={s.title} onClick={()=>chooseSku(s)}>{s.sku_code} · {s.title.slice(0,7)}</button>)}
       </div>}
       {tab==="listings"&&<div className="d-note">多站点完全隔离　同一内部 SKU 在不同站点拥有独立的 ASIN、MSKU、语言、售价与文案版本。修改时请先核对目标店铺，审批通过后仅更新对应站点的本地版本。</div>}
       {tab==="quotes"&&<div className="d-note">报价排序与历史保护　按供应商、币种与版本记录新报价，选用后更新主档成本。新报价仅作为未来比价和采购草稿参考，不会回写已创建的采购订单或历史结算记录。</div>}
@@ -975,20 +973,10 @@ export function CatalogPage({
       )}
 
       {tab === "reviews" && (
-        <Card>
-          <div className="d-head"><div><h3>{selectedSkuCode} · 竞品监控快照</h3><p>人工登记授权来源，仅在本次页面内对比，不自动抓取外部数据。</p></div>
-            {canEditSku&&<Button onClick={()=>{setComp(competitors[selectedSkuCode]||["","","","","",""]);setCompOpen(true)}}>人工登记授权竞品快照</Button>}</div>
-          <div className="grid gap-3 md:grid-cols-2 mb-5">
-            <div className="rounded-xl border border-indigo-100 bg-indigo-50 p-4"><b>我方 {selectedSkuCode}</b><p className="my-3">{current?.title}</p><p>售价　{current?.sale_price} {current?.currency}</p><p>材质　{current?.specs?.material||"待补充"}</p></div>
-            <div className="rounded-xl border border-slate-200 p-4"><b>授权竞品快照 · {competitors[selectedSkuCode]?.[0]||"未登记"}</b>
-              {competitors[selectedSkuCode]?.slice(1).map((v,i)=><p key={i}>{["价格","日期","评分 / 评数","来源","材质 / 尺寸"][i]}　{v||"—"}</p>)||<p className="my-3">暂无授权快照，请先登记来源。</p>}</div>
-          </div>
-          {compOpen&&<AccessibleModal title={"人工登记授权竞品快照 · "+selectedSkuCode} onClose={()=>setCompOpen(false)}
-            footer={<><Button variant="outline" onClick={()=>setCompOpen(false)}>取消</Button><Button disabled={!comp[0].trim()||!comp[4].trim()||!(Number(comp[1])>0)||!comp[2]}
-              onClick={()=>{setCompetitors({...competitors,[selectedSkuCode]:comp});setCompOpen(false)}}>保存本页快照</Button></>}>
-            <div className="d-fields">{["竞品 ASIN","竞品价格（"+current?.currency+"）","抓取日期","评分 / 评数","授权来源说明（必填）","竞品材质 / 尺寸"].map((label,i)=>
-              <label key={label} className={i>=4?"sm:col-span-2":""}><span>{label}</span><input type={i===1?"number":i===2?"date":"text"} value={comp[i]} onChange={e=>setComp(comp.map((x,j)=>j===i?e.target.value:x))}/></label>)}</div>
-          </AccessibleModal>}
+        <>
+          {current && <Competitors key={current.id} sku={current} edit={canEditListing}
+            stores={stores.filter(s=>listings.some(l=>l.sku_id===current.id && l.store_id===s.id))} />}
+          <details className="d-pad"><summary>授权站点买家评论与差评文案联动修复</summary>
           <CardHeader className="flex items-center justify-between">
             <span className="text-sm font-semibold text-[#171826]">授权站点买家评论与差评文案联动修复</span>
             <Badge tone="sky">严格按授权店铺隔离</Badge>
@@ -1025,7 +1013,8 @@ export function CatalogPage({
               ))
             )}
           </CardContent>
-        </Card>
+          </details>
+        </>
       )}
 
       {tab === "archive" && (

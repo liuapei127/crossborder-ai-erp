@@ -4,10 +4,11 @@ from datetime import date, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
+from app.core.changes import business_time
 from app.core.security import UserContext
 from app.models.entities import (
-    SKU, FbaShipmentPlan, InventoryBalance, InventoryTransaction, PurchaseOrder,
-    ReturnOrder, SalesOrder, SalesOrderItem, Shipment, StocktakeSnapshot, User, Warehouse,
+    SKU, FbaShipmentPlan, FbaShipmentPlanItem, InventoryBalance, InventoryTransaction, PurchaseOrder,
+    ReturnOrder, SalesOrder, SalesOrderItem, Shipment, StocktakeSnapshot, TrackingNode, User, Warehouse,
 )
 
 DEFAULT_WAREHOUSE = "wh-sz-cn"
@@ -193,7 +194,10 @@ def shipments(db, user, sku_code=None, warehouse_id=None):
     if warehouse_id:
         user.require_warehouse_access(warehouse_id)
         stmt = stmt.where(Shipment.warehouse_id == warehouse_id)
+    stmt = stmt.outerjoin(FbaShipmentPlanItem, Shipment.request_key == "fba-shipment:" + FbaShipmentPlanItem.id)
+    stmt = stmt.add_columns(FbaShipmentPlanItem.received_qty)
     return [{
+        "received_qty": s.qty if s.status == "delivered" else (received or 0),
         "id": s.id, "shipment_no": s.shipment_no, "shipment_type": s.shipment_type,
         "order_id": s.order_id, "warehouse_id": wh.id, "warehouse_code": wh.code,
         "stock_pool": stock_pool(wh), "sku_id": s.sku_id, "sku_code": code,
@@ -204,7 +208,7 @@ def shipments(db, user, sku_code=None, warehouse_id=None):
         "days_until_eta": (s.estimated_eta - DEMO_DATE).days if s.estimated_eta else None,
         "delay_days": (s.estimated_eta - s.planned_eta).days if s.estimated_eta and s.planned_eta else None,
         "status": s.status, "note": "模拟物流追踪与在途 ETA，不代表真实承运商或 Amazon 实仓数据",
-    } for s, code, wh in db.execute(stmt) if user.can_access_warehouse(wh.id)]
+    } for s, code, wh, received in db.execute(stmt) if user.can_access_warehouse(wh.id)]
 
 
 def eta_chart(shipment_rows, inventory):
@@ -219,3 +223,21 @@ def eta_chart(shipment_rows, inventory):
         chart.append({**s, "eta_days": eta, "cover_days": cover, "stockout_gap_days": gap,
                       "inbound": balance.get("inbound"), "available": balance.get("available")})
     return chart
+
+
+def node_row(node):
+    return dict(id=node.id, sequence=node.sequence, stage=node.stage, detail=node.detail,
+                eta=node.eta, exception=node.exception, owner=node.owner,
+                author=node.author, at=business_time(node.created_at))
+
+
+def attach_tracking(db, rows):
+    inbound = {s["id"]: s for s in rows if s["shipment_type"] == "fba_inbound"}
+    if not inbound:
+        return
+    for row in inbound.values():
+        row["nodes"] = []
+    nodes = db.scalars(select(TrackingNode).where(TrackingNode.shipment_id.in_(inbound))
+                       .order_by(TrackingNode.sequence.desc()))
+    for node in nodes:
+        inbound[node.shipment_id]["nodes"].append(node_row(node))

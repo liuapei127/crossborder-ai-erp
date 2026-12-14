@@ -1,4 +1,5 @@
-import { ShipmentPlanDialog, TrackDialog, type TrackEvent } from "./LogisticsDialogs";
+import { FreightDialog, ShipmentPlanDialog } from "./LogisticsDialogs";
+import { Tracking } from "./Tracking";
 import { Head, actor, Metrics, Bars } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
 import { CheckCircle2, Lock, RefreshCw, Send, Truck } from "lucide-react";
@@ -116,28 +117,23 @@ export function LogisticsWorkspace({
   const [sku,setSku]=useState("");
   const [query,setQuery]=useState("");
   const [units,setUnits]=useState(1);
+  const [billTarget, setBillTarget] = useState<string | null>(null);
   const [planOpen,showPlan]=useState(false);
-  const [trackOpen,showTrack]=useState(false);
-  const [previews,saveEvents]=useState<Record<string,TrackEvent>>({});
   const canDraft=canViewMoney&&profile?.allowed_modules.includes("inventory")&&(canStock||profile.allowed_actions.includes("purchase"));
-  const [trackType,setTrackType]=useState("fba_inbound");
   const [shipmentId,pickShipment]=useState("");
   const [rateSku,pickRateSku]=useState("");
-  const tracked=shipments.filter(s=>trackType==="fba_inbound"?s.shipment_type===trackType:s.shipment_type!=="fba_inbound");
-  const trackedShipment=tracked.find(s=>s.id===shipmentId)??tracked[0];
-  const preview=previews[trackedShipment?.shipment_no];
   const rateCodes=Array.from(new Set(bills.map(b=>b.sku_code)));
   const rateRows=bills.filter(b=>b.sku_code===(rateSku||rateCodes[0]));
   useEffect(()=>{
     if(deepLink?.refId?.startsWith("SKU-"))setSku(deepLink.refId);
-    if(deepLink?.refId?.startsWith("FRT-") && canViewMoney)setTab("bills");
+    if((deepLink?.tab==="bills" || deepLink?.refId?.startsWith("FRT-")) && canViewMoney)setTab("bills");
   },[deepLink,canViewMoney]);
   const filtered=shipments.filter(x=>(!carrier||x.carrier===carrier)&&(!sku||x.sku_code===sku)&&
     [x.sku_code,x.shipment_no,x.carrier,x.tracking_no].join(" ").toLowerCase().includes(query.toLowerCase().trim()));
   const chart=etaChart.filter(x=>filtered.some(r=>r.id===x.id));
   const worst=[...chart].sort((a,b)=>(b.stockout_gap_days??-1)-(a.stockout_gap_days??-1))[0];
   const transit=filtered.filter(s=>s.shipment_type==="fba_inbound"&&!["received","delivered"].includes(s.status));
-  const late=filtered.filter(s=>s.delay_days>0||s.eta_pending);
+  const late=transit.filter(s=>s.delay_days>0 || s.eta_pending || (s.nodes?.[0] && s.nodes[0].exception!=="无异常"));
   const carriers=Array.from(new Set(shipments.map(s=>s.carrier).filter(Boolean)));
   const tabs=[{key:"overview",label:"头程与履约总览"},{key:"plans",label:"发货计划与路线"},{key:"tracking",label:"轨迹跟踪与异常"},
     ...(canViewMoney?[{key:"rates",label:"运费试算与渠道"},{key:"carriers",label:"承运商与时效"},{key:"bills",label:"物流费用与对账"}]:[])];
@@ -173,7 +169,7 @@ export function LogisticsWorkspace({
         <button className="bi-primary" onClick={()=>void runEtaAgent()} disabled={loadingAi}>✦ Agent 07 ETA 诊断</button>
       </Head>
       <Metrics plain items={[
-        {label:"在途头程票数",value:transit.length+" 票",sub:"在途 "+transit.reduce((n,x)=>n+x.qty,0)+" 件 · 不含采购工厂待收",data:transit.map(x=>x.qty)},
+        {label:"在途头程票数",value:transit.length+" 票",sub:"在途 "+transit.reduce((n,x)=>n+x.qty-(x.received_qty??0),0)+" 件 · 不含采购工厂待收",data:transit.map(x=>x.qty)},
         {label:"延误 / 异常票数",value:late.length+" 票",sub:late[0]?late[0].shipment_no+" ("+(late[0].eta_pending?"待确认":late[0].delay_days+"天")+")":"暂无延误",data:filtered.map(x=>x.delay_days)},
         {label:"最大断货空窗",value:worst?.stockout_gap_days==null?"待确认":worst.stockout_gap_days.toFixed(1)+" 天",sub:worst?worst.sku_code+" · "+worst.shipment_no+"（可售覆盖 "+(worst.cover_days??"—")+" 天）":"当前无可计算样本"},
         canViewMoney?{label:"待核物流账单数",value:bills.filter(b=>!b.booked_at).length+" 票",sub:"已登记总账单 "+bills.length+" 票",data:bills.map(b=>b.total_amount)}:
@@ -206,7 +202,7 @@ export function LogisticsWorkspace({
         {worst?.stockout_gap_days>0&&<Card className="flex flex-wrap items-center justify-between gap-2">
           <div><b className="text-[15px]">高危断货空窗预警 · {worst.shipment_no} （{worst.sku_code} → {worst.warehouse_code}）</b>
             <p className="text-xs text-slate-500">延误 {worst.delay_days??"—"} 天，预计 {worst.eta_days??"待确认"} 天到货，空窗 {worst.stockout_gap_days} 天</p></div>
-          <Button onClick={()=>setTab("tracking")}>进入轨迹与异常详情</Button>
+          <Button onClick={()=>{pickShipment(worst.id);setTab("tracking")}}>进入轨迹与异常详情</Button>
         </Card>}
       </>}
       {tab==="rates"&&canViewMoney&&<Card>
@@ -224,20 +220,20 @@ export function LogisticsWorkspace({
           return <tr key={c}><td><b>{c}</b></td><td>{list.length} 票</td><td>{list.filter(x=>x.delay_days>0).length} 票</td><td>{list.filter(x=>x.eta_pending).length} 票</td><td><button className="v-link" onClick={()=>{setSku("");setQuery("");setCarrier(c);setTab("overview")}}>下钻关联货件</button></td></tr>
         })}</tbody></table>{!carriers.length&&"暂无承运记录"}</Card>}
       {canDraft&&planOpen&&<ShipmentPlanDialog close={()=>showPlan(false)} saved={no=>{showPlan(false);setNotice("已保存发货计划草稿 "+no);void loadAll()}}/>}
-      {canDraft&&trackOpen&&trackedShipment&&<TrackDialog shipment={trackedShipment.shipment_no} close={()=>showTrack(false)}
-        preview={item=>{saveEvents({...previews,[trackedShipment.shipment_no]:item});showTrack(false)}}/>}
-      {tab==="tracking"&&<>
-        <div className="d-note mb-4">头程补仓 ETA 与客户尾程妥投 ETA 独立核对，缺少轨迹时保留待确认状态。</div>
-        <div className="d-chips">{["fba_inbound","last"].map((k,i)=><button key={k} aria-pressed={trackType===k} onClick={()=>setTrackType(k)}>{i?"销售客户尾程包裹（妥投 ETA）":"跨境头程货件（补仓 ETA）"}</button>)}</div>
-        <div className="grid gap-3 lg:grid-cols-[52%_1fr]">
-          <Card><div className="d-head"><div><h3>{trackType==="fba_inbound"?"跨境头程货件列表":"销售客户尾程包裹"}</h3><p>选择货件查看轨迹与异常。</p></div></div>
-          <table><thead><tr><th>货件单号</th><th>SKU</th><th>状态</th></tr></thead><tbody>{tracked.map(s=><tr key={s.id} className={s===trackedShipment?"bg-indigo-50":""}><td><button className="v-link" onClick={()=>pickShipment(s.id)}>{s.shipment_no}</button></td><td>{s.sku_code}</td><td>{s.status}</td></tr>)}</tbody></table></Card>
-          <Card><CardHeader>轨迹与异常详情</CardHeader>{trackedShipment?<div className="grid gap-4">
-          {canDraft&&trackType==="fba_inbound"&&<Button onClick={()=>showTrack(true)}>录入轨迹节点</Button>}
-          {preview&&<p className="d-note">本页预览 · {preview.status} · {preview.note} {preview.eta} {preview.exception}</p>}
-          <b>{trackedShipment.shipment_no}</b><p>{trackedShipment.carrier} · {trackedShipment.tracking_no||"待回传运单号"}</p>
-          <div className="d-note">{trackedShipment.warehouse_code} · 预计到达 {trackedShipment.eta_days??"待确认"} 天 · 延误 {trackedShipment.delay_days??"待确认"} 天</div></div>:"暂无该类货件"}</Card>
-        </div></>}
+      {tab==="tracking" && <Tracking shipments={shipments} selected={shipmentId} pick={pickShipment}
+        risks={etaChart} admin={profile?.role==="admin"} canBill={canConfirmFreight}
+        bills={setBillTarget} saved={async () => {
+          setAiResult(null);
+          await loadAll();
+          await runEtaAgent();
+        }} />}
+      {canConfirmFreight && billTarget !== null && <FreightDialog shipments={shipments} bills={bills}
+        preset={billTarget} close={()=>setBillTarget(null)} saved={bill=>{
+          setBillTarget(null);
+          setNotice(bill.bill_no + " 已登记，等待财务复核");
+          setTab("bills");
+          void loadAll();
+        }} />}
       {canViewMoney&&tab==="bills"&&<div className="d-grid">
         {Array.from(new Set(bills.map(b=>b.currency))).sort().reverse().map(c=>{
           const rows=bills.filter(b=>b.currency===c);
@@ -325,6 +321,7 @@ export function LogisticsWorkspace({
               <div>物流账单对账、分摊与入账</div>
               <div className="text-xs text-[#64748B]">核对报价与海关查验附加费差异；财务确认入账不污染历史 SKU 贡献利润快照</div>
             </div>
+            {canConfirmFreight && transit.length>0 && <Button onClick={()=>setBillTarget("")}>登记承运商账单</Button>}
             <Badge tone="amber">美线 USD / 英线 GBP 分币种核算</Badge>
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">

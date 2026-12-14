@@ -95,6 +95,13 @@ def _columns(row):
     return {c.name: getattr(row, c.name) for c in row.__table__.columns}
 
 
+def _meta_sku(sku: SKU, can_view_cost: bool) -> dict:
+    item = _columns(sku)
+    if not can_view_cost:
+        item["unit_cost"] = None
+    return item
+
+
 @router.get("/suppliers")
 def list_suppliers(db: Session = Depends(get_db), _user: UserContext = Depends(get_current_user)):
     return {"demo": True, "items": [_columns(s) for s in db.scalars(select(Supplier)).all()]}
@@ -103,7 +110,7 @@ def list_suppliers(db: Session = Depends(get_db), _user: UserContext = Depends(g
 @router.get("/meta")
 def procurement_meta(db: Session = Depends(get_db), user: UserContext = Depends(get_current_user)):
     return dict(demo=True,
-        skus=[_columns(s) for s in db.scalars(select(SKU).where(SKU.status == "active")).all()],
+        skus=[_meta_sku(s, user.can_view_cost) for s in db.scalars(select(SKU).where(SKU.status == "active")).all()],
         suppliers=[_columns(s) for s in db.scalars(select(Supplier)).all()],
         warehouses=[_columns(w) for w in db.scalars(select(Warehouse)).all() if user.can_access_warehouse(w.id)])
 

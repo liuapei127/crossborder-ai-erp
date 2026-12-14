@@ -10,34 +10,280 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import json
 
+from sqlalchemy import inspect, select
 from sqlalchemy.orm import Session
 
 from app.core.database import Base, SessionLocal, engine
+from app.core.security import ACTIONS, MODULES
 from app.models.entities import (
+    AdAutomationRule,
     AdCampaign,
+    AdCreativeAsset,
     AdDailyFact,
+    AdDaypartingPolicy,
+    AdKeywordFact,
     AuditLog,
+    CustomerTicket,
+    ExchangeRateVersion,
+    FbaShipmentPlan,
+    FbaShipmentPlanItem,
     FinancialTransaction,
+    FreightBill,
+    HandoffTodo,
     InventoryBalance,
     InventoryTransaction,
     Listing,
+    OffsiteAdRecord,
+    PaymentRequest,
     Platform,
     Product,
+    ProductReview,
     PurchaseOrder,
     PurchaseOrderItem,
     PurchaseReceipt,
     PurchaseReceiptItem,
     Refund,
     ReturnOrder,
+    RolePermission,
     SKU,
     SalesOrder,
     SalesOrderItem,
+    SettlementBatch,
     Shipment,
     Store,
     Supplier,
+    SupplierQuote,
     User,
     Warehouse,
 )
+
+
+US, UK = "store-amz-us", "store-amz-uk"
+SZ, FBA_US, FBA_UK = "wh-sz-cn", "wh-fba-us", "wh-fba-uk"
+
+
+def _seed_employees(db: Session):
+    both = f"{US},{UK}"
+    local_us = f"{SZ},{FBA_US}"
+    all_warehouses = f"{local_us},{FBA_UK}"
+    employees = [
+        ("u-admin", "admin", "陈总控 · 系统管理员", "系统管理员", "admin", "dashboard", "*", "*",
+         ",".join(MODULES), ",".join(ACTIONS), "维护岗位授权，复核 AI 操作审计。"),
+        ("u-boss", "boss", "周明远 · 老板/审批人", "老板/审批人", "approver", "dashboard", "*", "*",
+         "dashboard,sales,ads,finance,ai_workbench", "final,download", "核查经营异常，终审业务申请，由财务登记付款。"),
+        ("u-us-ops", "us_ops", "张薇 · 店铺运营(美区)", "店铺运营", "operator", "sales", US, local_us,
+         "dashboard,catalog,sales,ads,rma", "ops,listing,download", "核查异常订单，跟进美国站评论和 Listing。"),
+        ("u-us-ads", "us_ads", "林晓 · 广告专员(美区)", "广告专员", "ads_specialist", "ads", US, local_us,
+         "ads,catalog,inventory,dashboard", "ads,download", "结合库存检查 ACOS，提交否词和预算调整草稿。"),
+        ("u-cs-amy", "cs_amy", "赵敏 · 销售与客服专员", "销售与客服", "sales_cs", "rma", both, all_warehouses,
+         "rma,sales", "ops", "核对订单与退货证据，再交接仓库质检。"),
+        ("u-buyer", "buyer_li", "李浩 · 采购与供应链", "采购与供应链", "buyer", "procurement", "*", all_warehouses,
+         "catalog,procurement,inventory", "purchase,download", "检查缺货预警，核价并提交采购单，跟进次品。"),
+        ("u-warehouse", "wh_wang", "王强 · 仓库与质检主管", "仓库与质检", "warehouse", "inventory", "*", SZ,
+         "inventory,logistics", "stock,download", "清点深圳仓实收，区分良品、次品和待检品。"),
+        ("u-finance", "fin_wu", "吴静 · 财务专员", "财务专员", "finance", "finance", "*", "*",
+         "dashboard,finance,logistics,rma,ads", "refund,download", "分币种核对结算差异，核实退货后审批退款。"),
+    ]
+    for uid, username, display, job, role, home, stores, warehouses, modules, actions, hint in employees:
+        db.add(RolePermission(role=role, title=job, home_module=home, allowed_modules=modules,
+                              allowed_actions=actions, sop_hint=hint))
+        user = db.get(User, uid)
+        if not user:
+            user = User(id=uid, role=role, allowed_store_ids=stores, allowed_warehouse_ids=warehouses)
+            db.add(user)
+        user.username, user.display_name, user.job_title, user.home_module = username, display, job, home
+
+
+def _seed_todos(db: Session, now: datetime):
+    # 接收岗位、上游岗位、模块、页签、业务编号、事项、店铺、仓库
+    rows = [
+        ("admin", "system", "system", None, "RBAC-001", "系统授权及 AI 治理待复核", None, None),
+        ("approver", "ads_specialist", "dashboard", None, "EX-001", "A100 断货+烧钱止损建议终审", US, None),
+        ("approver", "finance", "finance", None, "SET-US-202612-W1", "美国站结算单迟到 18h 督办", US, None),
+        ("operator", "sales_cs", "sales", None, "SO-US-88431", "异常订单冻结核实", US, None),
+        ("operator", "sales_cs", "catalog", None, "REV-US-103", "A100 尺寸差评核查 Listing", US, None),
+        ("ads_specialist", "operator", "ads", "keywords", "A100", "高 ACOS (63.6%) 零转化烧钱词止损待处理", US, None),
+        ("sales_cs", "system", "rma", None, "TKT-US-1001", "买家退货咨询工单", US, None),
+        ("sales_cs", "warehouse", "rma", None, "TKT-US-1002", "无单包裹待取证", US, None),
+        ("sales_cs", "system", "rma", None, "TKT-UK-2001", "英国站售后工单", UK, None),
+        ("buyer", "system", "procurement", None, "SKU-A100", "FBA 断货高危（3.6天 < 14天交期）待补货", US, FBA_US),
+        ("buyer", "system", "procurement", None, "SKU-A400", "英国站缺货预警（3.0天 < 20天交期）待补货", UK, FBA_UK),
+        ("warehouse", "sales_cs", "inventory", None, "RMA-20261211-005", "国内仓退货包裹待清点质检", US, SZ),
+        ("warehouse", "sales_cs", "inventory", None, "RMA-20261211-006", "待检品复检转良任务", US, SZ),
+        ("finance", "warehouse", "logistics", None, "FRT-US-1206", "美线头程账单含查验费 USD 3.50 待审批", US, None),
+        ("finance", "warehouse", "logistics", None, "FRT-UK-1201", "英线头程账单 GBP 186.00 待入账", UK, None),
+        ("finance", "ads_specialist", "ads", "billing", "AD-SET-US-01", "广告账单与结算扣款差异 USD 5.50 待对账", US, None),
+        ("finance", "system", "finance", None, "SET-US-202612-W1", "美国站周结算单迟到 18h 待核对", US, None),
+    ]
+    for i, (role, source, module, tab, ref, title, store, warehouse) in enumerate(rows, 1):
+        db.add(HandoffTodo(id=f"todo-seed-{i:02d}", target_role=role, source_role=source, target_module=module,
+                           target_tab=tab, ref_type=ref.split("-")[0], ref_id=ref, title=f"{ref} {title}",
+                           store_id=store, warehouse_id=warehouse, created_at=now - timedelta(minutes=i)))
+
+
+def _seed_catalog_and_transfer(db: Session, now: datetime):
+    materials = {"sku-a100": "钢", "sku-a200": "硅胶", "sku-a300": "尼龙",
+                 "sku-a400": "防水尼龙", "sku-a500": "硅胶"}
+    for sku in db.scalars(select(SKU).where(SKU.id.in_(materials.keys()))):
+        sku.us_compliance, sku.uk_compliance, sku.eu_compliance = "FCC/CPSC 已核验", "UKCA 已核验", "CE/RoHS 待补齐"
+        sku.specs_json = json.dumps({"box_cm": [32, 18, 8], "weight_g": 420,
+                                     "material": materials[sku.id]}, ensure_ascii=False)
+        supplier = db.get(Supplier, sku.default_supplier_id) if sku.default_supplier_id else None
+        if supplier:
+            db.add(SupplierQuote(id=f"quote-{sku.id}", sku_id=sku.id, supplier_id=supplier.id,
+                                 version_no=1, unit_cost=sku.unit_cost, currency=sku.currency,
+                                 moq=sku.moq, lead_time_days=supplier.lead_time_days,
+                                 is_selected=True, note="期初选用报价", created_by="u-buyer", created_at=now))
+    db.add(Listing(id="lst-300-uk", store_id=UK, sku_id="sku-a300", asin="B0DEMO3002", msku="UK-A300-5M",
+                   title="Reflective Retractable Dog Lead 5m", bullet_points="One-button brake; Reflective stitching",
+                   keywords="dog lead, retractable, reflective", updated_at=now))
+    db.add(FbaShipmentPlan(
+        id="plan-sz-1211", plan_no="TRF-SZ-1211", from_warehouse_id=SZ, to_warehouse_id=FBA_US, store_id=US,
+        carrier="Matson-Sea-Demo", channel_code="SEA-US", planned_eta=date(2026, 12, 26),
+        status="draft", created_by="u-buyer", created_at=now, note="草稿尚未锁定库存",
+        items=[FbaShipmentPlanItem(id="plan-item-1211", sku_id="sku-a100", planned_qty=2)],
+    ))
+
+
+def _seed_ads(db: Session, now: datetime):
+    db.add_all([
+        AdCampaign(id="cmp-sb-100", store_id=US, sku_id="sku-a100", ad_type="SB",
+                   campaign_name="SB-US-DeskShelf-Video", daily_budget=35, currency="USD"),
+        AdCampaign(id="cmp-sd-300", store_id=US, sku_id="sku-a300", ad_type="SD",
+                   campaign_name="SD-US-Pet-Retarget", daily_budget=20, currency="USD"),
+    ])
+    for i, (sku, term, match, bid, clicks, spend, orders, sales) in enumerate([
+        ("a100", "metal bathroom shelf", "search_term", "3.00", 28, "84.00", 0, "0"),
+        ("a100", "kitchen spice rack metal", "search_term", "3.10", 22, "68.00", 0, "0"),
+        ("a100", "bamboo desk riser", "broad", "1.60", 6, "9.60", 0, "0"),
+        ("a300", "reflective dog leash", "exact", "0.75", 35, "22.40", 8, "135.92"),
+        ("a300", "retractable dog leash", "phrase", "0.85", 28, "19.60", 6, "101.94"),
+    ], 1):
+        db.add(AdKeywordFact(id=f"kw-{i}", campaign_id=f"cmp-{sku}", store_id=US, sku_id=f"sku-{sku}",
+                             term_type="search_term" if match == "search_term" else "keyword", keyword_text=term,
+                             match_type=match, bid=Decimal(bid), clicks=clicks, spend=Decimal(spend),
+                             orders=orders, attributed_sales=Decimal(sales), currency="USD"))
+    schedule = [0.6 if h < 6 else 1.2 if 19 <= h < 23 else 1 for h in range(24)]
+    db.add(AdDaypartingPolicy(id="policy-us", name="北美工作日高峰策略", marketplace="US",
+                              timezone="America/Los_Angeles", schedule_json=json.dumps(schedule),
+                              est_weekly_saving=Decimal("23.80"), currency="USD"))
+    for code, name, condition, action, params in [
+        ("STOP-LOSS", "高耗零转化止损", "7 天花费 ≥ USD 30、零订单、点击 ≥ 10", "negative_keyword",
+         {"min_spend": 30, "currency": "USD", "orders": 0, "min_clicks": 10}),
+        ("LOW-STOCK", "低库存防断货控预算", "ACOS > 45% 且可售 < 7 天", "decrease_budget",
+         {"acos_gt": 45, "cover_lt": 7, "percent": 30}),
+        ("SCALE-UP", "高投产放量", "ACOS < 25%、预算利用率 ≥ 90%、可售 ≥ 14 天", "increase_budget",
+         {"acos_lt": 25, "utilization_gte": 90, "cover_gte": 14, "percent": 20}),
+        ("SMALL-SAMPLE", "小样本保护", "点击 < 10 时跳过降价和否词", "skip", {"clicks_lt": 10}),
+    ]:
+        db.add(AdAutomationRule(id=f"rule-{code.lower()}", rule_code=f"RULE-{code}", name=name,
+                                condition_text=condition, action_type=action, params_json=json.dumps(params)))
+    for i, (sku, kind, title, views, ctr, cvr, state) in enumerate([
+        ("a100", "SB", "桌面收纳组装视频", 12500, "1.82", "3.20", "approved"),
+        ("a300", "SD", "反光牵引绳夜跑场景", 9800, "2.10", "8.50", "approved"),
+        ("a100", "SP", "金属架尺寸说明图", 0, "0", "0", "pending"),
+    ], 1):
+        db.add(AdCreativeAsset(id=f"asset-{i}", asset_code=f"ASSET-US-00{i}", store_id=US, sku_id=f"sku-{sku}",
+                               ad_type=kind, title=title, version_label="v1.0", impressions=views,
+                               ctr_pct=Decimal(ctr), cvr_pct=Decimal(cvr), review_status=state, created_at=now))
+    for i, (sku, channel, campaign, sample, spend, clicks, sales) in enumerate([
+        ("a100", "TikTok Shop", "Desk Makeover", "sent", 120, 260, "419.86"),
+        ("a300", "Meta", "Pet Walk", "not_required", 60, 132, "288.83"),
+        ("a300", "KOL", "DemoPaws", "delivered", 85, 155, "305.82"),
+    ], 1):
+        db.add(OffsiteAdRecord(id=f"off-{i}", record_code=f"OFF-US-00{i}", store_id=US, sku_id=f"sku-{sku}",
+                               channel=channel, campaign_or_creator=campaign, sample_status=sample,
+                               attribution_code=f"DEMO{i}", spend=spend, clicks=clicks,
+                               attributed_sales=Decimal(sales), currency="USD", created_at=now))
+
+
+def _seed_finance_and_service(db: Session, now: datetime):
+    db.add_all([
+        FreightBill(id="frt-us", bill_no="FRT-US-1206", store_id=US, marketplace="US",
+                    shipment_ref="FBA-INB-20261204", sku_code="SKU-A100", qty=20, carrier="Matson-Sea-Demo",
+                    channel_code="SEA-US", currency="USD", base_amount=82, inspection_fee=Decimal("3.50"),
+                    total_amount=Decimal("85.50"), quote_amount=82, status="pending_approval",
+                    note="查验费待审批", created_at=now),
+        FreightBill(id="frt-uk", bill_no="FRT-UK-1201", store_id=UK, marketplace="UK",
+                    shipment_ref="FBA-INB-20261201", sku_code="SKU-A400", qty=60, carrier="DHL-Air-Demo",
+                    channel_code="AIR-UK", currency="GBP", base_amount=186, inspection_fee=0,
+                    total_amount=186, quote_amount=186, status="approved_pending_book", created_at=now),
+        SettlementBatch(id="set-us", batch_no="SET-US-202612-W1", batch_type="platform_settlement",
+                        store_id=US, currency="USD", period_label="2026-12 W1", expected_amount=8600,
+                        settled_amount=Decimal("8594.50"), diff_amount=Decimal("5.50"), delay_hours=18,
+                        diff_reason="结算单迟到，等待平台核对", status="delayed_pending", updated_at=now),
+        SettlementBatch(id="ad-set-us", batch_no="AD-SET-US-01", batch_type="ad_billing", store_id=US,
+                        currency="USD", period_label="2026-12 W1", expected_amount=520,
+                        settled_amount=Decimal("514.50"), diff_amount=Decimal("5.50"),
+                        diff_reason="归因跨期与未结算暂估差异", status="diff_pending", updated_at=now),
+        PaymentRequest(id="AP-PO-008", req_no="REQ-AP-001", po_id="po-2026-002", supplier_id="sup-gz-pet",
+                       amount=306, currency="USD", status="pending_approval", requested_by="u-finance",
+                       note="AP-PO-008 已收货 60 件，请款待终审", created_at=now),
+        CustomerTicket(id="ticket-us-1", ticket_no="TKT-US-1001", store_id=US, order_id="so-0006",
+                       sku_code="SKU-A100", subject="退货咨询", customer_message="尺寸不合适，如何退回？",
+                       ai_reply_draft="请确认商品数量和包装情况，我们会核对退货申请。", created_at=now),
+        CustomerTicket(id="ticket-us-2", ticket_no="TKT-US-1002", store_id=US, order_id=None,
+                       subject="无单包裹", customer_message="已寄回，未找到订单。",
+                       ai_reply_draft="请补充物流单号和订单截图。", status="evidence_pending", created_at=now),
+        CustomerTicket(id="ticket-uk-1", ticket_no="TKT-UK-2001", store_id=UK, order_id="so-0004",
+                       sku_code="SKU-A400", subject="收纳袋拉链问题", customer_message="拉链卡住，能换货吗？",
+                       ai_reply_draft="请提供故障照片，我们将核对换货条件。", created_at=now),
+        ProductReview(id="review-us", review_no="REV-US-103", store_id=US, sku_id="sku-a100",
+                      rating=2, topic="size_mismatch", content="尺寸图与实物不符，放不进书桌。", created_at=now),
+        ProductReview(id="review-uk", review_no="REV-UK-204", store_id=UK, sku_id="sku-a400",
+                      rating=3, topic="quality_defect", content="拉链不够顺畅。", created_at=now),
+        ReturnOrder(id="ret-sz-005", return_no="RMA-20261211-005", order_id="so-0006", store_id=US,
+                    sku_id="sku-a100", warehouse_id=SZ, requested_qty=1, customer_comment="包裹待清点",
+                    status="authorized", authorized_by="u-cs-amy", requested_at=now),
+        # 国内仓期初两件待检已包含此件，不额外过账。
+        ReturnOrder(id="ret-sz-006", return_no="RMA-20261211-006", order_id="so-0011", store_id=US,
+                    sku_id="sku-a100", warehouse_id=SZ, requested_qty=1, received_qty=1, hold_qty=1,
+                    customer_comment="外箱破损，待复检", status="received", authorized_by="u-cs-amy",
+                    qc_by="u-warehouse", requested_at=now),
+    ])
+    for base, quote, rate, day in [("USD", "CNY", "7.15", 1), ("GBP", "USD", "1.26", 1),
+                                   ("USD", "CNY", "7.20", 15)]:
+        version = f"FX-{base}-{quote}-202612{day:02d}"
+        db.add(ExchangeRateVersion(id=version.lower(), version_no=version, base_currency=base,
+                                   quote_currency=quote, rate=Decimal(rate), effective_from=date(2026, 12, day),
+                                   status="scheduled" if day == 15 else "active", created_by="u-finance", created_at=now))
+    so_verify = db.get(SalesOrder, "so-0066")
+    if so_verify:
+        so_verify.order_no = "SO-US-88431"
+        so_verify.review_status = "pending_verify"
+        so_verify.frozen_reason = "收货地址高频异常，待美区运营核实"
+
+
+def _seed_extensions(db: Session):
+    now = datetime(2026, 12, 11, 9, tzinfo=timezone.utc)
+    _seed_todos(db, now)
+    _seed_catalog_and_transfer(db, now)
+    _seed_ads(db, now)
+    _seed_finance_and_service(db, now)
+
+
+def upgrade_demo(db: Session):
+    """create_all 不会向旧表加列。仅对已有演示库补列，保留交易、库存及已有授权。"""
+    connection = db.connection()
+    inspector = inspect(connection)
+    for model in (User, SKU, Listing, SalesOrder, AdCampaign, ReturnOrder, Refund, InventoryTransaction):
+        table = model.__table__
+        existing = {c["name"] for c in inspector.get_columns(table.name)}
+        additions = [c for c in table.columns if c.name not in existing]
+        defaults = {}
+        for column in additions:
+            sql_type = column.type.compile(dialect=connection.dialect)
+            connection.exec_driver_sql(f"ALTER TABLE {table.name} ADD COLUMN {column.name} {sql_type}")
+            if column.default:
+                value = column.default.arg if column.default.is_scalar else datetime.now(timezone.utc)
+                defaults[column.name] = value
+        if defaults:
+            connection.execute(table.update().values(defaults))
+    if not db.scalar(select(RolePermission.role).limit(1)) and db.get(User, "u-admin"):
+        _seed_employees(db)
+        if db.get(InventoryBalance, "inv-a100-cn") and db.get(SalesOrder, "so-0011"):
+            _seed_extensions(db)
+    db.commit()
 
 
 def reset_and_seed(db: Session | None = None) -> dict[str, int]:
@@ -51,49 +297,7 @@ def reset_and_seed(db: Session | None = None) -> dict[str, int]:
         now = datetime(2026, 12, 11, 9, 0, tzinfo=timezone.utc)
 
         # 1. Users (RBAC + Store/Warehouse data scope)
-        users = [
-            User(
-                id="u-admin",
-                username="admin",
-                display_name="管理员（全模块总控）",
-                role="admin",
-                allowed_store_ids="*",
-                allowed_warehouse_ids="*",
-            ),
-            User(
-                id="u-us-ops",
-                username="us_ops",
-                display_name="美区运营（仅限 US 店铺）",
-                role="operator",
-                allowed_store_ids="store-amz-us",
-                allowed_warehouse_ids="wh-sz-cn,wh-fba-us",
-            ),
-            User(
-                id="u-buyer",
-                username="buyer",
-                display_name="采购专员",
-                role="buyer",
-                allowed_store_ids="*",
-                allowed_warehouse_ids="wh-sz-cn,wh-fba-us,wh-fba-uk",
-            ),
-            User(
-                id="u-warehouse",
-                username="warehouse",
-                display_name="国内仓主管（仅限 SZ-CN）",
-                role="warehouse",
-                allowed_store_ids="*",
-                allowed_warehouse_ids="wh-sz-cn",
-            ),
-            User(
-                id="u-finance",
-                username="finance",
-                display_name="财务售后专员",
-                role="finance",
-                allowed_store_ids="*",
-                allowed_warehouse_ids="*",
-            ),
-        ]
-        session.add_all(users)
+        _seed_employees(session)
 
         # 2. Platforms & Stores (USD + GBP multi-currency demo)
         session.add_all([
@@ -503,6 +707,7 @@ def reset_and_seed(db: Session | None = None) -> dict[str, int]:
                 created_at=now,
             )
         )
+        _seed_extensions(session)
         session.commit()
         return {"skus": 5, "stores": 2, "warehouses": 3, "suppliers": 3, "orders": order_seq - 1, "ad_facts": ad_seq - 1}
     finally:

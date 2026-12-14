@@ -4,6 +4,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 from sqlalchemy import (
+    Boolean,
     Date,
     DateTime,
     ForeignKey,
@@ -29,9 +30,12 @@ class User(Base):
     __tablename__ = "users"
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    password: Mapped[str] = mapped_column(String(128), default="123456")
+    job_title: Mapped[str] = mapped_column(String(64), default="")
+    home_module: Mapped[str] = mapped_column(String(32), default="dashboard")
     username: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     display_name: Mapped[str] = mapped_column(String(64))
-    role: Mapped[str] = mapped_column(String(32))  # admin | buyer | operator | warehouse | finance
+    role: Mapped[str] = mapped_column(String(32))
     allowed_store_ids: Mapped[str] = mapped_column(String(255), default="*")
     allowed_warehouse_ids: Mapped[str] = mapped_column(String(255), default="*")
     status: Mapped[str] = mapped_column(String(20), default="active")
@@ -74,6 +78,10 @@ class SKU(Base):
     __tablename__ = "skus"
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    us_compliance: Mapped[str | None] = mapped_column(String(128))
+    uk_compliance: Mapped[str | None] = mapped_column(String(128))
+    eu_compliance: Mapped[str | None] = mapped_column(String(128))
+    specs_json: Mapped[str | None] = mapped_column(Text)
     sku_code: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     product_id: Mapped[str] = mapped_column(ForeignKey("products.id"), index=True)
     title: Mapped[str] = mapped_column(String(200))
@@ -117,6 +125,9 @@ class Listing(Base):
     __table_args__ = (UniqueConstraint("store_id", "msku", name="uq_store_msku"),)
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    keywords: Mapped[str | None] = mapped_column(Text)
+    version_label: Mapped[str | None] = mapped_column(String(24), default="v1.0")
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
     store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"), index=True)
     sku_id: Mapped[str] = mapped_column(ForeignKey("skus.id"), index=True)
     asin: Mapped[str] = mapped_column(String(32), index=True)
@@ -289,6 +300,7 @@ class InventoryTransaction(Base):
     ref_type: Mapped[str] = mapped_column(String(32))
     ref_id: Mapped[str] = mapped_column(String(64))
     request_key: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    request_fingerprint: Mapped[str | None] = mapped_column(String(64))
     operator_id: Mapped[str] = mapped_column(String(40))
     note: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -321,6 +333,10 @@ class SalesOrder(Base):
     __table_args__ = (UniqueConstraint("store_id", "platform_order_no", name="uq_store_platform_order"),)
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    review_status: Mapped[str | None] = mapped_column(String(24), default="reviewed")
+    frozen_reason: Mapped[str | None] = mapped_column(String(255))
+    previous_status: Mapped[str | None] = mapped_column(String(32))
+    msku_raw: Mapped[str | None] = mapped_column(String(100))
     order_no: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     platform_order_no: Mapped[str] = mapped_column(String(80), index=True)
     store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"), index=True)
@@ -350,6 +366,9 @@ class AdCampaign(Base):
     __tablename__ = "ad_campaigns"
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    ad_type: Mapped[str | None] = mapped_column(String(16), default="SP")
+    bidding_strategy: Mapped[str | None] = mapped_column(String(48), default="dynamic_down_only")
+    dayparting_policy_id: Mapped[str | None] = mapped_column(String(40))
     store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"), index=True)
     sku_id: Mapped[str] = mapped_column(ForeignKey("skus.id"), index=True)
     campaign_name: Mapped[str] = mapped_column(String(160))
@@ -396,6 +415,10 @@ class ReturnOrder(Base):
     __tablename__ = "return_orders"
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    warehouse_id: Mapped[str | None] = mapped_column(ForeignKey("warehouses.id"), default="wh-sz-cn")
+    hold_qty: Mapped[int | None] = mapped_column(Integer, default=0)
+    authorized_by: Mapped[str | None] = mapped_column(String(40))
+    qc_by: Mapped[str | None] = mapped_column(String(40))
     return_no: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     order_id: Mapped[str] = mapped_column(ForeignKey("sales_orders.id"), index=True)
     store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"), index=True)
@@ -416,6 +439,10 @@ class Refund(Base):
     __tablename__ = "refunds"
 
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    refund_type: Mapped[str | None] = mapped_column(String(32), default="return_refund")
+    approved_by: Mapped[str | None] = mapped_column(String(40))
+    confirmed_by: Mapped[str | None] = mapped_column(String(40))
+    reason: Mapped[str | None] = mapped_column(Text)
     refund_no: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     order_id: Mapped[str] = mapped_column(ForeignKey("sales_orders.id"), index=True)
     return_id: Mapped[str | None] = mapped_column(ForeignKey("return_orders.id"), nullable=True)
@@ -465,4 +492,318 @@ class AIActionDraft(Base):
     approved_by: Mapped[str | None] = mapped_column(String(40), nullable=True)
     executed_ref_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class RolePermission(Base):
+    __tablename__ = "role_permissions"
+
+    role: Mapped[str] = mapped_column(String(32), primary_key=True)
+    title: Mapped[str] = mapped_column(String(64))
+    home_module: Mapped[str] = mapped_column(String(32), default="dashboard")
+    allowed_modules: Mapped[str] = mapped_column(String(500))
+    allowed_actions: Mapped[str] = mapped_column(String(255), default="")
+    sop_hint: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class HandoffTodo(Base):
+    __tablename__ = "handoff_todos"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    target_role: Mapped[str | None] = mapped_column(String(32), index=True)
+    target_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), index=True)
+    source_role: Mapped[str] = mapped_column(String(32), default="system")
+    source_user_id: Mapped[str | None] = mapped_column(String(40))
+    title: Mapped[str] = mapped_column(String(200))
+    detail: Mapped[str] = mapped_column(Text, default="")
+    todo_type: Mapped[str] = mapped_column(String(40), default="review")
+    target_module: Mapped[str] = mapped_column(String(32))
+    target_tab: Mapped[str | None] = mapped_column(String(48))
+    ref_type: Mapped[str] = mapped_column(String(48), default="")
+    ref_id: Mapped[str] = mapped_column(String(64), index=True)
+    store_id: Mapped[str | None] = mapped_column(ForeignKey("stores.id"))
+    warehouse_id: Mapped[str | None] = mapped_column(ForeignKey("warehouses.id"))
+    status: Mapped[str] = mapped_column(String(16), default="open")
+    is_read: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class SupplierQuote(Base):
+    __tablename__ = "supplier_quotes"
+    __table_args__ = (UniqueConstraint("sku_id", "supplier_id", "version_no"),)
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    sku_id: Mapped[str] = mapped_column(ForeignKey("skus.id"), index=True)
+    supplier_id: Mapped[str] = mapped_column(ForeignKey("suppliers.id"), index=True)
+    version_no: Mapped[int] = mapped_column(Integer)
+    unit_cost: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    currency: Mapped[str] = mapped_column(String(8))
+    moq: Mapped[int] = mapped_column(Integer)
+    lead_time_days: Mapped[int] = mapped_column(Integer)
+    is_selected: Mapped[bool] = mapped_column(Boolean, default=False)
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[str] = mapped_column(String(40))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class FbaShipmentPlan(Base):
+    __tablename__ = "fba_shipment_plans"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    plan_no: Mapped[str] = mapped_column(String(64), unique=True)
+    from_warehouse_id: Mapped[str] = mapped_column(ForeignKey("warehouses.id"))
+    to_warehouse_id: Mapped[str] = mapped_column(ForeignKey("warehouses.id"))
+    store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"), index=True)
+    carrier: Mapped[str] = mapped_column(String(64))
+    channel_code: Mapped[str] = mapped_column(String(48))
+    planned_eta: Mapped[date | None] = mapped_column(Date)
+    status: Mapped[str] = mapped_column(String(24), default="draft")
+    created_by: Mapped[str] = mapped_column(String(40))
+    approved_by: Mapped[str | None] = mapped_column(String(40))
+    shipment_no: Mapped[str | None] = mapped_column(String(64))
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    items: Mapped[list["FbaShipmentPlanItem"]] = relationship(cascade="all, delete-orphan")
+
+
+class FbaShipmentPlanItem(Base):
+    __tablename__ = "fba_shipment_plan_items"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    plan_id: Mapped[str] = mapped_column(ForeignKey("fba_shipment_plans.id"), index=True)
+    sku_id: Mapped[str] = mapped_column(ForeignKey("skus.id"), index=True)
+    planned_qty: Mapped[int] = mapped_column(Integer)
+    shipped_qty: Mapped[int] = mapped_column(Integer, default=0)
+    received_qty: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class StocktakeSnapshot(Base):
+    __tablename__ = "stocktake_snapshots"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    stocktake_no: Mapped[str] = mapped_column(String(64), unique=True)
+    warehouse_id: Mapped[str] = mapped_column(ForeignKey("warehouses.id"), index=True)
+    status: Mapped[str] = mapped_column(String(24), default="draft")
+    created_by: Mapped[str] = mapped_column(String(40))
+    posted_by: Mapped[str | None] = mapped_column(String(40))
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    items: Mapped[list["StocktakeItem"]] = relationship(cascade="all, delete-orphan")
+
+
+class StocktakeItem(Base):
+    __tablename__ = "stocktake_items"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    stocktake_id: Mapped[str] = mapped_column(ForeignKey("stocktake_snapshots.id"), index=True)
+    sku_id: Mapped[str] = mapped_column(ForeignKey("skus.id"), index=True)
+    book_on_hand: Mapped[int] = mapped_column(Integer)
+    counted_on_hand: Mapped[int | None] = mapped_column(Integer)
+    variance_qty: Mapped[int] = mapped_column(Integer, default=0)
+    adjustment_txn_no: Mapped[str | None] = mapped_column(String(64))
+
+
+class AdKeywordFact(Base):
+    __tablename__ = "ad_keyword_facts"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    campaign_id: Mapped[str] = mapped_column(ForeignKey("ad_campaigns.id"), index=True)
+    store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"), index=True)
+    sku_id: Mapped[str] = mapped_column(ForeignKey("skus.id"), index=True)
+    term_type: Mapped[str] = mapped_column(String(24))
+    keyword_text: Mapped[str] = mapped_column(String(255))
+    match_type: Mapped[str] = mapped_column(String(24))
+    bid: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    clicks: Mapped[int] = mapped_column(Integer)
+    spend: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    orders: Mapped[int] = mapped_column(Integer)
+    attributed_sales: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    currency: Mapped[str] = mapped_column(String(8))
+    status: Mapped[str] = mapped_column(String(20), default="enabled")
+
+
+class AdDaypartingPolicy(Base):
+    __tablename__ = "ad_dayparting_policies"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    marketplace: Mapped[str] = mapped_column(String(16))
+    timezone: Mapped[str] = mapped_column(String(64))
+    schedule_json: Mapped[str] = mapped_column(Text)
+    est_weekly_saving: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    currency: Mapped[str] = mapped_column(String(8))
+    status: Mapped[str] = mapped_column(String(20), default="enabled")
+
+
+class AdAutomationRule(Base):
+    __tablename__ = "ad_automation_rules"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    rule_code: Mapped[str] = mapped_column(String(48), unique=True)
+    name: Mapped[str] = mapped_column(String(120))
+    condition_text: Mapped[str] = mapped_column(Text)
+    action_type: Mapped[str] = mapped_column(String(48))
+    params_json: Mapped[str] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class AdCreativeAsset(Base):
+    __tablename__ = "ad_creative_assets"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    asset_code: Mapped[str] = mapped_column(String(64), unique=True)
+    store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"), index=True)
+    sku_id: Mapped[str] = mapped_column(ForeignKey("skus.id"), index=True)
+    ad_type: Mapped[str] = mapped_column(String(16))
+    title: Mapped[str] = mapped_column(String(200))
+    version_label: Mapped[str] = mapped_column(String(24))
+    impressions: Mapped[int] = mapped_column(Integer)
+    ctr_pct: Mapped[Decimal] = mapped_column(Numeric(6, 2))
+    cvr_pct: Mapped[Decimal] = mapped_column(Numeric(6, 2))
+    review_status: Mapped[str] = mapped_column(String(24))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class OffsiteAdRecord(Base):
+    __tablename__ = "offsite_ad_records"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    record_code: Mapped[str] = mapped_column(String(64), unique=True)
+    store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"), index=True)
+    sku_id: Mapped[str] = mapped_column(ForeignKey("skus.id"), index=True)
+    channel: Mapped[str] = mapped_column(String(32))
+    campaign_or_creator: Mapped[str] = mapped_column(String(160))
+    sample_status: Mapped[str] = mapped_column(String(48))
+    attribution_code: Mapped[str] = mapped_column(String(80))
+    spend: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    clicks: Mapped[int] = mapped_column(Integer)
+    attributed_sales: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    currency: Mapped[str] = mapped_column(String(8))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class FreightBill(Base):
+    __tablename__ = "freight_bills"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    bill_no: Mapped[str] = mapped_column(String(64), unique=True)
+    store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"), index=True)
+    marketplace: Mapped[str] = mapped_column(String(16))
+    shipment_ref: Mapped[str] = mapped_column(String(64))
+    sku_code: Mapped[str] = mapped_column(String(64))
+    qty: Mapped[int] = mapped_column(Integer)
+    carrier: Mapped[str] = mapped_column(String(64))
+    channel_code: Mapped[str] = mapped_column(String(48))
+    currency: Mapped[str] = mapped_column(String(8))
+    base_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    inspection_fee: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    total_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    quote_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    status: Mapped[str] = mapped_column(String(32))
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    booked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class SettlementBatch(Base):
+    __tablename__ = "settlement_batches"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    batch_no: Mapped[str] = mapped_column(String(64), unique=True)
+    batch_type: Mapped[str] = mapped_column(String(32))
+    store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"), index=True)
+    currency: Mapped[str] = mapped_column(String(8))
+    period_label: Mapped[str] = mapped_column(String(64))
+    expected_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    settled_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    diff_amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    delay_hours: Mapped[int] = mapped_column(Integer, default=0)
+    diff_reason: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(32))
+    confirmed_by: Mapped[str | None] = mapped_column(String(40))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class PaymentRequest(Base):
+    __tablename__ = "payment_requests"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    req_no: Mapped[str] = mapped_column(String(64), unique=True)
+    po_id: Mapped[str | None] = mapped_column(ForeignKey("purchase_orders.id"))
+    supplier_id: Mapped[str] = mapped_column(ForeignKey("suppliers.id"))
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    currency: Mapped[str] = mapped_column(String(8))
+    status: Mapped[str] = mapped_column(String(32), default="draft")
+    requested_by: Mapped[str] = mapped_column(String(40))
+    approved_by: Mapped[str | None] = mapped_column(String(40))
+    paid_by: Mapped[str | None] = mapped_column(String(40))
+    payment_ref: Mapped[str | None] = mapped_column(String(80))
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ExchangeRateVersion(Base):
+    __tablename__ = "exchange_rate_versions"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    version_no: Mapped[str] = mapped_column(String(64), unique=True)
+    base_currency: Mapped[str] = mapped_column(String(8))
+    quote_currency: Mapped[str] = mapped_column(String(8))
+    rate: Mapped[Decimal] = mapped_column(Numeric(18, 8))
+    effective_from: Mapped[date] = mapped_column(Date)
+    is_future_only: Mapped[bool] = mapped_column(Boolean, default=True)
+    status: Mapped[str] = mapped_column(String(24))
+    created_by: Mapped[str] = mapped_column(String(40))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class CommercialInvoice(Base):
+    __tablename__ = "commercial_invoices"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    invoice_no: Mapped[str] = mapped_column(String(64), unique=True)
+    order_id: Mapped[str] = mapped_column(ForeignKey("sales_orders.id"), index=True)
+    store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"), index=True)
+    currency: Mapped[str] = mapped_column(String(8))
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    fx_version_no: Mapped[str | None] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(24), default="draft")
+    created_by: Mapped[str] = mapped_column(String(40))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class CustomerTicket(Base):
+    __tablename__ = "customer_tickets"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    ticket_no: Mapped[str] = mapped_column(String(64), unique=True)
+    store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"), index=True)
+    order_id: Mapped[str | None] = mapped_column(ForeignKey("sales_orders.id"))
+    sku_code: Mapped[str | None] = mapped_column(String(64))
+    subject: Mapped[str] = mapped_column(String(200))
+    customer_message: Mapped[str] = mapped_column(Text)
+    ai_reply_draft: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(24), default="open")
+    assigned_role: Mapped[str] = mapped_column(String(32), default="sales_cs")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ProductReview(Base):
+    __tablename__ = "product_reviews"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    review_no: Mapped[str] = mapped_column(String(64), unique=True)
+    store_id: Mapped[str] = mapped_column(ForeignKey("stores.id"), index=True)
+    sku_id: Mapped[str] = mapped_column(ForeignKey("skus.id"), index=True)
+    rating: Mapped[int] = mapped_column(Integer)
+    topic: Mapped[str] = mapped_column(String(80))
+    content: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(24), default="open")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

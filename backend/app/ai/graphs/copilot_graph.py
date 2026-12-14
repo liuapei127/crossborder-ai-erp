@@ -13,6 +13,7 @@ from datetime import date
 from typing import Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.ai.llm import invoke_qwen_text
@@ -20,6 +21,7 @@ from app.ai.rag.hybrid_rag import hybrid_rag
 from app.ai.registry import agent_registry, tool_registry
 from app.ai.schemas import AIScenarioResponse, EvidenceItem, FindingItem, GraphStepTrace, RecommendationItem
 from app.core.security import UserContext
+from app.models.entities import Listing, SKU
 
 
 class CopilotState(TypedDict, total=False):
@@ -45,17 +47,48 @@ def _extract_sku(question: str) -> str | None:
     return match.group(0) if match else None
 
 
+def sku_in_scope(db: Session, user: UserContext, code: str) -> bool:
+    if user.role == "admin" or "*" in user.allowed_store_ids:
+        return True
+    stmt = select(Listing.store_id).join(SKU, SKU.id == Listing.sku_id).where(
+        SKU.sku_code == code.upper(), Listing.store_id.in_(user.allowed_store_ids))
+    return db.scalar(stmt.limit(1)) is not None
+
+
+def _permission_error(db: Session, user: UserContext, q: str, sku: str | None) -> str | None:
+    compact = re.sub(r"[\s_-]+", "", q.lower())
+    if not user.can_view_cost and any(word in compact for word in (
+        "成本", "采购价", "采购底价", "采购单价", "进货价", "进货单价", "进价", "供货价", "利润", "毛利",
+        "purchasecost", "purchaseprice", "unitcost", "cogs", "profit", "costofgoods",
+    )):
+        return "无成本查看权，不能查询采购成本或利润。"
+    if not user.can_access_module("ads") and re.search(r"广告|acos|roas", q, re.I):
+        return "当前岗位无权查询广告数据。"
+    if not user.can_view_money and re.search(r"金额|费用|售价|花费|销售额|单价|预算|广告|acos|roas", q, re.I):
+        return "当前岗位无金额查看权。"
+    for pattern, store in ((r"英国|英区|英站|英镑|gbp|uk", "store-amz-uk"),
+                           (r"美国|美区|美站|美元|usd|(?<![a-z])us(?![a-z])", "store-amz-us")):
+        if re.search(pattern, q, re.I) and not user.can_access_store(store):
+            return "当前岗位无权查询该店铺数据。"
+    codes = {f"SKU-{code}" for code in re.findall(r"(?<![A-Z0-9])(A\d{3})(?![A-Z0-9])", q.upper())}
+    if sku:
+        codes.add(sku)
+    if any(not sku_in_scope(db, user, code) for code in codes):
+        return "该 SKU 不在授权店铺范围。"
+    return None
+
+
 def build_copilot_graph(db: Session, user: UserContext):
     def classify_intent(state: CopilotState) -> CopilotState:
         q = state["question"]
         q_lower = q.lower()
-        sku = state.get("sku_code") or _extract_sku(q)
+        sku = (state.get("sku_code") or _extract_sku(q) or "").upper() or None
         trace = list(state.get("graph_trace", []))
 
-        # Explicit store scope check (e.g., US operator asking about UK store or UK-only SKU-A400)
-        if ("uk" in q_lower or "英国" in q or sku == "SKU-A400") and not user.can_access_store("store-amz-uk"):
-            msg = f"权限拒绝（403）：当前账号「{user.display_name}」仅授权访问店铺 {list(user.allowed_store_ids)}，无权查询英国站（store-amz-uk / SKU-A400）数据。"
-            trace.append({"node": "classify_intent", "status": "denied", "summary": "触发店铺数据权限拦截"})
+        denial = _permission_error(db, user, q, sku)
+        if denial:
+            msg = f"【演示数据】权限拒绝（403）：{denial}"
+            trace.append({"node": "classify_intent", "status": "denied", "summary": denial})
             return {"intent": "permission_denied", "permission_error": msg, "sku_code": sku, "graph_trace": trace}
 
         # Decide between Knowledge RAG vs Live ERP Cross-Domain Tools
@@ -119,8 +152,14 @@ def build_copilot_graph(db: Session, user: UserContext):
         unique_tools = [t for t in called_tools if not (t in seen or seen.add(t))]
 
         for tname in unique_tools:
+            if tname == "get_profit_breakdown" and not user.can_view_cost:
+                continue
+            if tname == "get_ad_metrics" and (not user.can_view_money or not user.can_access_module("ads")):
+                continue
             kwargs = {"sku_code": sku} if sku else {}
             res = tool_registry.invoke(tname, db=db, user=user, **kwargs)
+            if tname in {"get_sku_inventory", "get_shipment_eta_risks"}:
+                res["items"] = [it for it in res["items"] if sku_in_scope(db, user, it["sku_code"])]
             outputs[tname] = res
             trace.append({"node": f"tool:{tname}", "status": "ok", "summary": f"白名单工具 {tname} 返回权限过滤后的业务事实"})
 
@@ -253,7 +292,8 @@ def build_copilot_graph(db: Session, user: UserContext):
             fallback_lines = [f"【演示数据 · 跨模块 Copilot 诊断】针对问题「{state['question']}」，已联调 {list(outputs.keys())}："]
             for f in findings:
                 fallback_lines.append(f"• {f['title']}：{f['detail']}")
-            fallback_lines.append("注：贡献利润未计入头程、仓储及管理费，不等同于最终净利润；不同币种严格隔离展示。")
+            if user.can_view_cost:
+                fallback_lines.append("注：贡献利润未计入头程、仓储及管理费，不等同于最终净利润；不同币种严格隔离展示。")
             fallback = "\n".join(fallback_lines)
         else:
             fallback = f"【演示数据】已通过白名单工具 {list(outputs.keys())} 完成权限内数据检索，未发现严重异常，详情请查看下方结构化证据表。"

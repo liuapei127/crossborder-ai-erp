@@ -9,15 +9,17 @@ from __future__ import annotations
 所有操作强制校验 request_key 幂等与仓库数据权限，并写入 inventory_transactions 与 audit_logs。
 """
 
+import hashlib
+import json
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import case, select, update
 from sqlalchemy.orm import Session
 
 from app.core.audit import write_audit_log
 from app.core.security import UserContext
-from app.models.entities import InventoryBalance, InventoryTransaction
+from app.models.entities import InventoryBalance, InventoryTransaction, SKU, Warehouse, utcnow
 
 
 def _get_or_create_balance(db: Session, sku_id: str, warehouse_id: str) -> InventoryBalance:
@@ -183,7 +185,7 @@ def post_return_inbound(
     """退货质检入库：良品入可用库存，次品只记 damaged 绝不计入 available。"""
     user.require_warehouse_access(warehouse_id)
     total = sellable_qty + damaged_qty
-    if total <= 0:
+    if sellable_qty < 0 or damaged_qty < 0 or total <= 0:
         raise ValueError("退货入库数量合计必须大于 0")
 
     existing = _find_existing_txn(db, f"{request_key}:sellable") or _find_existing_txn(db, f"{request_key}:damaged")
@@ -240,3 +242,129 @@ def post_return_inbound(
     )
     db.flush()
     return txns, balance, False
+
+
+def _post_change(
+    db: Session, *, user: UserContext, sku_id: str, warehouse_id: str, ref_type: str,
+    ref_id: str, request_key: str, note: str, operation: str,
+    on_hand: int = 0, reserved: int = 0, hold: int = 0, damaged: int = 0,
+    destination: str | None = None, eta: date | None = None,
+) -> tuple[InventoryTransaction, InventoryBalance, bool]:
+    """原子校验各库存桶。qty_delta 只记录现存变化，分桶变化写入审计。"""
+    user.require_warehouse_access(warehouse_id)
+    if not request_key.strip() or len(request_key) > 80:
+        raise ValueError("request_key 不能为空或超过 80 个字符")
+    changes = dict(on_hand=on_hand, reserved=reserved, inspection_hold=hold, damaged=damaged)
+    if any(type(q) is not int for q in changes.values()) or not any(changes.values()):
+        raise ValueError("数量必须为整数且变动不可为零")
+    if destination and destination == warehouse_id:
+        raise ValueError("发出仓与目的仓不能相同")
+    detail = json.dumps(dict(operation=operation, sku_id=sku_id, warehouse_id=warehouse_id,
+                             ref_type=ref_type, ref_id=ref_id, destination=destination,
+                             eta=eta, **changes), default=str, ensure_ascii=False)
+    fingerprint = hashlib.sha256(detail.encode()).hexdigest()
+    existing = _find_existing_txn(db, request_key)
+    if existing:
+        if existing.request_fingerprint != fingerprint:
+            raise ValueError("request_key 已被其他库存操作或参数使用")
+        return existing, _get_or_create_balance(db, sku_id, warehouse_id), True
+
+    if not db.get(SKU, sku_id) or not db.get(Warehouse, warehouse_id):
+        raise ValueError("SKU 或仓库不存在")
+    if destination and not db.get(Warehouse, destination):
+        raise ValueError("目的仓不存在")
+    balance = _get_or_create_balance(db, sku_id, warehouse_id)
+    inv = InventoryBalance
+    values = {key: getattr(inv, key) + value for key, value in changes.items() if value}
+    if operation == "receive_fba_transfer":
+        values["inbound"] = case((inv.inbound >= on_hand, inv.inbound - on_hand), else_=0)
+        values["inbound_eta"] = case((inv.inbound <= on_hand, None), else_=inv.inbound_eta)
+
+    # 把可用量、锁定量和待检量检查放入同一条 UPDATE，避免并发超占。
+    result = db.execute(update(inv).where(
+        inv.id == balance.id, inv.reserved + reserved >= 0, inv.damaged + damaged >= 0,
+        inv.inspection_hold + hold >= 0,
+        inv.on_hand + on_hand >= inv.reserved + reserved + inv.damaged + damaged + inv.inspection_hold + hold,
+    ).values(**values, updated_at=utcnow()).execution_options(synchronize_session=False))
+    if not result.rowcount:
+        raise ValueError("可用库存不足，或锁定、待检数量不足")
+    db.refresh(balance)
+    if destination:
+        # 国内仓发运只验证发出仓权限，不向发货人返回目的仓余额。
+        target = _get_or_create_balance(db, sku_id, destination)
+        inbound = {"inbound": inv.inbound - on_hand, "updated_at": utcnow()}
+        if eta:
+            inbound["inbound_eta"] = eta
+        db.execute(update(inv).where(inv.id == target.id).values(**inbound))
+        db.refresh(target)
+
+    txn = InventoryTransaction(
+        id=f"itxn-{uuid.uuid4().hex}", txn_no=f"ITXN-{uuid.uuid4().hex[:16].upper()}",
+        sku_id=sku_id, warehouse_id=warehouse_id, txn_type=operation, qty_delta=on_hand,
+        ref_type=ref_type, ref_id=ref_id, request_key=request_key, request_fingerprint=fingerprint,
+        operator_id=user.user_id, note=note or operation,
+    )
+    db.add(txn)
+    write_audit_log(db, user_id=user.user_id, action=f"inventory.{operation}",
+                    resource_type="inventory_transaction", resource_id=txn.txn_no, detail=detail)
+    db.flush()
+    return txn, balance, False
+
+
+def _positive(qty: int):
+    if type(qty) is not int or qty <= 0:
+        raise ValueError("数量必须为正整数")
+
+
+def reserve_stock(db: Session, *, user: UserContext, sku_id: str, warehouse_id: str, qty: int,
+                  ref_type: str, ref_id: str, request_key: str, note: str = ""):
+    _positive(qty)
+    return _post_change(db, user=user, sku_id=sku_id, warehouse_id=warehouse_id, reserved=qty,
+                        operation="reserve_stock", ref_type=ref_type, ref_id=ref_id,
+                        request_key=request_key, note=note)
+
+
+def release_reserved_stock(db: Session, *, user: UserContext, sku_id: str, warehouse_id: str, qty: int,
+                           ref_type: str, ref_id: str, request_key: str, note: str = ""):
+    _positive(qty)
+    return _post_change(db, user=user, sku_id=sku_id, warehouse_id=warehouse_id, reserved=-qty,
+                        operation="release_reserved_stock", ref_type=ref_type, ref_id=ref_id,
+                        request_key=request_key, note=note)
+
+
+def ship_fba_transfer(db: Session, *, user: UserContext, sku_id: str, from_warehouse_id: str,
+                      to_warehouse_id: str, qty: int, ref_id: str, request_key: str,
+                      eta: date | None = None, note: str = ""):
+    _positive(qty)
+    if not to_warehouse_id:
+        raise ValueError("必须指定目的仓")
+    return _post_change(db, user=user, sku_id=sku_id, warehouse_id=from_warehouse_id,
+                        destination=to_warehouse_id, eta=eta, on_hand=-qty, reserved=-qty,
+                        operation="ship_fba_transfer", ref_type="fba_transfer", ref_id=ref_id,
+                        request_key=request_key, note=note)
+
+
+def receive_fba_transfer(db: Session, *, user: UserContext, sku_id: str, to_warehouse_id: str,
+                         qty: int, ref_id: str, request_key: str, note: str = ""):
+    _positive(qty)
+    return _post_change(db, user=user, sku_id=sku_id, warehouse_id=to_warehouse_id, on_hand=qty,
+                        operation="receive_fba_transfer", ref_type="fba_transfer", ref_id=ref_id,
+                        request_key=request_key, note=note)
+
+
+def release_inspection_hold(db: Session, *, user: UserContext, sku_id: str, warehouse_id: str,
+                            to_sellable_qty: int, to_damaged_qty: int, ref_type: str,
+                            ref_id: str, request_key: str, note: str = ""):
+    if any(type(q) is not int or q < 0 for q in (to_sellable_qty, to_damaged_qty)):
+        raise ValueError("复检数量必须是非负整数")
+    return _post_change(db, user=user, sku_id=sku_id, warehouse_id=warehouse_id,
+                        hold=-(to_sellable_qty + to_damaged_qty), damaged=to_damaged_qty,
+                        operation="release_inspection_hold", ref_type=ref_type, ref_id=ref_id,
+                        request_key=request_key, note=note)
+
+
+def post_stocktake_adjustment(db: Session, *, user: UserContext, sku_id: str, warehouse_id: str,
+                              variance_qty: int, ref_id: str, request_key: str, note: str = ""):
+    return _post_change(db, user=user, sku_id=sku_id, warehouse_id=warehouse_id, on_hand=variance_qty,
+                        operation="post_stocktake_adjustment", ref_type="stocktake", ref_id=ref_id,
+                        request_key=request_key, note=note)

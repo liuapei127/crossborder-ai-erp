@@ -11,6 +11,7 @@ from __future__ import annotations
 - GET  /api/ai/registry                 : 查看已注册的 12 个 Agent 与白名单 Tool Registry
 """
 
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
@@ -20,10 +21,11 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, scoped_session
 
 from app.ai.agents import register_all_agents_and_tools
 from app.ai.graphs import register_all_graphs
+from app.ai.graphs.copilot_graph import sku_in_scope
 from app.ai.graphs.replenishment_graph import resume_replenishment_graph
 from app.ai.rag.hybrid_rag import hybrid_rag
 from app.ai.registry import agent_registry, tool_registry
@@ -93,6 +95,10 @@ def _record_trace(
         status="success" if response.success else "denied_or_failed",
     )
     db.add(record)
+    if not response.success and response.model_used == "rbac-policy-guard":
+        write_audit_log(db, user_id=user.user_id, action="ai.permission_denied", result="denied",
+                        resource_type="ai_scenario", resource_id=scenario, trace_id=trace_id,
+                        detail=response.summary)
     db.commit()
     return trace_id
 
@@ -133,8 +139,35 @@ def run_ai_scenario(
         params.update(extra)
 
     try:
-        resp: AIScenarioResponse = agent.handler(db=db, user=user, params=params)
+        if params.get("store_id"):
+            user.require_store_access(params["store_id"])
+        if params.get("warehouse_id"):
+            user.require_warehouse_access(params["warehouse_id"])
+        if scenario_key == "ad_diagnosis":
+            user.require_module_access("ads")
+        if scenario_key != "global_copilot":
+            if not user.can_view_cost and scenario_key in {"smart_replenishment", "profit_attribution", "morning_brief"}:
+                raise PermissionError("无成本查看权")
+            if not user.can_view_money and scenario_key not in {"inventory_health", "logistics_eta_risk", "return_insights"}:
+                raise PermissionError("当前岗位无金额查看权")
+            code = params.get("sku_code")
+            if not code and scenario_key in {"product_enrichment", "listing_optimization"}:
+                code = "SKU-A100"
+            if code and not sku_in_scope(db, user, code):
+                raise PermissionError("该 SKU 不在授权店铺范围")
+        if scenario_key == "morning_brief":
+            # 并行图的三个只读分支不可共用请求 Session 的连接及 ORM 身份映射。
+            bind = db.get_bind()
+            with ExitStack() as sessions:
+                readers = scoped_session(lambda: sessions.enter_context(Session(bind)))
+                resp = agent.handler(db=readers, user=user, params=params)
+        else:
+            resp = agent.handler(db=db, user=user, params=params)
     except PermissionError as exc:
+        db.rollback()
+        write_audit_log(db, user_id=user.user_id, action="ai.permission_denied", result="denied",
+                        resource_type="ai_scenario", resource_id=scenario_key, detail=str(exc))
+        db.commit()
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -168,6 +201,15 @@ def search_knowledge(
     return {"demo": True, "query": q, **result}
 
 
+def _draft_visible(db, user, draft):
+    payload = json.loads(draft.payload_json)
+    if draft.action_type == "create_purchase_order" and not user.can_view_cost:
+        return False
+    return ((not payload.get("warehouse_id") or user.can_access_warehouse(payload["warehouse_id"]))
+            and (not payload.get("store_id") or user.can_access_store(payload["store_id"]))
+            and (not payload.get("sku_code") or sku_in_scope(db, user, payload["sku_code"])))
+
+
 @router.get("/drafts")
 def list_ai_drafts(
     status: str | None = Query(default=None),
@@ -196,7 +238,7 @@ def list_ai_drafts(
                 "expires_at": d.expires_at.isoformat(),
                 "created_at": d.created_at.isoformat(),
             }
-            for d in rows
+            for d in rows if _draft_visible(db, _user, d)
         ],
     }
 
@@ -210,19 +252,22 @@ def approve_or_reject_draft(
 ):
     """
     人工审批 AI 草稿：
-    1. 校验审批角色（仅 admin / buyer 可审批采购草稿）
+    1. 校验审批角色（admin / approver 终审，兼容 buyer 审批采购草稿）
     2. 校验草稿状态与有效期，防止重复执行
     3. 恢复 LangGraph HITL `interrupt()` 线程 (`Command(resume=...)`)
     4. 若批准，则经确定性采购接口创建正式 PO 并写审计日志
     """
     try:
-        user.require_roles(["admin", "buyer"])
+        user.require_roles(["admin", "buyer", "approver"])
+        user.require_action("purchase" if user.role == "buyer" else "final")
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     draft = db.get(AIActionDraft, draft_id)
     if not draft:
         raise HTTPException(status_code=404, detail=f"草稿不存在: {draft_id}")
+    if (user.role == "buyer" and draft.action_type != "create_purchase_order") or not _draft_visible(db, user, draft):
+        raise HTTPException(403, "无权审批此草稿")
     if draft.status != "pending_approval":
         raise HTTPException(status_code=400, detail=f"草稿当前状态为 {draft.status}，不可重复审批")
 
@@ -330,7 +375,10 @@ def list_ai_traces(
     db: Session = Depends(get_db),
     _user: UserContext = Depends(get_current_user),
 ):
-    rows = db.execute(select(AIAnalysis).order_by(desc(AIAnalysis.created_at)).limit(limit)).scalars().all()
+    stmt = select(AIAnalysis).order_by(desc(AIAnalysis.created_at)).limit(limit)
+    if _user.role != "admin":
+        stmt = stmt.where(AIAnalysis.user_id == _user.user_id)
+    rows = db.scalars(stmt).all()
     return {
         "demo": True,
         "items": [

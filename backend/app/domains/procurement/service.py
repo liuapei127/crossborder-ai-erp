@@ -6,14 +6,15 @@ import json
 import math
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.audit import write_audit_log
 from app.core.security import UserContext
 from app.domains.inventory.service import post_inbound
+from app.domains.system.router import create_handoff_todo
 from app.models.entities import (
-    AIActionDraft, AuditLog, InventoryBalance, InventoryTransaction, PurchaseOrder,
+    AIActionDraft, AuditLog, HandoffTodo, InventoryBalance, InventoryTransaction, PurchaseOrder,
     PurchaseOrderItem, PurchaseReceipt, PurchaseReceiptItem, ReplenishmentRecommendation,
     SKU, SalesOrder, SalesOrderItem, Supplier, Warehouse, utcnow,
 )
@@ -299,7 +300,8 @@ def dismiss_replenishment_recommendation(db, user, rec_id, reason):
 
 
 def _po(db, user, po_id):
-    po = db.get(PurchaseOrder, po_id)
+    # 交接箱按业务单号跳转，原有主键路径仍可用。
+    po = db.get(PurchaseOrder, po_id) or db.scalar(select(PurchaseOrder).where(PurchaseOrder.po_no == po_id))
     if not po:
         raise ValueError(f"采购单不存在: {po_id}")
     user.require_warehouse_access(po.warehouse_id)
@@ -338,13 +340,36 @@ def _make_items(db, items, currency):
     return result
 
 
+def _handoff_po(db, user, po, note=""):
+    # 流转后收起上一步的待审批或驳回任务，保留历史及独立的质检异常。
+    db.execute(update(HandoffTodo).where(
+        HandoffTodo.ref_type == "purchase_order", HandoffTodo.ref_id == po.po_no,
+        HandoffTodo.todo_type.in_(("approval", "rejected", "receiving")), HandoffTodo.status == "open",
+    ).values(status="done", is_read=True, resolved_at=utcnow()))
+    routes = {
+        "submitted": ("approver", "dashboard", "approval", "采购单待终审"),
+        "rejected": ("buyer", "procurement", "rejected", "采购单已驳回，请修改后重提"),
+        "approved": ("warehouse", "inventory", "receiving", "采购单已批准，待收货质检"),
+    }
+    if po.status in routes:
+        role, module, kind, title = routes[po.status]
+        create_handoff_todo(db, target_role=role, target_module=module, todo_type=kind,
+                            source_role=user.role, source_user_id=user.user_id,
+                            ref_type="purchase_order", ref_id=po.po_no, warehouse_id=po.warehouse_id,
+                            title=f"{po.po_no} {title}", detail=note or "")
+
+
 def create_purchase_order(db: Session, *, user: UserContext, supplier_id: str, warehouse_id: str,
         sku_id: str | None = None, ordered_qty: int | None = None, unit_cost: Decimal | None = None,
         items: list[dict] | None = None, currency: str = "USD", status: str = "draft",
         auto_submit: bool = False, source_draft_id: str | None = None,
         source_recommendation_id: str | None = None, note: str | None = None,
         expected_date: date | None = None) -> PurchaseOrder:
-    user.require_roles(["admin", "buyer"])
+    if source_draft_id and status == "approved":
+        user.require_roles(["admin", "buyer", "approver"])
+    else:
+        user.require_roles(["admin", "buyer"])
+    user.require_action("final" if user.role == "approver" else "purchase")
     supplier = _validate_master(db, user, supplier_id, warehouse_id)
     if status not in ("draft", "submitted", "approved"):
         raise ValueError("新建 PO 状态必须为 draft、submitted 或 approved")
@@ -365,6 +390,8 @@ def create_purchase_order(db: Session, *, user: UserContext, supplier_id: str, w
         approved_by=user.user_id if final_status == "approved" else None,
         approved_at=utcnow() if final_status == "approved" else None, created_by=user.user_id, items=po_items)
     db.add(po)
+    if final_status in ("submitted", "approved"):
+        _handoff_po(db, user, po, note)
     if rec:
         rec.status, rec.linked_po_id = "converted_to_po", po.id
         rec.updated_at = utcnow()
@@ -377,6 +404,7 @@ def create_purchase_order(db: Session, *, user: UserContext, supplier_id: str, w
 
 def update_purchase_order(db, user, po_id, **changes):
     user.require_roles(["admin", "buyer"])
+    user.require_action("purchase")
     po = _po(db, user, po_id)
     if po.status not in ("draft", "rejected"):
         raise ValueError("仅 draft / rejected 采购单允许编辑")
@@ -397,6 +425,7 @@ def update_purchase_order(db, user, po_id, **changes):
 
 def _transition(db, user, po_id, allowed, target, roles, note, require_reason=False):
     user.require_roles(roles)
+    user.require_action("final" if target in ("approved", "rejected") else "purchase")
     po = _po(db, user, po_id)
     if po.status not in allowed:
         raise ValueError(f"采购单状态 {po.status} 不允许流转至 {target}")
@@ -407,6 +436,7 @@ def _transition(db, user, po_id, allowed, target, roles, note, require_reason=Fa
         po.approved_by, po.approved_at = user.user_id, utcnow()
     if target == "closed":
         po.closed_reason = note.strip()
+    _handoff_po(db, user, po, note)
     _audit(db, user, f"po_{target}", "purchase_order", po.po_no, {"from": before, "to": target, "note": note})
     db.flush()
     return po
@@ -417,11 +447,11 @@ def submit_purchase_order(db, user, po_id, note=""):
 
 
 def approve_purchase_order(db, user, po_id, note=""):
-    return _transition(db, user, po_id, ("submitted",), "approved", ["admin"], note)
+    return _transition(db, user, po_id, ("submitted",), "approved", ["admin", "approver"], note)
 
 
 def reject_purchase_order(db, user, po_id, reason):
-    return _transition(db, user, po_id, ("submitted",), "rejected", ["admin"], reason, True)
+    return _transition(db, user, po_id, ("submitted",), "rejected", ["admin", "approver"], reason, True)
 
 
 def cancel_purchase_order(db, user, po_id, reason):
@@ -489,6 +519,7 @@ def receive_purchase_order(db: Session, *, user: UserContext, po_id: str, po_ite
         request_key: str, received_qty: int | None = None, qc_status: str | None = None,
         passed_qty: int = 0, damaged_qty: int = 0, hold_qty: int = 0, note: str = "") -> dict:
     user.require_roles(["admin", "buyer", "warehouse"])
+    user.require_action("purchase" if user.role == "buyer" else "stock")
     po = _po(db, user, po_id)
     if len(request_key.strip()) < 4:
         raise ValueError("request_key 至少 4 个字符")
@@ -541,6 +572,17 @@ def receive_purchase_order(db: Session, *, user: UserContext, po_id: str, po_ite
         hold_qty=buckets["hold"], qc_status=active[0] if len(active) == 1 else "split",
         inventory_txn_nos=json.dumps(txn_nos))
     db.add(receipt_item)
+    if po.status == "received":
+        db.execute(update(HandoffTodo).where(
+            HandoffTodo.ref_type == "purchase_order", HandoffTodo.ref_id == po.po_no,
+            HandoffTodo.todo_type == "receiving", HandoffTodo.status == "open",
+        ).values(status="done", is_read=True, resolved_at=utcnow()))
+    if buckets["damaged"]:
+        create_handoff_todo(db, target_role="buyer", target_module="procurement", todo_type="qc_defect",
+                            source_role=user.role, source_user_id=user.user_id,
+                            ref_type="purchase_order", ref_id=po.po_no, warehouse_id=po.warehouse_id,
+                            title=f"{po.po_no} 质检次品待跟进",
+                            detail=f"{receipt.receipt_no} {item.sku_id} 次品 {buckets['damaged']} 件。{note}")
     _audit(db, user, "receive_po", "purchase_order", po.po_no,
         dict(receipt_no=receipt.receipt_no, po_item_id=item.id, buckets=buckets, inventory_txn_nos=txn_nos, note=note))
     db.flush()

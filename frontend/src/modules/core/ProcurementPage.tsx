@@ -22,12 +22,12 @@ function queryFor(params: ScanParams) {
   return query;
 }
 
-export function ProcurementPage({ userVersion }: { userVersion: number }) {
+export function ProcurementPage({ userVersion, highlightRef }: { userVersion: number; highlightRef?: string | null }) {
   // A new identity gets a fresh workspace: forms, cached data, traces and permissions reset together.
-  return <ProcurementWorkspace key={userVersion} />;
+  return <ProcurementWorkspace key={userVersion} highlightRef={highlightRef} />;
 }
 
-function ProcurementWorkspace() {
+function ProcurementWorkspace({ highlightRef }: { highlightRef?: string | null }) {
   const [tab, setTab] = useState(0);
   const [params, setParams] = useState<ScanParams>(initialParams), [applied, setApplied] = useState<ScanParams>(initialParams);
   const [meta, setMeta] = useState<ProcurementMeta>(emptyMeta), [scan, setScan] = useState<ReplenishmentScanResp | null>(null);
@@ -61,7 +61,7 @@ function ProcurementWorkspace() {
     if (r.status === "fulfilled") setRecommendations(r.value.items);
     if (p.status === "fulfilled") setOrders(p.value.items);
     if (d.status === "fulfilled") {
-      setDrafts(d.value.items);
+      setDrafts(d.value.items.filter(item => item.action_type === "create_purchase_order"));
       setAiResult(previous => {
         const stored = d.value.items.find(item => item.id === previous?.draft_ref?.draft_id);
         return previous?.draft_ref && stored && stored.status !== previous.draft_ref.status
@@ -129,10 +129,10 @@ function ProcurementWorkspace() {
     {error && <ErrorBox>{error}</ErrorBox>}
     {notice && <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-800"><span className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 shrink-0" />{notice.text}</span>{notice.poId && <Button variant="ghost" size="sm" onClick={() => setTraceId(notice.poId!)}>查看采购单追溯 →</Button>}</div>}
     {loading && <div aria-live="polite" className="text-xs text-slate-400">正在刷新当前账号可见数据与操作权限…</div>}
-    {tab === 0 && <ReplenishmentTab meta={meta} scan={scan} recommendations={recommendations} params={params} setParams={setParams} loading={loading || busy} canManage={canManage} canGenerate={canGenerate} aiBusy={aiBusy}
+    {tab === 0 && <ReplenishmentTab meta={meta} scan={scan} recommendations={recommendations} params={params} setParams={setParams} loading={loading || busy} canManage={canManage} canGenerate={canGenerate} aiBusy={aiBusy} highlightSku={highlightRef}
       onRefresh={() => setApplied({ ...params })} onGenerate={generate} onAI={runAI} onManual={(plan, rec) => setEditor({ plan, recommendationId: rec?.id })}
       onDismiss={rec => setReason({ title: `忽略补货建议 · ${rec.rec_no}`, path: `/api/procurement/replenishment/recommendations/${rec.id}/dismiss`, description: "忽略后补货单将归档，保留当时的计算依据和处理原因。" })} onOpenPO={setTraceId} />}
-    {tab === 1 && <PurchaseOrdersTab orders={orders} canManage={canManage} canApprove={role === "admin"} canReceive={canReceive} busy={busy || loading}
+    {tab === 1 && <PurchaseOrdersTab orders={orders} canManage={canManage} canApprove={["admin", "approver"].includes(role)} canReceive={canReceive} busy={busy || loading}
       onNew={() => setEditor({})} onEdit={po => setEditor({ po })} onOpen={setTraceId} onReceive={setReceipt} onTransition={transition} onReason={poReason} />}
     {tab === 2 && <DraftsTab drafts={drafts} meta={meta} orders={orders} canApprove={canManage} aiBusy={aiBusy} onExecuted={onExecuted} onOpenPO={setTraceId} onSupplier={() => runAI()} />}
     {(tab === 0 || tab === 2) && <div id="procurement-ai" className="scroll-mt-4"><AIPanel title="采购 AI 决策与审批" result={aiResult} loading={aiBusy} error={aiError} procurementMeta={meta} canApprove={canManage} onDraftExecuted={onExecuted} /></div>}

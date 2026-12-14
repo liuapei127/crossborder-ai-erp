@@ -1,7 +1,42 @@
 @import "tailwindcss";
 
+:root {
+  --erp-canvas: #f6f7fb;
+  --erp-surface: #ffffff;
+  --erp-border: #e7e9f1;
+  --erp-ink: #171826;
+  --erp-body: #4a4d63;
+  --erp-muted: #64748b;
+  --erp-primary: #4f46e5;
+  --erp-ai-surface: #f5f3ff;
+}
+
 @layer base {
+  html {
+    background-color: var(--erp-canvas);
+    color: var(--erp-ink);
+    -webkit-font-smoothing: antialiased;
+  }
+
   body {
-    font-family: Inter, "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    font-family: Inter, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    background-color: var(--erp-canvas);
+    color: var(--erp-body);
+    overflow-x: hidden;
+  }
+
+  table {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
   }
 }

@@ -1,10 +1,143 @@
+export type NavModuleKey =
+  | "dashboard"
+  | "catalog"
+  | "procurement"
+  | "sales"
+  | "inventory"
+  | "logistics"
+  | "ads"
+  | "finance"
+  | "rma"
+  | "ai_workbench"
+  | "system";
+
 export interface DemoUser {
   id: string;
+  user_id?: string;
+  username: string;
+  display_name: string;
+  job_title?: string;
+  role: string;
+  status?: "active" | "disabled";
+  home_module?: NavModuleKey;
+  allowed_store_ids: string;
+  allowed_warehouse_ids: string;
+  allowed_modules?: string[];
+  allowed_actions?: string[];
+  sop_hint?: string;
+  can_view_cost?: boolean;
+  can_view_money?: boolean;
+}
+
+export interface UserProfile {
+  demo: boolean;
+  user_id: string;
   username: string;
   display_name: string;
   role: string;
-  allowed_store_ids: string;
-  allowed_warehouse_ids: string;
+  job_title: string;
+  home_module: NavModuleKey;
+  allowed_store_ids: string[];
+  allowed_warehouse_ids: string[];
+  allowed_modules: NavModuleKey[];
+  allowed_actions: string[];
+  sop_hint: string;
+  can_view_cost: boolean;
+  can_view_money: boolean;
+  unread_todo_count: number;
+}
+
+export interface HandoffTodoItem {
+  id: string;
+  target_role: string | null;
+  target_user_id: string | null;
+  source_role: string;
+  source_user_id: string | null;
+  title: string;
+  detail: string;
+  todo_type: string;
+  target_module: NavModuleKey;
+  target_tab: string | null;
+  ref_type: string;
+  ref_id: string;
+  store_id: string | null;
+  warehouse_id: string | null;
+  status: "open" | "done";
+  is_read: boolean;
+  created_at: string;
+  resolved_at: string | null;
+}
+
+export interface RolePermissionItem {
+  role: string;
+  title: string;
+  home_module: NavModuleKey;
+  allowed_modules: string[];
+  allowed_actions: string[];
+  sop_hint: string;
+  updated_at: string;
+}
+
+export interface AuditLogItem {
+  id: string;
+  user_id: string;
+  actor_name: string;
+  actor_role: string | null;
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  result: string;
+  trace_id: string | null;
+  detail: string | null;
+  created_at: string;
+}
+
+export interface DeepLinkTarget {
+  module: NavModuleKey;
+  tab?: string | null;
+  refId?: string | null;
+  nonce: number;
+}
+
+export function fmtMoney(val: number | null | undefined, currency = "USD"): string {
+  if (val === null || val === undefined || !Number.isFinite(Number(val))) return "—";
+  return `${currency} ${Number(val).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+export function fmtNum(val: number | null | undefined, digits = 0): string {
+  if (val === null || val === undefined || !Number.isFinite(Number(val))) return "—";
+  return Number(val).toLocaleString("zh-CN", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+export function fmtPct(val: number | null | undefined, digits = 1): string {
+  if (val === null || val === undefined || !Number.isFinite(Number(val))) return "—";
+  return `${Number(val).toFixed(digits)}%`;
+}
+
+export function safeText(val: unknown, fallback = "—"): string {
+  if (val === null || val === undefined || val === "") return fallback;
+  if (typeof val === "number") return Number.isFinite(val) ? String(val) : fallback;
+  if (typeof val === "object") return JSON.stringify(val);
+  return String(val);
+}
+
+export function exportCsv(filename: string, headers: string[], rows: (string | number | null | undefined)[][]) {
+  const escape = (cell: string | number | null | undefined) => {
+    if (cell === null || cell === undefined) return "";
+    if (typeof cell === "number" && !Number.isFinite(cell)) return "";
+    const str = String(cell).replace(/"/g, '""');
+    return /[",\n\r]/.test(str) ? `"${str}"` : str;
+  };
+  const csv = "\uFEFF" + [headers.map(escape).join(","), ...rows.map((r) => r.map(escape).join(","))].join("\r\n");
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
 }
 
 export interface EvidenceItem {

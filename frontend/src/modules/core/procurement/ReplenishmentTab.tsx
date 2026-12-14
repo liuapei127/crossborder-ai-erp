@@ -1,6 +1,7 @@
 import { Fragment, useState } from "react";
 import { ChevronDown, FilePlus2, RefreshCw, ScanLine } from "lucide-react";
 import { Badge, Button, Card, CardContent, CardHeader } from "@/components/ui/primitives";
+import { HorizontalCompareChart } from "@/components/ui/charts";
 import type { ProcurementMeta, ReplenishmentPlanItem, ReplenishmentRecommendationItem, ReplenishmentScanResp } from "@/lib/api";
 import { Empty, inputClass, money, recLabels } from "./ui";
 
@@ -9,9 +10,10 @@ const tdClass = "break-words px-3 py-3 align-top text-xs leading-5 text-slate-70
 
 export interface ScanParams { target_cover_days: number; sales_window_days: number; warehouse_id: string; transit_days: number }
 export function ReplenishmentTab({ meta, scan, recommendations, params, setParams, loading, canManage, canGenerate,
-  aiBusy, onRefresh, onGenerate, onAI, onManual, onDismiss, onOpenPO }: {
+  aiBusy, highlightSku, onRefresh, onGenerate, onAI, onManual, onDismiss, onOpenPO }: {
   meta: ProcurementMeta; scan: ReplenishmentScanResp | null; recommendations: ReplenishmentRecommendationItem[];
   params: ScanParams; setParams: (p: ScanParams) => void; loading: boolean; canManage: boolean; canGenerate: boolean; aiBusy: boolean;
+  highlightSku?: string | null;
   onRefresh: () => void; onGenerate: () => void;
   onAI: (p: ReplenishmentPlanItem, rec?: ReplenishmentRecommendationItem) => void;
   onManual: (p: ReplenishmentPlanItem, rec?: ReplenishmentRecommendationItem) => void;
@@ -44,9 +46,42 @@ export function ReplenishmentTab({ meta, scan, recommendations, params, setParam
       <Card><CardContent className="py-4"><div className="text-xs text-slate-500">已下单待到货</div><div className="mt-2 text-3xl font-semibold tabular-nums text-indigo-700">{summary?.total_open_po_qty ?? "—"}<span className="ml-2 text-xs font-normal text-slate-400">件</span></div><p className="mt-2 text-[11px] text-slate-500">Open PO 剩余未收量 · 已从缺口扣减防重买</p></CardContent></Card>
       <Card><CardContent className="py-4"><div className="text-xs text-slate-500">预估采购金额 · 分币种</div><div className="mt-2 space-y-1 text-lg font-semibold tabular-nums text-slate-900">{summary ? Object.entries(summary.estimated_amount_by_currency).map(([c, a]) => <div key={c}>{money(a, c)}</div>) : "—"}</div><p className="mt-2 text-[11px] text-slate-500">各币种独立核算，不作跨币种合计</p></CardContent></Card>
     </div>
+    {scan && scan.items.length > 0 && (
+      <Card>
+        <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-sm font-semibold text-slate-900">SKU 可售覆盖天数 vs 工厂采购交期预警对比图</div>
+            <div className="text-xs text-slate-500">当海外可售天数低于工厂交期（或总提前期）时触发断货红灯缺口</div>
+          </div>
+          <Badge tone="rose">红条 = 可售不足交期</Badge>
+        </CardHeader>
+        <CardContent>
+          <HorizontalCompareChart
+            primaryLegend="当前海外/总可售天数"
+            secondaryLegend="工厂标准交期 (lead_time_days)"
+            rows={scan.items.map((item) => {
+              const cover = item.has_overseas_scope && item.overseas_cover_days !== null && item.overseas_cover_days < 999
+                ? item.overseas_cover_days
+                : item.cover_days < 999 ? item.cover_days : 45;
+              const isDanger = cover < item.lead_time_days;
+              return {
+                id: item.sku_id,
+                label: item.sku_code,
+                subLabel: item.sku_title,
+                primary: Number(cover.toFixed(1)),
+                secondary: item.lead_time_days,
+                unit: " 天",
+                status: isDanger ? "danger" : cover < item.total_lead_time_days ? "warn" : "ok",
+                note: isDanger ? `缺口 ${(item.lead_time_days - cover).toFixed(1)} 天 · 建议补 ${item.recommended_qty} 件` : undefined,
+              };
+            })}
+          />
+        </CardContent>
+      </Card>
+    )}
     <Card><CardHeader className="flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2"><ScanLine className="h-4 w-4 text-indigo-600" /><h2 className="text-sm font-semibold">实时补货试算</h2><Badge>{scan?.items.length || 0} SKU</Badge></div><span className="text-[11px] text-slate-400">现有库存、在途和已下单数量，均会从采购缺口扣减</span></CardHeader>
       <CardContent className="overflow-x-auto p-0"><table data-procurement-table="replenishment" className="w-full min-w-[840px] table-fixed text-left"><colgroup>{[6, 13, 8, 12, 13, 21, 12, 15].map((width, index) => <col key={index} style={{ width: `${width}%` }} />)}</colgroup><thead className="bg-slate-50"><tr>{["优先级", "SKU / 币种", "日均销量", "可用库存", "在途 / 已下单待到货", "可售天数 / 断货日", "建议采购 / 金额", "操作"].map(t => <th className={thClass} key={t} title={t === "在途 / 已下单待到货" ? "头程有效在途 + 已提交/已审批未收完的采购单（Open PO）" : undefined}>{t}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">
-        {scan?.items.map(p => <Fragment key={p.sku_id}><tr className="transition hover:bg-slate-50/70"><td className={tdClass}><Badge tone={p.priority === "P0" ? "rose" : p.priority === "P1" ? "amber" : "slate"}>{p.priority}</Badge></td>
+        {scan?.items.map(p => <Fragment key={p.sku_id}><tr className={`transition hover:bg-slate-50/70 ${highlightSku && p.sku_code.includes(highlightSku) ? "border-l-[3px] border-l-indigo-600 bg-indigo-50/60" : ""}`}><td className={tdClass}><Badge tone={p.priority === "P0" ? "rose" : p.priority === "P1" ? "amber" : "slate"}>{p.priority}</Badge></td>
           <td className={tdClass}><div className="font-semibold text-slate-900">{p.sku_code} <span className="ml-1 text-[10px] font-normal text-slate-400">{p.currency}</span></div><div className="mt-1 text-[11px] text-slate-500">{p.sku_title}</div>{p.slow_moving_alert && <div className="mt-2" title={p.slow_moving_note || ""}><Badge tone="amber" className="max-w-full whitespace-normal px-1.5 text-[10px] leading-4">滞销 · 库龄 {p.max_inventory_age_days} 天</Badge></div>}</td>
           <td className={tdClass}><b className="tabular-nums">{p.daily_sales}</b> 件<div className="mt-1 text-[11px] text-slate-400">{p.sales_window_days} 天窗 · 样本 {p.actual_sample_days} 天</div>{!!p.data_limitations.length && <span className="mt-1 inline-block text-[10px] text-amber-700">⚠ 存在口径提示</span>}</td>
           <td className={tdClass}><button className="flex cursor-pointer items-center gap-1 text-left font-semibold text-indigo-700 hover:underline" aria-expanded={expanded === p.sku_id} onClick={() => setExpanded(expanded === p.sku_id ? null : p.sku_id)}>{p.has_overseas_scope ? `海外可售 ${p.overseas_available} 件` : `国内仓可用 ${p.total_available} 件`}<ChevronDown className={`h-3.5 w-3.5 shrink-0 transition ${expanded === p.sku_id ? "rotate-180" : ""}`} /></button>{p.has_overseas_scope && <span className="mt-1 block text-[11px] text-slate-500">国内中转 {p.domestic_available} 件</span>}<span className="mt-1 block text-[10px] text-slate-400">查看分仓明细</span></td>

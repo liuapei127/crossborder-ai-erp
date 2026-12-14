@@ -1,0 +1,1325 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  CheckCircle2,
+  ClipboardCheck,
+  Lock,
+  PackageCheck,
+  Plus,
+  QrCode,
+  RefreshCw,
+  Send,
+  Sparkles,
+} from "lucide-react";
+import {
+  apiFetch,
+  runAIScenario,
+  type AIScenarioResponse,
+  type DeepLinkTarget,
+  type UserProfile,
+} from "@/lib/api";
+import {
+  AccessibleModal,
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardHeader,
+  CopyCode,
+  CsvExportButton,
+  KpiCard,
+  ScopePopover,
+  SubTabs,
+  erpInputClass,
+  erpSelectClass,
+} from "@/components/ui/primitives";
+import { HorizontalCompareChart } from "@/components/ui/charts";
+import { AIPanel } from "@/components/ai/AIPanel";
+
+type InvTab = "balances" | "age" | "qc" | "transfers" | "stocktakes" | "txns" | "warehouses";
+
+export function InventoryWorkspace({
+  userVersion,
+  profile,
+  deepLink,
+}: {
+  userVersion: number;
+  profile?: UserProfile | null;
+  deepLink?: DeepLinkTarget | null;
+}) {
+  const canStock = !profile || profile.role === "admin" || profile.allowed_actions.includes("stock");
+  const canPlan =
+    !profile ||
+    profile.role === "admin" ||
+    profile.allowed_actions.includes("stock") ||
+    profile.allowed_actions.includes("purchase");
+
+  const [tab, setTab] = useState<InvTab>("balances");
+  const [balances, setBalances] = useState<any[]>([]);
+  const [ageRows, setAgeRows] = useState<any[]>([]);
+  const [qcData, setQcData] = useState<{ pending_pos: any[]; pending_returns: any[]; holds: any[] }>({
+    pending_pos: [],
+    pending_returns: [],
+    holds: [],
+  });
+  const [plans, setPlans] = useState<any[]>([]);
+  const [stocktakes, setStocktakes] = useState<any[]>([]);
+  const [txns, setTxns] = useState<any[]>([]);
+  const [warehouses, setWarehouses] = useState<any[]>([]);
+
+  const [aiResult, setAiResult] = useState<AIScenarioResponse | null>(null);
+  const [loadingAi, setLoadingAi] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  const [qcReturnModal, setQcReturnModal] = useState<any | null>(null);
+  const [qcForm, setQcForm] = useState({ sellable_qty: "1", damaged_qty: "0", hold_qty: "0", request_key: "", note: "" });
+
+  const [holdModal, setHoldModal] = useState<any | null>(null);
+  const [holdForm, setHoldForm] = useState({ to_sellable_qty: "1", to_damaged_qty: "0", request_key: "", note: "复检合格转良品" });
+
+  const [poReceiveModal, setPoReceiveModal] = useState<any | null>(null);
+  const [poRecForm, setPoRecForm] = useState({ po_item_id: "", passed_qty: "10", damaged_qty: "0", hold_qty: "0", request_key: "" });
+
+  const [scanOpen, setScanOpen] = useState(false);
+  const [scanForm, setScanForm] = useState({ sku_id: "sku-a100", warehouse_id: "wh-sz-cn", qty: "1", request_key: "" });
+
+  const [newPlanOpen, setNewPlanOpen] = useState(false);
+  const [planForm, setPlanForm] = useState({
+    from_warehouse_id: "wh-sz-cn",
+    to_warehouse_id: "wh-fba-us",
+    store_id: "store-amz-us",
+    sku_id: "sku-a100",
+    planned_qty: "10",
+    carrier: "Matson-Sea-Demo",
+    channel_code: "SEA-US",
+    planned_eta: "2026-12-28",
+  });
+
+  const [receivePlanModal, setReceivePlanModal] = useState<any | null>(null);
+  const [planRecForm, setPlanRecForm] = useState({ sku_id: "", receive_qty: "5", request_key: "" });
+
+  const [countingSnap, setCountingSnap] = useState<any | null>(null);
+  const [countValues, setCountValues] = useState<Record<string, string>>({});
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setErr(null);
+    try {
+      const [bRes, aRes, qRes, pRes, sRes, tRes, wRes] = await Promise.all([
+        apiFetch<{ items: any[] }>("/api/inventory/balances"),
+        apiFetch<{ items: any[] }>("/api/inventory/age-analysis"),
+        apiFetch<{ pending_pos: any[]; pending_returns: any[]; holds: any[] }>("/api/inventory/qc-workbench"),
+        apiFetch<{ items: any[] }>("/api/inventory/fba-plans"),
+        apiFetch<{ items: any[] }>("/api/inventory/stocktakes"),
+        apiFetch<{ items: any[] }>("/api/inventory/transactions?limit=60"),
+        apiFetch<{ items: any[] }>("/api/inventory/warehouses"),
+      ]);
+      setBalances(bRes.items || []);
+      setAgeRows(aRes.items || []);
+      setQcData(qRes);
+      setPlans(pRes.items || []);
+      setStocktakes(sRes.items || []);
+      setTxns(tRes.items || []);
+      setWarehouses(wRes.items || []);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    setAiResult(null);
+    void loadAll();
+  }, [loadAll, userVersion]);
+
+  useEffect(() => {
+    if (!deepLink || deepLink.module !== "inventory") return;
+    if (deepLink.refId?.startsWith("RMA-")) {
+      setTab("qc");
+    } else if (deepLink.refId?.startsWith("TRF-")) {
+      setTab("transfers");
+    }
+  }, [deepLink]);
+
+  async function runInvAgent() {
+    setLoadingAi(true);
+    setErr(null);
+    try {
+      setAiResult(await runAIScenario("inventory_health"));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoadingAi(false);
+    }
+  }
+
+  async function submitReturnQc() {
+    if (!qcReturnModal) return;
+    setErr(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch<any>(`/api/inventory/rma/${qcReturnModal.id}/qc-receive`, {
+        method: "POST",
+        body: JSON.stringify({
+          sellable_qty: Number(qcForm.sellable_qty),
+          damaged_qty: Number(qcForm.damaged_qty),
+          hold_qty: Number(qcForm.hold_qty),
+          request_key: qcForm.request_key.trim(),
+          note: qcForm.note,
+        }),
+      });
+      setQcReturnModal(null);
+      setNotice(
+        res.idempotent_replay
+          ? `退货质检幂等重放命中：返回原流水 ${res.txn_nos.join(", ")}`
+          : `已完成退货质检入库！流水 ${res.txn_nos.join(", ")} · 当前可用 ${res.balance.available} 件`,
+      );
+      await loadAll();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function submitHoldRelease() {
+    if (!holdModal) return;
+    setErr(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch<any>("/api/inventory/hold-release", {
+        method: "POST",
+        body: JSON.stringify({
+          sku_id: holdModal.sku_id,
+          warehouse_id: holdModal.warehouse_id,
+          to_sellable_qty: Number(holdForm.to_sellable_qty),
+          to_damaged_qty: Number(holdForm.to_damaged_qty),
+          request_key: holdForm.request_key.trim(),
+          note: holdForm.note,
+        }),
+      });
+      setHoldModal(null);
+      setNotice(`待检复检完成！流水 ${res.txn_no} · 仓库最新可用库存 ${res.balance.available} 件`);
+      await loadAll();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function submitPoReceive() {
+    if (!poReceiveModal) return;
+    setErr(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch<any>(`/api/procurement/purchase-orders/${poReceiveModal.id}/receive`, {
+        method: "POST",
+        body: JSON.stringify({
+          po_item_id: poRecForm.po_item_id,
+          passed_qty: Number(poRecForm.passed_qty),
+          damaged_qty: Number(poRecForm.damaged_qty),
+          hold_qty: Number(poRecForm.hold_qty),
+          request_key: poRecForm.request_key.trim(),
+          note: "仓库质检收货入库",
+        }),
+      });
+      setPoReceiveModal(null);
+      setNotice(`采购单 ${res.po_no} 收货过账成功（收货单 ${res.receipt_no}），良品 ${res.passed_qty} 件已入可用库存`);
+      await loadAll();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function submitScanOutbound() {
+    setErr(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch<any>("/api/inventory/scan-outbound", {
+        method: "POST",
+        body: JSON.stringify({
+          sku_id: scanForm.sku_id,
+          warehouse_id: scanForm.warehouse_id,
+          qty: Number(scanForm.qty),
+          request_key: scanForm.request_key.trim(),
+          note: "PDA 扫码出库作业",
+        }),
+      });
+      setScanOpen(false);
+      setNotice(`扫码出库完成（流水 ${res.txn.txn_no}），最新可用库存 ${res.balance.available} 件`);
+      await loadAll();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handlePlanAction(planId: string, action: "approve-lock" | "ship" | "cancel") {
+    setErr(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch<any>(`/api/inventory/fba-plans/${planId}/${action}`, { method: "POST" });
+      const labels = {
+        "approve-lock": "已审批并锁定国内仓现货 (reserved)",
+        ship: `已装柜发运出库（头程单号 ${res.shipment_no || "—"}），目的仓在途已同步增加`,
+        cancel: "已取消计划并释放锁库库存",
+      };
+      setNotice(`${res.plan_no} ${labels[action]}`);
+      await loadAll();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handleCreatePlan() {
+    setErr(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch<any>("/api/inventory/fba-plans", {
+        method: "POST",
+        body: JSON.stringify({
+          from_warehouse_id: planForm.from_warehouse_id,
+          to_warehouse_id: planForm.to_warehouse_id,
+          store_id: planForm.store_id,
+          carrier: planForm.carrier,
+          channel_code: planForm.channel_code,
+          planned_eta: planForm.planned_eta || null,
+          items: [{ sku_id: planForm.sku_id, planned_qty: Number(planForm.planned_qty) }],
+        }),
+      });
+      setNewPlanOpen(false);
+      setNotice(`已新建头程调拨草稿 ${res.plan_no}（审批前不锁库）`);
+      await loadAll();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handleReceivePlan() {
+    if (!receivePlanModal) return;
+    setErr(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch<any>(`/api/inventory/fba-plans/${receivePlanModal.id}/receive`, {
+        method: "POST",
+        body: JSON.stringify({
+          sku_id: planRecForm.sku_id,
+          receive_qty: Number(planRecForm.receive_qty),
+          request_key: planRecForm.request_key.trim(),
+        }),
+      });
+      setReceivePlanModal(null);
+      setNotice(
+        res.idempotent_replay
+          ? `目的仓签收幂等重放命中：未重复入库，流水 ${res.txn_no}`
+          : `目的仓签收成功！流水 ${res.txn_no} · 计划状态 ${res.plan_status} · 剩余在途 ${res.item_remaining_qty} 件`,
+      );
+      await loadAll();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handleCreateStocktake() {
+    const whId = warehouses[0]?.id || "wh-sz-cn";
+    setErr(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch<any>("/api/inventory/stocktakes", {
+        method: "POST",
+        body: JSON.stringify({ warehouse_id: whId, note: "仓库周期实物盲盘" }),
+      });
+      setNotice(`已生成独立库存盘点快照 ${res.stocktake_no}`);
+      await loadAll();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handleSubmitCount() {
+    if (!countingSnap) return;
+    setErr(null);
+    setNotice(null);
+    try {
+      const items = countingSnap.items.map((i: any) => ({
+        sku_id: i.sku_id,
+        counted_on_hand: Number(countValues[i.sku_id] ?? i.book_on_hand),
+      }));
+      const res = await apiFetch<any>(`/api/inventory/stocktakes/${countingSnap.id}/count`, {
+        method: "POST",
+        body: JSON.stringify({ items }),
+      });
+      setCountingSnap(null);
+      setNotice(`盘点单 ${res.stocktake_no} 实盘数量已录入，核对差异后可过账调账`);
+      await loadAll();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handlePostStocktake(snapId: string) {
+    setErr(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch<any>(`/api/inventory/stocktakes/${snapId}/post`, { method: "POST" });
+      setNotice(`盘点单 ${res.stocktake_no} 已审批过账，差异已生成正式库存调账流水`);
+      await loadAll();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  const totalAvail = balances.reduce((s, b) => s + Number(b.available || 0), 0);
+  const totalReserved = balances.reduce((s, b) => s + Number(b.reserved || 0), 0);
+  const totalHoldDamaged = balances.reduce((s, b) => s + Number(b.inspection_hold || 0) + Number(b.damaged || 0), 0);
+  const aged90Count = balances.filter((b) => (b.avg_age_days || 0) >= 90).length;
+  const qcPendingTotal = qcData.pending_pos.length + qcData.pending_returns.length + qcData.holds.length;
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-xl font-bold text-[#171826]">库存仓储工作台（7 页签全流程实物治理）</h1>
+            <Badge tone="amber">演示数据</Badge>
+            <ScopePopover title="统一库存五口径与幂等事务规范">
+              <p>1. 全局唯一可用库存公式：`available = on_hand - reserved - damaged - inspection_hold`。</p>
+              <p>2. 严禁直接修改余额表，一切出入库、退货质检、调拨锁库与盘点差异均生成带 `request_key` 的不可删流水。</p>
+              <p>3. 仓库岗位 (`wh_wang`) 严格隔离成本与销售金额，仅展示授权仓 (`SZ-CN`) 纯实物数量。</p>
+            </ScopePopover>
+          </div>
+          <p className="mt-1 text-xs text-[#64748B]">
+            支持收货清点、良品/次品/待检质检隔离、复检放行、扫码出库、FBA 锁库发运及独立快照盘点
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <CsvExportButton
+            filename="inventory_balances.csv"
+            headers={["SKU", "仓库", "现存on_hand", "锁定reserved", "待检hold", "次品damaged", "在途inbound", "可用available", "库龄(天)"]}
+            rows={balances.map((b) => [
+              b.sku_code,
+              b.warehouse_code,
+              b.on_hand,
+              b.reserved,
+              b.inspection_hold,
+              b.damaged,
+              b.inbound,
+              b.available,
+              b.avg_age_days,
+            ])}
+          />
+          {canStock && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setScanForm({
+                  sku_id: balances[0]?.sku_id || "sku-a100",
+                  warehouse_id: warehouses[0]?.id || "wh-sz-cn",
+                  qty: "1",
+                  request_key: `scan-${Date.now().toString().slice(-6)}`,
+                });
+                setScanOpen(true);
+              }}
+            >
+              <QrCode className="h-3.5 w-3.5" />
+              扫码出库
+            </Button>
+          )}
+          <Button size="sm" onClick={() => void runInvAgent()} disabled={loadingAi}>
+            <Sparkles className="h-3.5 w-3.5" />
+            运行 Agent 06 · 库存健康扫描 (P0)
+          </Button>
+        </div>
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <KpiCard label="授权仓总可用库存 (available)" value={`${totalAvail} 件`} sub={`覆盖 ${warehouses.length} 个授权仓库`} badge="五口径实时" badgeTone="indigo" />
+        <KpiCard label="调拨/待发锁定 (reserved)" value={`${totalReserved} 件`} sub="锁库即扣减可用，发运自动释放" badge="锁库保护" badgeTone="sky" />
+        <KpiCard
+          label="待检与次品隔离池"
+          value={`${totalHoldDamaged} 件`}
+          sub={`待作业收货/质检任务：${qcPendingTotal} 项`}
+          badge={qcPendingTotal > 0 ? "待质检作业" : "已清零"}
+          badgeTone={qcPendingTotal > 0 ? "amber" : "emerald"}
+          accent={qcPendingTotal > 0 ? "amber" : "default"}
+          onClick={() => setTab("qc")}
+        />
+        <KpiCard
+          label="90 天+ 滞销高库龄批次"
+          value={`${aged90Count} 项`}
+          sub="建议联动促销清仓避免长期仓储费"
+          badge={aged90Count > 0 ? "高库龄预警" : "周转健康"}
+          badgeTone={aged90Count > 0 ? "rose" : "emerald"}
+        />
+      </div>
+
+      {(aiResult || loadingAi) && (
+        <AIPanel title="Agent 06 · 库存断货与滞销双向健康扫描" result={aiResult} loading={loadingAi} error={null} />
+      )}
+
+      <SubTabs
+        active={tab}
+        onChange={setTab}
+        ariaLabel="库存仓储 7 页签"
+        tabs={[
+          { key: "balances", label: "分仓库存余额", badge: balances.length },
+          { key: "age", label: "批次与库龄" },
+          { key: "qc", label: "出入库与质检", badge: qcPendingTotal || undefined, alert: qcPendingTotal > 0 },
+          { key: "transfers", label: "调拨与发仓", badge: plans.length },
+          { key: "stocktakes", label: "盘点与差异调整", badge: stocktakes.length },
+          { key: "txns", label: "库存事务流水", badge: txns.length },
+          { key: "warehouses", label: "仓库主档", badge: warehouses.length },
+        ]}
+      />
+
+      {err && <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">{err}</div>}
+      {notice && (
+        <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <span>{notice}</span>
+        </div>
+      )}
+
+      {tab === "balances" && (
+        <Card>
+          <CardHeader className="flex items-center justify-between">
+            <span className="text-sm font-semibold text-[#171826]">分仓五口径库存余额表</span>
+            <Button size="sm" variant="outline" onClick={() => void loadAll()} disabled={loading}>
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+              刷新
+            </Button>
+          </CardHeader>
+          <CardContent className="overflow-x-auto p-0">
+            <table className="w-full min-w-[780px] text-left text-xs">
+              <thead className="bg-slate-50 text-[#64748B]">
+                <tr>
+                  <th className="px-4 py-2.5">内部 SKU</th>
+                  <th className="px-4 py-2.5">仓库 / 库存池</th>
+                  <th className="px-4 py-2.5 text-right">现存 on_hand</th>
+                  <th className="px-4 py-2.5 text-right">锁定 reserved</th>
+                  <th className="px-4 py-2.5 text-right">待检 hold</th>
+                  <th className="px-4 py-2.5 text-right">次品 damaged</th>
+                  <th className="px-4 py-2.5 text-right">在途 inbound</th>
+                  <th className="px-4 py-2.5 text-right">可用 available</th>
+                  <th className="px-4 py-2.5 text-right">可售覆盖 / 库龄</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {balances.map((b) => (
+                  <tr key={b.id} className="hover:bg-slate-50/70">
+                    <td className="px-4 py-3">
+                      <CopyCode text={b.sku_code} />
+                      <div className="mt-0.5 text-[11px] text-[#64748B]">{b.sku_title}</div>
+                    </td>
+                    <td className="px-4 py-3">
+                      <span className="font-medium text-[#171826]">{b.warehouse_code}</span>
+                      <Badge tone="slate" className="ml-1.5">
+                        {b.stock_pool}
+                      </Badge>
+                    </td>
+                    <td className="px-4 py-3 text-right tabular-nums">{b.on_hand}</td>
+                    <td className="px-4 py-3 text-right tabular-nums text-amber-700">{b.reserved}</td>
+                    <td className="px-4 py-3 text-right tabular-nums">{b.inspection_hold}</td>
+                    <td className="px-4 py-3 text-right tabular-nums text-rose-600">{b.damaged}</td>
+                    <td className="px-4 py-3 text-right tabular-nums">{b.inbound}</td>
+                    <td className="px-4 py-3 text-right font-bold text-indigo-700 tabular-nums">{b.available}</td>
+                    <td className="px-4 py-3 text-right tabular-nums">
+                      {b.cover_days !== null ? `${b.cover_days} 天` : "—"} ·{" "}
+                      <Badge tone={b.avg_age_days >= 90 ? "rose" : "slate"}>{b.avg_age_days}d</Badge>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </CardContent>
+        </Card>
+      )}
+
+      {tab === "age" && (
+        <Card>
+          <CardHeader className="flex items-center justify-between">
+            <span className="text-sm font-semibold text-[#171826]">分仓平均库龄与超期冗余风险分布</span>
+            <Badge tone="slate">按仓库与 SKU 平均库龄分桶估算</Badge>
+          </CardHeader>
+          <CardContent>
+            <HorizontalCompareChart
+              primaryLegend="当前平均库龄 (天)"
+              secondaryLegend="90天超期仓储费红线"
+              rows={ageRows.map((r) => ({
+                id: r.id,
+                label: `${r.sku_code} @ ${r.warehouse_code}`,
+                subLabel: `现存 ${r.on_hand} 件 · 分桶 ${r.age_bucket} 天`,
+                primary: r.avg_age_days || 0,
+                secondary: 90,
+                unit: " 天",
+                status: r.age_risk === "high_90d" ? "danger" : r.age_risk === "watch_60d" ? "warn" : "ok",
+                note: r.age_risk === "high_90d" ? "超 90 天长库龄预警" : undefined,
+              }))}
+            />
+          </CardContent>
+        </Card>
+      )}
+
+      {tab === "qc" && (
+        <div className="space-y-4">
+          <div className="grid gap-4 lg:grid-cols-2">
+            {/* Pending RMA Returns for QC */}
+            <Card>
+              <CardHeader className="flex items-center justify-between">
+                <span className="text-sm font-semibold text-[#171826]">待清点质检退货包裹 ({qcData.pending_returns.length})</span>
+                <Badge tone="amber">次品严格入 damaged，不入可用库存</Badge>
+              </CardHeader>
+              <CardContent className="space-y-2.5 text-xs">
+                {qcData.pending_returns.length === 0 ? (
+                  <div className="py-6 text-center text-[#64748B]">当前授权仓库暂无待收退货包裹</div>
+                ) : (
+                  qcData.pending_returns.map((r) => (
+                    <div key={r.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-3">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <CopyCode text={r.return_no} />
+                          <span className="font-mono font-semibold text-indigo-700">{r.sku_code}</span>
+                          <Badge tone="sky">{r.status}</Badge>
+                        </div>
+                        <div className="mt-1 text-[#64748B] tabular-nums">
+                          申请 {r.requested_qty} 件 · 已收 {r.received_qty} 件 · 待收 {r.remaining_qty} 件 · 待检 {r.hold_qty} 件
+                        </div>
+                      </div>
+                      {canStock && r.remaining_qty > 0 && (
+                        <Button
+                          size="sm"
+                          onClick={() => {
+                            setQcReturnModal(r);
+                            setQcForm({
+                              sellable_qty: String(r.remaining_qty),
+                              damaged_qty: "0",
+                              hold_qty: "0",
+                              request_key: `rma-qc-${r.return_no}-${Date.now().toString().slice(-5)}`,
+                              note: "仓库开箱质检入库",
+                            });
+                          }}
+                        >
+                          <ClipboardCheck className="h-3.5 w-3.5" />
+                          清点质检过账
+                        </Button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </CardContent>
+            </Card>
+
+            {/* Inspection Holds for Re-inspection */}
+            <Card>
+              <CardHeader className="flex items-center justify-between">
+                <span className="text-sm font-semibold text-[#171826]">待检隔离区复检放行 ({qcData.holds.length})</span>
+                <Badge tone="indigo">待检转良品或次品</Badge>
+              </CardHeader>
+              <CardContent className="space-y-2.5 text-xs">
+                {qcData.holds.length === 0 ? (
+                  <div className="py-6 text-center text-[#64748B]">当前待检隔离区数量为 0</div>
+                ) : (
+                  qcData.holds.map((h) => (
+                    <div key={h.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/40 p-3">
+                      <div>
+                        <div className="font-semibold text-[#171826]">
+                          {h.sku_code} @ {h.warehouse_code}
+                        </div>
+                        <div className="mt-1 text-amber-900 tabular-nums">
+                          当前待检冻结：<b>{h.inspection_hold} 件</b>（现存 {h.on_hand} · 可用 {h.available}）
+                        </div>
+                      </div>
+                      {canStock && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            setHoldModal(h);
+                            setHoldForm({
+                              to_sellable_qty: String(h.inspection_hold),
+                              to_damaged_qty: "0",
+                              request_key: `hold-rel-${h.sku_code}-${Date.now().toString().slice(-5)}`,
+                              note: "复检合格转入可售库存",
+                            });
+                          }}
+                        >
+                          复检放行
+                        </Button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </CardContent>
+            </Card>
+          </div>
+
+          {/* Pending Purchase Orders Receiving */}
+          <Card>
+            <CardHeader className="flex items-center justify-between">
+              <span className="text-sm font-semibold text-[#171826]">采购单待到货清点收货 ({qcData.pending_pos.length})</span>
+              <Badge tone="emerald">支持分批到货质检</Badge>
+            </CardHeader>
+            <CardContent className="space-y-2.5 text-xs">
+              {qcData.pending_pos.length === 0 ? (
+                <div className="py-6 text-center text-[#64748B]">当前授权仓库暂无待收货采购单</div>
+              ) : (
+                qcData.pending_pos.map((po) => (
+                  <div key={po.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 p-3">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <CopyCode text={po.po_no} />
+                        <Badge tone="indigo">{po.status}</Badge>
+                        <span className="text-[#64748B]">预计到货: {po.expected_date || "未指定"}</span>
+                      </div>
+                      <div className="mt-1 text-slate-700 tabular-nums">
+                        {po.items.map((i: any) => `${i.sku_code} 待收 ${i.remaining_qty}/${i.ordered_qty} 件`).join(" · ")}
+                      </div>
+                    </div>
+                    {canStock && (
+                      <Button
+                        size="sm"
+                        onClick={() => {
+                          const first = po.items[0];
+                          setPoReceiveModal(po);
+                          setPoRecForm({
+                            po_item_id: first.po_item_id,
+                            passed_qty: String(first.remaining_qty),
+                            damaged_qty: "0",
+                            hold_qty: "0",
+                            request_key: `po-rec-${po.po_no}-${Date.now().toString().slice(-5)}`,
+                          });
+                        }}
+                      >
+                        <PackageCheck className="h-3.5 w-3.5" />
+                        到货质检入库
+                      </Button>
+                    )}
+                  </div>
+                ))
+              )}
+            </CardContent>
+          </Card>
+        </div>
+      )}
+
+      {tab === "transfers" && (
+        <Card>
+          <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-sm font-semibold text-[#171826]">国内仓 → 海外 FBA 头程调拨计划（草稿 → 审批锁库 → 发运 → 分批签收）</div>
+              <div className="text-xs text-[#64748B]">锁库阶段占用国内仓 reserved；发运扣减国内现存并增加目的仓 inbound</div>
+            </div>
+            {canPlan && (
+              <Button size="sm" onClick={() => setNewPlanOpen(true)}>
+                <Plus className="h-3.5 w-3.5" />
+                新建头程调拨计划
+              </Button>
+            )}
+          </CardHeader>
+          <CardContent className="overflow-x-auto p-0">
+            <table className="w-full min-w-[820px] text-left text-xs">
+              <thead className="bg-slate-50 text-[#64748B]">
+                <tr>
+                  <th className="px-4 py-2.5">调拨计划号 / 货件号</th>
+                  <th className="px-4 py-2.5">发出仓 → 目的仓</th>
+                  <th className="px-4 py-2.5">商品与进度 (已签/已发/计划)</th>
+                  <th className="px-4 py-2.5">渠道 / 计划 ETA</th>
+                  <th className="px-4 py-2.5">状态</th>
+                  <th className="px-4 py-2.5 text-right">作业操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {plans.map((p) => (
+                  <tr key={p.id} className="hover:bg-slate-50/70">
+                    <td className="px-4 py-3">
+                      <CopyCode text={p.plan_no} />
+                      {p.shipment_no && <div className="mt-0.5 font-mono text-[11px] text-[#64748B]">{p.shipment_no}</div>}
+                    </td>
+                    <td className="px-4 py-3 font-mono">
+                      {p.from_warehouse_id} → {p.to_warehouse_id}
+                    </td>
+                    <td className="px-4 py-3 tabular-nums">
+                      {p.items.map((i: any) => (
+                        <div key={i.id}>
+                          <span className="font-mono font-semibold text-indigo-700">{i.sku_code}</span>：{i.received_qty} /{" "}
+                          {i.shipped_qty} / <b>{i.planned_qty} 件</b>
+                        </div>
+                      ))}
+                    </td>
+                    <td className="px-4 py-3">
+                      <div>{p.carrier}</div>
+                      <div className="text-[11px] text-[#64748B]">ETA: {p.planned_eta || "待定"}</div>
+                    </td>
+                    <td className="px-4 py-3">
+                      <Badge
+                        tone={
+                          p.status === "received"
+                            ? "emerald"
+                            : p.status === "shipped" || p.status === "partially_received"
+                              ? "sky"
+                              : p.status === "approved"
+                                ? "indigo"
+                                : "amber"
+                        }
+                      >
+                        {p.status}
+                      </Badge>
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <div className="inline-flex flex-wrap justify-end gap-1.5">
+                        {p.status === "draft" && canPlan && (
+                          <Button size="sm" variant="outline" onClick={() => void handlePlanAction(p.id, "approve-lock")}>
+                            <Lock className="h-3.5 w-3.5" />
+                            审批锁库
+                          </Button>
+                        )}
+                        {p.status === "approved" && canStock && (
+                          <Button size="sm" onClick={() => void handlePlanAction(p.id, "ship")}>
+                            <Send className="h-3.5 w-3.5" />
+                            装柜发运
+                          </Button>
+                        )}
+                        {(p.status === "shipped" || p.status === "partially_received") &&
+                          canStock &&
+                          warehouses.some((w) => w.id === p.to_warehouse_id) && (
+                            <Button
+                              size="sm"
+                              onClick={() => {
+                                const first = p.items[0];
+                                setReceivePlanModal(p);
+                                setPlanRecForm({
+                                  sku_id: first.sku_id,
+                                  receive_qty: String(Math.max(1, first.shipped_qty - first.received_qty)),
+                                  request_key: `fba-rec-${p.plan_no}-${Date.now().toString().slice(-5)}`,
+                                });
+                              }}
+                            >
+                              目的仓签收
+                            </Button>
+                          )}
+                        {(p.status === "draft" || p.status === "approved") && canPlan && (
+                          <Button size="sm" variant="ghost" onClick={() => void handlePlanAction(p.id, "cancel")}>
+                            取消
+                          </Button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </CardContent>
+        </Card>
+      )}
+
+      {tab === "stocktakes" && (
+        <Card>
+          <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-sm font-semibold text-[#171826]">仓库独立盘点快照与差异过账</div>
+              <div className="text-xs text-[#64748B]">冻结账面快照 → 录入实盘数 → 差异自动生成 adjustment 流水</div>
+            </div>
+            {canStock && (
+              <Button size="sm" onClick={() => void handleCreateStocktake()}>
+                <Plus className="h-3.5 w-3.5" />
+                新建当前仓盘点快照
+              </Button>
+            )}
+          </CardHeader>
+          <CardContent className="space-y-3 text-xs">
+            {stocktakes.length === 0 ? (
+              <div className="py-8 text-center text-[#64748B]">暂无盘点快照，点击右上角「新建当前仓盘点快照」开始盲盘</div>
+            ) : (
+              stocktakes.map((s) => (
+                <div key={s.id} className="rounded-xl border border-slate-200 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <CopyCode text={s.stocktake_no} />
+                      <Badge tone="slate">{s.warehouse_id}</Badge>
+                      <Badge tone={s.status === "posted" ? "emerald" : s.status === "counted" ? "indigo" : "amber"}>
+                        {s.status}
+                      </Badge>
+                    </div>
+                    {canStock && s.status !== "posted" && (
+                      <div className="flex items-center gap-2">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            const init: Record<string, string> = {};
+                            s.items.forEach((i: any) => {
+                              init[i.sku_id] = String(i.counted_on_hand ?? i.book_on_hand);
+                            });
+                            setCountValues(init);
+                            setCountingSnap(s);
+                          }}
+                        >
+                          录入实盘数
+                        </Button>
+                        {s.status === "counted" && (
+                          <Button size="sm" onClick={() => void handlePostStocktake(s.id)}>
+                            审批过账调账
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  <div className="mt-3 grid gap-2 sm:grid-cols-3">
+                    {s.items.map((i: any) => (
+                      <div key={i.id} className="rounded-lg bg-slate-50 p-2.5 tabular-nums">
+                        <span className="font-mono font-semibold text-indigo-700">{i.sku_code}</span>：账面 {i.book_on_hand} · 实盘{" "}
+                        {i.counted_on_hand ?? "未盘"} · 差异{" "}
+                        <b className={i.variance_qty < 0 ? "text-rose-600" : i.variance_qty > 0 ? "text-emerald-600" : ""}>
+                          {i.variance_qty > 0 ? `+${i.variance_qty}` : i.variance_qty}
+                        </b>
+                        {i.adjustment_txn_no && <div className="mt-0.5 font-mono text-[10px] text-[#64748B]">{i.adjustment_txn_no}</div>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {tab === "txns" && (
+        <Card>
+          <CardHeader className="flex items-center justify-between">
+            <span className="text-sm font-semibold text-[#171826]">不可篡改库存事务流水（含操作人岗位与幂等键 request_key）</span>
+            <Badge tone="sky">最近 {txns.length} 条</Badge>
+          </CardHeader>
+          <CardContent className="overflow-x-auto p-0">
+            <table className="w-full min-w-[860px] text-left text-xs">
+              <thead className="bg-slate-50 text-[#64748B]">
+                <tr>
+                  <th className="px-4 py-2.5">流水号</th>
+                  <th className="px-4 py-2.5">事务类型</th>
+                  <th className="px-4 py-2.5">SKU @ 仓库</th>
+                  <th className="px-4 py-2.5 text-right">数量变动</th>
+                  <th className="px-4 py-2.5">关联来源单据</th>
+                  <th className="px-4 py-2.5">经办操作人</th>
+                  <th className="px-4 py-2.5">幂等键 request_key</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {txns.map((t) => (
+                  <tr key={t.id} className="hover:bg-slate-50/70">
+                    <td className="px-4 py-2.5">
+                      <CopyCode text={t.txn_no} />
+                    </td>
+                    <td className="px-4 py-2.5">
+                      <Badge tone="indigo">{t.txn_type}</Badge>
+                    </td>
+                    <td className="px-4 py-2.5 font-mono">
+                      {t.sku_code} @ {t.warehouse_code}
+                    </td>
+                    <td
+                      className={`px-4 py-2.5 text-right font-bold tabular-nums ${
+                        t.qty_delta > 0 ? "text-emerald-700" : "text-rose-600"
+                      }`}
+                    >
+                      {t.qty_delta > 0 ? `+${t.qty_delta}` : t.qty_delta}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-slate-700">
+                      {t.ref_type}:{t.ref_id}
+                    </td>
+                    <td className="px-4 py-2.5">
+                      <span className="font-medium text-[#171826]">{t.operator_name}</span>
+                      <span className="ml-1 text-[11px] text-[#64748B]">({t.operator_role})</span>
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-[11px] text-[#64748B]">{t.request_key}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </CardContent>
+        </Card>
+      )}
+
+      {tab === "warehouses" && (
+        <div className="grid gap-3 sm:grid-cols-3">
+          {warehouses.map((w) => (
+            <Card key={w.id}>
+              <CardContent className="space-y-2 p-4 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-mono text-sm font-bold text-indigo-700">{w.code}</span>
+                  <Badge tone="emerald">{w.status}</Badge>
+                </div>
+                <div className="font-semibold text-[#171826]">{w.name}</div>
+                <div className="text-[#64748B]">仓库类型：{w.warehouse_type}</div>
+              </CardContent>
+            </Card>
+          ))}
+        </div>
+      )}
+
+      {/* Modals */}
+      {qcReturnModal && (
+        <AccessibleModal
+          title={`退货包裹质检过账 · ${qcReturnModal.return_no}`}
+          subtitle={`SKU: ${qcReturnModal.sku_code} · 待收上限 ${qcReturnModal.remaining_qty} 件（实收合计须大于 0）`}
+          onClose={() => setQcReturnModal(null)}
+          maxWidth="max-w-md"
+        >
+          <div className="space-y-3 text-xs">
+            <div className="grid grid-cols-3 gap-2">
+              <label className="space-y-1">
+                <span className="font-medium text-emerald-700">良品入可用</span>
+                <input
+                  type="number"
+                  min="0"
+                  value={qcForm.sellable_qty}
+                  onChange={(e) => setQcForm({ ...qcForm, sellable_qty: e.target.value })}
+                  className={erpInputClass}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="font-medium text-rose-700">次品隔离</span>
+                <input
+                  type="number"
+                  min="0"
+                  value={qcForm.damaged_qty}
+                  onChange={(e) => setQcForm({ ...qcForm, damaged_qty: e.target.value })}
+                  className={erpInputClass}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="font-medium text-amber-700">暂存待检</span>
+                <input
+                  type="number"
+                  min="0"
+                  value={qcForm.hold_qty}
+                  onChange={(e) => setQcForm({ ...qcForm, hold_qty: e.target.value })}
+                  className={erpInputClass}
+                />
+              </label>
+            </div>
+            <label className="block space-y-1">
+              <span className="font-medium text-slate-700">幂等键 request_key *</span>
+              <input
+                value={qcForm.request_key}
+                onChange={(e) => setQcForm({ ...qcForm, request_key: e.target.value })}
+                className={`${erpInputClass} font-mono`}
+              />
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button variant="outline" onClick={() => setQcReturnModal(null)}>
+                取消
+              </Button>
+              <Button onClick={() => void submitReturnQc()}>确认质检入库</Button>
+            </div>
+          </div>
+        </AccessibleModal>
+      )}
+
+      {holdModal && (
+        <AccessibleModal
+          title={`待检品复检放行 · ${holdModal.sku_code}`}
+          subtitle={`当前仓库待检冻结数：${holdModal.inspection_hold} 件`}
+          onClose={() => setHoldModal(null)}
+          maxWidth="max-w-md"
+        >
+          <div className="space-y-3 text-xs">
+            <div className="grid grid-cols-2 gap-3">
+              <label className="space-y-1">
+                <span className="font-medium text-emerald-700">复检转良品可售</span>
+                <input
+                  type="number"
+                  min="0"
+                  value={holdForm.to_sellable_qty}
+                  onChange={(e) => setHoldForm({ ...holdForm, to_sellable_qty: e.target.value })}
+                  className={erpInputClass}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="font-medium text-rose-700">复检转次品隔离</span>
+                <input
+                  type="number"
+                  min="0"
+                  value={holdForm.to_damaged_qty}
+                  onChange={(e) => setHoldForm({ ...holdForm, to_damaged_qty: e.target.value })}
+                  className={erpInputClass}
+                />
+              </label>
+            </div>
+            <label className="block space-y-1">
+              <span className="font-medium text-slate-700">幂等键 request_key *</span>
+              <input
+                value={holdForm.request_key}
+                onChange={(e) => setHoldForm({ ...holdForm, request_key: e.target.value })}
+                className={`${erpInputClass} font-mono`}
+              />
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button variant="outline" onClick={() => setHoldModal(null)}>
+                取消
+              </Button>
+              <Button onClick={() => void submitHoldRelease()}>确认放行</Button>
+            </div>
+          </div>
+        </AccessibleModal>
+      )}
+
+      {poReceiveModal && (
+        <AccessibleModal
+          title={`采购到货质检入库 · ${poReceiveModal.po_no}`}
+          onClose={() => setPoReceiveModal(null)}
+          maxWidth="max-w-md"
+        >
+          <div className="space-y-3 text-xs">
+            <label className="block space-y-1">
+              <span className="font-medium text-slate-700">采购明细行</span>
+              <select
+                value={poRecForm.po_item_id}
+                onChange={(e) => setPoRecForm({ ...poRecForm, po_item_id: e.target.value })}
+                className={`${erpSelectClass} w-full`}
+              >
+                {poReceiveModal.items.map((i: any) => (
+                  <option key={i.po_item_id} value={i.po_item_id}>
+                    {i.sku_code}（待收 {i.remaining_qty} 件）
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="grid grid-cols-3 gap-2">
+              <label className="space-y-1">
+                <span className="font-medium text-emerald-700">良品数</span>
+                <input
+                  type="number"
+                  min="0"
+                  value={poRecForm.passed_qty}
+                  onChange={(e) => setPoRecForm({ ...poRecForm, passed_qty: e.target.value })}
+                  className={erpInputClass}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="font-medium text-rose-700">次品数</span>
+                <input
+                  type="number"
+                  min="0"
+                  value={poRecForm.damaged_qty}
+                  onChange={(e) => setPoRecForm({ ...poRecForm, damaged_qty: e.target.value })}
+                  className={erpInputClass}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="font-medium text-amber-700">待检数</span>
+                <input
+                  type="number"
+                  min="0"
+                  value={poRecForm.hold_qty}
+                  onChange={(e) => setPoRecForm({ ...poRecForm, hold_qty: e.target.value })}
+                  className={erpInputClass}
+                />
+              </label>
+            </div>
+            <label className="block space-y-1">
+              <span className="font-medium text-slate-700">幂等键 request_key *</span>
+              <input
+                value={poRecForm.request_key}
+                onChange={(e) => setPoRecForm({ ...poRecForm, request_key: e.target.value })}
+                className={`${erpInputClass} font-mono`}
+              />
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button variant="outline" onClick={() => setPoReceiveModal(null)}>
+                取消
+              </Button>
+              <Button onClick={() => void submitPoReceive()}>确认收货入库</Button>
+            </div>
+          </div>
+        </AccessibleModal>
+      )}
+
+      {scanOpen && (
+        <AccessibleModal title="PDA 扫码快捷出库" onClose={() => setScanOpen(false)} maxWidth="max-w-md">
+          <div className="space-y-3 text-xs">
+            <label className="block space-y-1">
+              <span className="font-medium text-slate-700">出库仓库</span>
+              <select
+                value={scanForm.warehouse_id}
+                onChange={(e) => setScanForm({ ...scanForm, warehouse_id: e.target.value })}
+                className={`${erpSelectClass} w-full`}
+              >
+                {warehouses.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.code} · {w.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block space-y-1">
+              <span className="font-medium text-slate-700">商品 SKU</span>
+              <select
+                value={scanForm.sku_id}
+                onChange={(e) => setScanForm({ ...scanForm, sku_id: e.target.value })}
+                className={`${erpSelectClass} w-full`}
+              >
+                {Array.from(new Map(balances.map((b) => [b.sku_id, b])).values()).map((b) => (
+                  <option key={b.sku_id} value={b.sku_id}>
+                    {b.sku_code} · {b.sku_title}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="space-y-1">
+                <span className="font-medium text-slate-700">出库数量 *</span>
+                <input
+                  type="number"
+                  min="1"
+                  value={scanForm.qty}
+                  onChange={(e) => setScanForm({ ...scanForm, qty: e.target.value })}
+                  className={erpInputClass}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="font-medium text-slate-700">request_key *</span>
+                <input
+                  value={scanForm.request_key}
+                  onChange={(e) => setScanForm({ ...scanForm, request_key: e.target.value })}
+                  className={`${erpInputClass} font-mono`}
+                />
+              </label>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button variant="outline" onClick={() => setScanOpen(false)}>
+                取消
+              </Button>
+              <Button onClick={() => void submitScanOutbound()}>确认扫码出库</Button>
+            </div>
+          </div>
+        </AccessibleModal>
+      )}
+
+      {newPlanOpen && (
+        <AccessibleModal title="新建国内仓 → 海外 FBA 头程调拨计划" onClose={() => setNewPlanOpen(false)} maxWidth="max-w-md">
+          <div className="space-y-3 text-xs">
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1">
+                <span className="font-medium text-slate-700">发出国内仓</span>
+                <input value={planForm.from_warehouse_id} readOnly className={erpInputClass} />
+              </label>
+              <label className="space-y-1">
+                <span className="font-medium text-slate-700">目的 FBA 仓</span>
+                <select
+                  value={planForm.to_warehouse_id}
+                  onChange={(e) =>
+                    setPlanForm({
+                      ...planForm,
+                      to_warehouse_id: e.target.value,
+                      store_id: e.target.value === "wh-fba-uk" ? "store-amz-uk" : "store-amz-us",
+                    })
+                  }
+                  className={`${erpSelectClass} w-full`}
+                >
+                  <option value="wh-fba-us">wh-fba-us (美西 FBA)</option>
+                  <option value="wh-fba-uk">wh-fba-uk (英国 FBA)</option>
+                </select>
+              </label>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1">
+                <span className="font-medium text-slate-700">调拨 SKU</span>
+                <select
+                  value={planForm.sku_id}
+                  onChange={(e) => setPlanForm({ ...planForm, sku_id: e.target.value })}
+                  className={`${erpSelectClass} w-full`}
+                >
+                  {Array.from(new Map(balances.map((b) => [b.sku_id, b])).values()).map((b) => (
+                    <option key={b.sku_id} value={b.sku_id}>
+                      {b.sku_code}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="font-medium text-slate-700">计划数量 *</span>
+                <input
+                  type="number"
+                  min="1"
+                  value={planForm.planned_qty}
+                  onChange={(e) => setPlanForm({ ...planForm, planned_qty: e.target.value })}
+                  className={erpInputClass}
+                />
+              </label>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button variant="outline" onClick={() => setNewPlanOpen(false)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleCreatePlan()}>保存计划草稿</Button>
+            </div>
+          </div>
+        </AccessibleModal>
+      )}
+
+      {receivePlanModal && (
+        <AccessibleModal
+          title={`目的仓分批签收 · ${receivePlanModal.plan_no}`}
+          onClose={() => setReceivePlanModal(null)}
+          maxWidth="max-w-md"
+        >
+          <div className="space-y-3 text-xs">
+            <label className="block space-y-1">
+              <span className="font-medium text-slate-700">本次上架数量 *</span>
+              <input
+                type="number"
+                min="1"
+                value={planRecForm.receive_qty}
+                onChange={(e) => setPlanRecForm({ ...planRecForm, receive_qty: e.target.value })}
+                className={erpInputClass}
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="font-medium text-slate-700">签收幂等键 request_key *</span>
+              <input
+                value={planRecForm.request_key}
+                onChange={(e) => setPlanRecForm({ ...planRecForm, request_key: e.target.value })}
+                className={`${erpInputClass} font-mono`}
+              />
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button variant="outline" onClick={() => setReceivePlanModal(null)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleReceivePlan()}>确认签收上架</Button>
+            </div>
+          </div>
+        </AccessibleModal>
+      )}
+
+      {countingSnap && (
+        <AccessibleModal
+          title={`录入实盘数量 · ${countingSnap.stocktake_no}`}
+          onClose={() => setCountingSnap(null)}
+          maxWidth="max-w-md"
+        >
+          <div className="space-y-3 text-xs">
+            {countingSnap.items.map((i: any) => (
+              <label key={i.id} className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 p-2.5">
+                <span>
+                  <b className="font-mono text-indigo-700">{i.sku_code}</b>（账面 {i.book_on_hand} 件）
+                </span>
+                <input
+                  type="number"
+                  min="0"
+                  value={countValues[i.sku_id] ?? String(i.book_on_hand)}
+                  onChange={(e) => setCountValues({ ...countValues, [i.sku_id]: e.target.value })}
+                  className={`${erpInputClass} w-28 text-right tabular-nums`}
+                />
+              </label>
+            ))}
+            <div className="flex justify-end gap-2 pt-2">
+              <Button variant="outline" onClick={() => setCountingSnap(null)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleSubmitCount()}>保存实盘结果</Button>
+            </div>
+          </div>
+        </AccessibleModal>
+      )}
+    </div>
+  );
+}

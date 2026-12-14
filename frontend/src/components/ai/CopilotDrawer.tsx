@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Bot, Send, X } from "lucide-react";
 import { apiFetch, type AIScenarioResponse } from "@/lib/api";
 import { Button } from "@/components/ui/primitives";
@@ -11,11 +11,27 @@ const PRESET_QUESTIONS = [
   "公司员工去火星出差的差旅报销标准是多少？",
 ];
 
-export function CopilotDrawer({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function CopilotDrawer({
+  open,
+  onClose,
+  initialPrompt,
+}: {
+  open: boolean;
+  onClose: () => void;
+  initialPrompt?: string | null;
+}) {
   const [question, setQuestion] = useState(PRESET_QUESTIONS[0]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<AIScenarioResponse | null>(null);
+
+  useEffect(() => {
+    if (open && initialPrompt) {
+      setQuestion(initialPrompt);
+      void handleAsk(initialPrompt);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initialPrompt]);
 
   if (!open) return null;
 

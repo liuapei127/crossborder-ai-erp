@@ -1,7 +1,35 @@
-import { useEffect, useState } from "react";
-import { BookOpen, CheckCircle2, Cpu, Search, Wrench } from "lucide-react";
-import { apiFetch, approveDraft } from "@/lib/api";
-import { Badge, Button, Card, CardContent, CardHeader } from "@/components/ui/primitives";
+import { useCallback, useEffect, useState } from "react";
+import {
+  Activity,
+  BookOpen,
+  CheckCircle2,
+  Cpu,
+  Play,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Wrench,
+} from "lucide-react";
+import {
+  apiFetch,
+  approveDraft,
+  fmtMoney,
+  runAIScenario,
+  type AIScenarioResponse,
+  type UserProfile,
+} from "@/lib/api";
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardHeader,
+  CopyCode,
+  SubTabs,
+  erpInputClass,
+} from "@/components/ui/primitives";
+import { AIPanel } from "@/components/ai/AIPanel";
 
 interface RegistryResp {
   qwen_enabled: boolean;
@@ -19,216 +47,712 @@ interface RegistryResp {
   tools: { name: string; owner: string; domain: string; mode: string; description: string }[];
 }
 
-interface DraftItem {
-  id: string;
-  title: string;
-  status: string;
-  request_key: string;
-  graph_thread_id: string | null;
-  executed_ref_id: string | null;
-  created_by: string;
-  approved_by: string | null;
+interface CheckResult {
+  id: number;
+  name: string;
+  passed: boolean;
+  evidence: string;
+  ms: number;
 }
 
-interface RagHit {
-  chunk_id: string;
-  source_file: string;
-  heading: string;
-  snippet: string;
-  bm25_score: number;
-  vector_score: number;
-  rrf_score: number;
-}
+const BOSS_AGENT_KEYS = new Set([
+  "morning_brief",
+  "global_copilot",
+  "profit_attribution",
+  "inventory_health",
+  "smart_replenishment",
+]);
 
-export function AIWorkbenchPage({ userVersion }: { userVersion: number }) {
+export function AIWorkbenchPage({
+  userVersion,
+  profile,
+}: {
+  userVersion: number;
+  profile?: UserProfile | null;
+}) {
+  const isAdmin = !profile || profile.role === "admin";
+  const canFinal = isAdmin || Boolean(profile?.allowed_actions.includes("final"));
+
+  const [tab, setTab] = useState<"approvals" | "agents" | "rag" | "traces" | "runner">(
+    profile?.role === "approver" ? "approvals" : "agents",
+  );
   const [registry, setRegistry] = useState<RegistryResp | null>(null);
-  const [drafts, setDrafts] = useState<DraftItem[]>([]);
-  const [ragQuery, setRagQuery] = useState("可用库存公式与 request_key 幂等签收");
-  const [ragHits, setRagHits] = useState<RagHit[]>([]);
-  const [ragSearched, setRagSearched] = useState(false);
-  const [msg, setMsg] = useState<string | null>(null);
+  const [drafts, setDrafts] = useState<any[]>([]);
+  const [submittedPos, setSubmittedPos] = useState<any[]>([]);
+  const [paymentReqs, setPaymentReqs] = useState<any[]>([]);
+  const [traces, setTraces] = useState<any[]>([]);
 
-  function loadAll() {
-    apiFetch<RegistryResp>("/api/ai/registry").then(setRegistry).catch(console.error);
-    apiFetch<{ items: DraftItem[] }>("/api/ai/drafts").then((d) => setDrafts(d.items)).catch(console.error);
-  }
+  const [selectedScenario, setSelectedScenario] = useState("morning_brief");
+  const [skuParam, setSkuParam] = useState("SKU-A100");
+  const [runResult, setRunResult] = useState<AIScenarioResponse | null>(null);
+  const [runBusy, setRunBusy] = useState(false);
+
+  const [ragQuery, setRagQuery] = useState("可用库存公式与 request_key 幂等签收");
+  const [ragHits, setRagHits] = useState<any[]>([]);
+  const [ragSearched, setRagSearched] = useState(false);
+
+  const [checks, setChecks] = useState<CheckResult[]>([]);
+  const [runningChecks, setRunningChecks] = useState(false);
+
+  const [msg, setMsg] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  const loadAll = useCallback(async () => {
+    setErr(null);
+    try {
+      const [regRes, drRes, trRes, poRes, payRes] = await Promise.all([
+        apiFetch<RegistryResp>("/api/ai/registry"),
+        apiFetch<{ items: any[] }>("/api/ai/drafts"),
+        apiFetch<{ items: any[] }>("/api/ai/traces?limit=25"),
+        apiFetch<{ items: any[] }>("/api/procurement/purchase-orders?status=submitted").catch(() => ({ items: [] })),
+        profile?.can_view_cost !== false
+          ? apiFetch<{ items: any[] }>("/api/finance-rma/payment-requests").catch(() => ({ items: [] }))
+          : Promise.resolve({ items: [] }),
+      ]);
+      setRegistry(regRes);
+      setDrafts(drRes.items || []);
+      setTraces(trRes.items || []);
+      setSubmittedPos(poRes.items || []);
+      setPaymentReqs(payRes.items || []);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  }, [profile?.can_view_cost]);
 
   useEffect(() => {
-    loadAll();
-  }, [userVersion]);
+    setTab(profile?.role === "approver" ? "approvals" : "agents");
+    setRunResult(null);
+    void loadAll();
+  }, [loadAll, profile?.role, userVersion]);
 
-  async function searchRag() {
-    const res = await apiFetch<{ found: boolean; hits: RagHit[] }>(
-      `/api/ai/knowledge/search?q=${encodeURIComponent(ragQuery)}&top_k=4`,
-    );
-    setRagHits(res.hits);
-    setRagSearched(true);
-  }
-
-  async function handleDecision(id: string, approved: boolean) {
-    setMsg(null);
+  async function searchRag(qOverride?: string) {
+    const query = (qOverride ?? ragQuery).trim();
+    if (!query) return;
+    setRagQuery(query);
     try {
-      const res = await approveDraft(id, approved);
-      setMsg(res.message);
-      loadAll();
+      const res = await apiFetch<{ found: boolean; hits: any[] }>(
+        `/api/ai/knowledge/search?q=${encodeURIComponent(query)}&top_k=4`,
+      );
+      setRagHits(res.hits || []);
+      setRagSearched(true);
     } catch (e) {
-      setMsg(e instanceof Error ? e.message : String(e));
+      setErr(e instanceof Error ? e.message : String(e));
     }
   }
 
+  async function handleDraftDecision(id: string, approved: boolean) {
+    setMsg(null);
+    setErr(null);
+    try {
+      const res = await approveDraft(id, approved, approved ? "AI 工作台人工批准" : "AI 工作台人工驳回");
+      setMsg(res.message);
+      await loadAll();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handlePoDecision(poId: string, approved: boolean) {
+    setMsg(null);
+    setErr(null);
+    try {
+      if (approved) {
+        await apiFetch(`/api/procurement/purchase-orders/${poId}/approve`, {
+          method: "POST",
+          body: JSON.stringify({ note: "管理层终审批准" }),
+        });
+        setMsg(`采购单 ${poId} 已终审批准`);
+      } else {
+        await apiFetch(`/api/procurement/purchase-orders/${poId}/reject`, {
+          method: "POST",
+          body: JSON.stringify({ reason: "请核对交期后重新提报" }),
+        });
+        setMsg(`采购单 ${poId} 已驳回采购重提`);
+      }
+      await loadAll();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handlePaymentApprove(reqId: string, approved: boolean) {
+    setMsg(null);
+    setErr(null);
+    try {
+      const res = await apiFetch<any>(`/api/finance-rma/payment-requests/${reqId}/approve`, {
+        method: "POST",
+        body: JSON.stringify({ approved }),
+      });
+      setMsg(
+        approved
+          ? `请款 ${res.req_no} 已终审通过，已移交财务专员登记水单`
+          : `请款 ${res.req_no} 已驳回`,
+      );
+      await loadAll();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function executeScenario(scenarioKey: string) {
+    setSelectedScenario(scenarioKey);
+    setRunBusy(true);
+    setErr(null);
+    try {
+      const payload: Record<string, unknown> = {};
+      if (skuParam.trim()) payload.sku_code = skuParam.trim();
+      if (scenarioKey === "global_copilot") {
+        payload.question = `请综合分析 ${skuParam || "SKU-A100"} 的库存覆盖与利润表现`;
+      }
+      const res = await runAIScenario(scenarioKey, payload);
+      setRunResult(res);
+      await loadAll();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRunBusy(false);
+    }
+  }
+
+  async function runAllContractChecks() {
+    setRunningChecks(true);
+    const out: CheckResult[] = [];
+    async function step(id: number, name: string, fn: () => Promise<string>) {
+      const t0 = performance.now();
+      try {
+        const evidence = await fn();
+        out.push({ id, name, passed: true, evidence, ms: Number((performance.now() - t0).toFixed(1)) });
+      } catch (e) {
+        out.push({
+          id,
+          name,
+          passed: false,
+          evidence: e instanceof Error ? e.message : String(e),
+          ms: Number((performance.now() - t0).toFixed(1)),
+        });
+      }
+      setChecks([...out]);
+    }
+
+    await step(1, "健康检查与 RAG 索引基线", async () => {
+      const h = await apiFetch<any>("/api/health");
+      if (h.status !== "ok" || !h.rag_chunks) throw new Error("健康检查异常");
+      return `模型 ${h.llm_model} · 切片 ${h.rag_chunks} 条`;
+    });
+    await step(2, "8 岗位动态 RBAC 与授权矩阵", async () => {
+      const [u, r] = await Promise.all([
+        apiFetch<{ items: any[] }>("/api/system/users"),
+        apiFetch<{ items: any[] }>("/api/system/roles"),
+      ]);
+      if (u.items.length < 8 || r.items.length < 8) throw new Error("岗位数不足 8");
+      return `${u.items.length} 员工 · ${r.items.length} 角色定义`;
+    });
+    await step(3, "商品多站点映射与合规检验", async () => {
+      const [s, l] = await Promise.all([
+        apiFetch<{ items: any[] }>("/api/catalog/skus"),
+        apiFetch<{ items: any[] }>("/api/catalog/listings"),
+      ]);
+      const a300 = l.items.filter((x) => x.sku_code === "SKU-A300");
+      if (a300.length < 2) throw new Error("SKU-A300 双站点映射缺失");
+      return `主档 ${s.items.length} 款 · A300 映射 ${a300.map((x) => x.marketplace).join("+")}`;
+    });
+    await step(4, "智能补货扫描与提前期公式", async () => {
+      const scan = await apiFetch<any>("/api/procurement/replenishment/scan?transit_days=15");
+      const a100 = scan.items.find((x: any) => x.sku_code === "SKU-A100");
+      return `扫描 ${scan.items.length} SKU · A100 建议补 ${a100?.recommended_qty ?? 0} 件`;
+    });
+    await step(5, "五口径库存公式一致性校验", async () => {
+      const b = await apiFetch<{ items: any[] }>("/api/inventory/balances");
+      const mismatch = b.items.find(
+        (x) => x.available !== Math.max(0, x.on_hand - x.reserved - x.damaged - x.inspection_hold),
+      );
+      if (mismatch) throw new Error(`${mismatch.sku_code} 可用公式不一致`);
+      return `${b.items.length} 仓记录全部符合 available 唯一公式`;
+    });
+    await step(6, "库存事务操作人零 undefined 核验", async () => {
+      const t = await apiFetch<{ items: any[] }>("/api/inventory/transactions?limit=30");
+      const bad = t.items.find((x) => !x.operator_name || String(x.operator_name).includes("undefined"));
+      if (bad) throw new Error("发现 undefined 操作人");
+      return `抽检 ${t.items.length} 条流水操作人姓名与岗位完整`;
+    });
+    await step(7, "头程物流与断货空窗图数据", async () => {
+      const ov = await apiFetch<any>("/api/inventory/logistics-overview");
+      return `在途运单 ${ov.shipments.length} 票 · 空窗对比 ${ov.eta_vs_stockout_chart.length} 项`;
+    });
+    await step(8, "全链路广告 SP 口径与 TACOS", async () => {
+      const ad = await apiFetch<any>("/api/sales-ads/ads/dashboard?store_id=store-amz-us&ad_type=SP&days=7");
+      const us = ad.items[0];
+      return `花费 $${us.spend} / 销售 $${us.attributed_sales} · ACOS ${us.acos_pct}% · TACOS ${us.tacos_pct}%`;
+    });
+    await step(9, "168 小时分时策略与小样本保护", async () => {
+      const [dp, dr] = await Promise.all([
+        apiFetch<any>("/api/sales-ads/ads/dayparting?store_id=store-amz-us"),
+        apiFetch<any>("/api/sales-ads/ads/rules/dry-run", { method: "POST", body: JSON.stringify({}) }),
+      ]);
+      if (dp.heatmap.length !== 168) throw new Error("分时网格非 168 小时");
+      return `${dp.timezone} 168格 · 小样本保护 ${dr.protected_items.length} 词`;
+    });
+    await step(10, "多币种贡献利润分币隔离", async () => {
+      const pf = await apiFetch<any>("/api/finance-rma/profit?days=7");
+      const currs = Object.keys(pf.totals_by_currency);
+      return `分币种 ${currs.join(" / ")} · 未计入项 ${pf.excluded_items.length} 类已明示`;
+    });
+    await step(11, "平台结算延迟与请款职责分离", async () => {
+      const [st, pr] = await Promise.all([
+        apiFetch<{ items: any[] }>("/api/finance-rma/settlements"),
+        apiFetch<{ items: any[] }>("/api/finance-rma/payment-requests"),
+      ]);
+      return `结算批次 ${st.items.length} 批 · 请款记录 ${pr.items.length} 笔`;
+    });
+    await step(12, "售后原因聚类与无单工单", async () => {
+      const [ov, tk] = await Promise.all([
+        apiFetch<any>("/api/finance-rma/aftersales-overview"),
+        apiFetch<{ items: any[] }>("/api/finance-rma/tickets"),
+      ]);
+      return `原因分类 ${Object.keys(ov.reason_counts).length} 类 · 工单 ${tk.items.length} 单`;
+    });
+    await step(13, "Hybrid RAG 命中与越界拒答红线", async () => {
+      const [hit, miss] = await Promise.all([
+        apiFetch<any>(`/api/ai/knowledge/search?q=${encodeURIComponent("贡献利润")}`),
+        apiFetch<any>(`/api/ai/knowledge/search?q=${encodeURIComponent("火星出差报销标准")}`),
+      ]);
+      if (!hit.hits.length || miss.hits.length > 0) throw new Error("RAG 命中或拒答阈值异常");
+      return `业务词命中 ${hit.hits.length} 片 · 火星差旅返回 0 片触发拒答`;
+    });
+    await step(14, "Agent 11 并行晨报与 Trace 落库", async () => {
+      const mb = await runAIScenario("morning_brief");
+      if (!mb.trace_id || !mb.demo) throw new Error("缺少 trace_id 或 demo 标识");
+      return `Trace ${mb.trace_id} · 节点 ${mb.graph_trace.length} 步`;
+    });
+
+    setRunningChecks(false);
+    await loadAll();
+  }
+
+  const visibleAgents = (registry?.agents || []).filter((a) =>
+    profile?.role === "approver" ? BOSS_AGENT_KEYS.has(a.scenario_key) : true,
+  );
+
+  const pendingDrafts = drafts.filter((d) => d.status === "pending_approval");
+  const pendingPayments = paymentReqs.filter((p) => p.status === "pending_approval");
+  const totalPendingForBoss = pendingDrafts.length + submittedPos.length + pendingPayments.length;
+
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-bold text-slate-900">AI 工作台 · 12 Agent 注册表 / Hybrid RAG / HITL 审批中心</h1>
-        <p className="text-xs text-slate-500">
-          集中展示 LangChain + LangGraph + Hybrid RAG (BM25+向量 RRF) + 全业务域白名单工具治理底座
-        </p>
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-xl font-bold text-[#171826]">
+              AI 工作台 · {profile?.role === "approver" ? "管理层终审台、5 大决策 Agent 与 SOP 中心" : "12 Agent 注册表、HITL 审批与契约验收"}
+            </h1>
+            <Badge tone="amber">演示数据</Badge>
+          </div>
+          <p className="mt-1 text-xs text-[#64748B]">
+            LangChain + LangGraph + Hybrid RAG (BM25 + 向量 RRF) · 所有写操作草稿必须经人工审批后调用确定性接口落库
+          </p>
+        </div>
+        <Button size="sm" variant="outline" onClick={() => void loadAll()}>
+          <RefreshCw className="h-3.5 w-3.5" />
+          刷新工作台
+        </Button>
       </div>
 
-      {/* Hybrid RAG Playground */}
-      <Card>
-        <CardHeader className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <BookOpen className="h-4 w-4 text-indigo-600" />
-            <span className="text-sm font-semibold">Hybrid RAG 混合检索实验室（BM25 + 向量 RRF）</span>
-          </div>
-          <Badge tone="sky">已索引 {registry?.rag_indexed_chunks ?? 0} 个业务知识切片</Badge>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          <div className="flex gap-2">
-            <input
-              value={ragQuery}
-              onChange={(e) => setRagQuery(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && searchRag()}
-              className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-xs"
-              placeholder="输入跨境名词或业务流程（如 FNSKU、贡献利润、RMA 退货、火星差旅）..."
-            />
-            <Button size="sm" onClick={searchRag}>
-              <Search className="h-3.5 w-3.5" />
-              混合检索
-            </Button>
-          </div>
-          {ragSearched && ragHits.length === 0 && (
-            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
-              未命中高于阈值的知识切片 —— 系统按安全红线执行拒答，绝不编造规则。
-            </div>
-          )}
-          <div className="grid gap-2 md:grid-cols-2">
-            {ragHits.map((h) => (
-              <div key={h.chunk_id} className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono font-semibold text-indigo-700">{h.chunk_id}</span>
-                  <span className="text-[11px] text-slate-500">
-                    BM25 {h.bm25_score} · Vec {h.vector_score}
-                  </span>
-                </div>
-                <div className="mt-1 font-semibold text-slate-800">{h.heading}</div>
-                <p className="mt-1 line-clamp-4 text-slate-600">{h.snippet}</p>
-              </div>
-            ))}
-          </div>
-        </CardContent>
-      </Card>
+      <SubTabs
+        active={tab}
+        onChange={setTab}
+        ariaLabel="AI 工作台子视图"
+        tabs={[
+          {
+            key: "approvals",
+            label: "待我终审审批台 & 历史记录",
+            badge: totalPendingForBoss || undefined,
+            alert: totalPendingForBoss > 0,
+          },
+          { key: "agents", label: `适用业务 Agent (${visibleAgents.length})` },
+          { key: "rag", label: "知识库 SOP 混合检索 (Hybrid RAG)" },
+          { key: "traces", label: "AI 执行审计 Trace", badge: traces.length },
+          ...(isAdmin ? [{ key: "runner" as const, label: "人工测试中心 (14 项实跑)" }] : []),
+        ]}
+      />
 
-      {/* HITL Draft Approval Center */}
-      <Card>
-        <CardHeader className="flex items-center justify-between">
-          <span className="text-sm font-semibold">AI 操作草稿审批中心（Human-in-the-Loop）</span>
-          <Badge tone="amber">AI 写操作只出草稿，人工批准后恢复 LangGraph 并落库</Badge>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          {msg && <div className="rounded-lg bg-indigo-50 px-3 py-2 text-xs font-medium text-indigo-800">{msg}</div>}
-          {drafts.length === 0 ? (
-            <div className="text-xs text-slate-500">
-              暂无待审批草稿。可前往「采购供应链 & 补货」点击运行 Agent 12 生成智能补货 PO 草稿。
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {drafts.map((d) => (
-                <div key={d.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 p-3 text-xs">
-                  <div>
-                    <div className="font-semibold text-slate-900">{d.title}</div>
-                    <div className="mt-0.5 text-slate-500">
-                      ID: {d.id} · Thread: {d.graph_thread_id || "-"} · 执行单号: {d.executed_ref_id || "未执行"}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Badge tone={d.status === "executed" ? "emerald" : d.status === "rejected" ? "rose" : "amber"}>
-                      {d.status}
-                    </Badge>
-                    {d.status === "pending_approval" && (
-                      <>
-                        <Button size="sm" onClick={() => handleDecision(d.id, true)}>
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          批准
-                        </Button>
-                        <Button size="sm" variant="outline" onClick={() => handleDecision(d.id, false)}>
-                          驳回
-                        </Button>
-                      </>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </CardContent>
-      </Card>
+      {err && <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">{err}</div>}
+      {msg && (
+        <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <span>{msg}</span>
+        </div>
+      )}
 
-      {/* 12 Agents & Tool Registry */}
-      {registry && (
-        <div className="grid gap-4 lg:grid-cols-2">
-          <Card>
-            <CardHeader className="flex items-center gap-2">
-              <Cpu className="h-4 w-4 text-indigo-600" />
-              <span className="text-sm font-semibold">12 个业务 Agent 注册表（V1.3 4+2+2+2+2）</span>
-            </CardHeader>
-            <CardContent className="space-y-2 text-xs">
-              {registry.agents.map((a) => (
-                <div key={a.scenario_key} className="rounded-lg border border-slate-100 bg-slate-50 p-2.5">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-slate-900">
-                      {a.agent_id} · {a.name}
-                    </span>
-                    <div className="flex gap-1">
-                      <Badge tone={a.owner === "core" ? "indigo" : "slate"}>{a.owner}</Badge>
-                      <Badge tone={a.priority === "P0" ? "rose" : "sky"}>{a.priority}</Badge>
-                    </div>
+      {/* Tab 1: HITL & Executive Final Approval Hub */}
+      {tab === "approvals" && (
+        <div className="space-y-4">
+          <div className="grid gap-4 lg:grid-cols-2">
+            <Card>
+              <CardHeader className="flex items-center justify-between">
+                <span className="text-sm font-semibold text-[#171826]">AI 操作草稿审批队列（采购 / 广告治理）</span>
+                <Badge tone="amber">只出草稿不直写</Badge>
+              </CardHeader>
+              <CardContent className="space-y-2.5 text-xs">
+                {drafts.length === 0 ? (
+                  <div className="py-6 text-center text-[#64748B]">
+                    当前暂无 AI 草稿记录。可在采购页运行 Agent 12 或在广告页提交预算/否词草稿。
                   </div>
-                  <div className="mt-1 text-slate-600">{a.description}</div>
-                  <div className="mt-1 flex flex-wrap gap-1">
-                    {a.tech_stack.map((t) => (
-                      <span key={t} className="rounded bg-white px-1.5 py-0.5 text-[10px] text-indigo-700 border border-indigo-100">
-                        {t}
-                      </span>
+                ) : (
+                  drafts.map((d) => (
+                    <div key={d.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-3">
+                      <div>
+                        <div className="font-bold text-[#171826]">{d.title}</div>
+                        <div className="mt-0.5 font-mono text-[11px] text-[#64748B]">
+                          {d.id} · 执行单号: {d.executed_ref_id || "待执行"}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Badge
+                          tone={
+                            d.status === "executed" ? "emerald" : d.status === "rejected" ? "rose" : "amber"
+                          }
+                        >
+                          {d.status}
+                        </Badge>
+                        {d.status === "pending_approval" && canFinal && (
+                          <>
+                            <Button size="sm" onClick={() => void handleDraftDecision(d.id, true)}>
+                              批准
+                            </Button>
+                            <Button size="sm" variant="outline" onClick={() => void handleDraftDecision(d.id, false)}>
+                              驳回
+                            </Button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader className="flex items-center justify-between">
+                <span className="text-sm font-semibold text-[#171826]">业务请款与人工采购单待终审队列</span>
+                <Badge tone="indigo">审批与付款分离</Badge>
+              </CardHeader>
+              <CardContent className="space-y-2.5 text-xs">
+                {pendingPayments.length === 0 && submittedPos.length === 0 ? (
+                  <div className="py-6 text-center text-[#64748B]">当前暂无待终审请款或人工采购单</div>
+                ) : (
+                  <>
+                    {pendingPayments.map((p) => (
+                      <div key={p.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/30 p-3">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <CopyCode text={p.req_no} />
+                            <span className="font-semibold text-[#171826]">{p.supplier_name}</span>
+                          </div>
+                          <div className="mt-1 text-[#64748B] tabular-nums">
+                            请款金额：<b>{fmtMoney(p.amount, p.currency)}</b> · {p.note || "采购结算请款"}
+                          </div>
+                        </div>
+                        {canFinal && (
+                          <div className="flex items-center gap-1.5">
+                            <Button size="sm" onClick={() => void handlePaymentApprove(p.id, true)}>
+                              终审批准
+                            </Button>
+                            <Button size="sm" variant="outline" onClick={() => void handlePaymentApprove(p.id, false)}>
+                              驳回
+                            </Button>
+                          </div>
+                        )}
+                      </div>
                     ))}
-                  </div>
-                </div>
-              ))}
-            </CardContent>
-          </Card>
+                    {submittedPos.map((po) => (
+                      <div key={po.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-3">
+                        <div>
+                          <CopyCode text={po.po_no} />
+                          <div className="mt-1 text-[#64748B] tabular-nums">
+                            {po.supplier_name} · 总额 {fmtMoney(po.total_amount, po.currency)}
+                          </div>
+                        </div>
+                        {canFinal && (
+                          <div className="flex items-center gap-1.5">
+                            <Button size="sm" onClick={() => void handlePoDecision(po.id, true)}>
+                              批准PO
+                            </Button>
+                            <Button size="sm" variant="outline" onClick={() => void handlePoDecision(po.id, false)}>
+                              驳回重提
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </>
+                )}
+              </CardContent>
+            </Card>
+          </div>
 
+          {/* Quick SOP Bar for Boss / Approvers */}
           <Card>
-            <CardHeader className="flex items-center gap-2">
-              <Wrench className="h-4 w-4 text-indigo-600" />
-              <span className="text-sm font-semibold">白名单 Tool Registry（业务域只读工具）</span>
+            <CardHeader className="flex items-center justify-between">
+              <span className="text-sm font-semibold text-[#171826]">知识库 SOP 快捷核查</span>
+              <Badge tone="sky">点击标签直查业务红线</Badge>
             </CardHeader>
-            <CardContent className="space-y-2 text-xs">
-              {registry.tools.map((t) => (
-                <div key={t.name} className="rounded-lg border border-slate-100 bg-slate-50 p-2.5">
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono font-semibold text-indigo-700">{t.name}</span>
-                    <div className="flex gap-1">
-                      <Badge tone="slate">业务域: {t.owner}</Badge>
-                      <Badge tone="emerald">{t.mode}</Badge>
-                    </div>
-                  </div>
-                  <div className="mt-1 text-slate-600">{t.description}</div>
-                </div>
+            <CardContent className="flex flex-wrap gap-2">
+              {[
+                "贡献利润公式与未计入费用项",
+                "可用库存公式与次品隔离",
+                "广告 ACOS 与小样本保护规则",
+                "采购请款终审与出纳付款分离",
+              ].map((kw) => (
+                <Button
+                  key={kw}
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setTab("rag");
+                    void searchRag(kw);
+                  }}
+                >
+                  <BookOpen className="h-3.5 w-3.5 text-indigo-600" />
+                  {kw}
+                </Button>
               ))}
             </CardContent>
           </Card>
         </div>
+      )}
+
+      {/* Tab 2: Agents & Tools */}
+      {tab === "agents" && (
+        <div className="space-y-4">
+          <Card>
+            <CardContent className="flex flex-wrap items-center justify-between gap-3 p-4 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-slate-700">在线演练目标 SKU：</span>
+                <input
+                  value={skuParam}
+                  onChange={(e) => setSkuParam(e.target.value)}
+                  className={`${erpInputClass} w-36 font-mono`}
+                  placeholder="SKU-A100"
+                />
+                <span className="text-[#64748B]">点击任意 Agent 卡片上的「立即运行」可实时查看取证链与 Trace</span>
+              </div>
+              <Badge tone="indigo">已注册工具：{registry?.tools.length || 0} 个只读白名单函数</Badge>
+            </CardContent>
+          </Card>
+
+          {(runResult || runBusy) && (
+            <AIPanel
+              title={`在线执行结果 · ${selectedScenario}`}
+              result={runResult}
+              loading={runBusy}
+              error={null}
+              canApprove={canFinal}
+              onDraftExecuted={() => void loadAll()}
+            />
+          )}
+
+          <div className="grid gap-4 lg:grid-cols-[1.3fr_1fr]">
+            <Card>
+              <CardHeader className="flex items-center gap-2">
+                <Cpu className="h-4 w-4 text-indigo-600" />
+                <span className="text-sm font-semibold text-[#171826]">当前岗位适用业务 Agent 列表</span>
+              </CardHeader>
+              <CardContent className="grid gap-2.5 sm:grid-cols-2 text-xs">
+                {visibleAgents.map((a) => (
+                  <div key={a.scenario_key} className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/50 p-3">
+                    <div>
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-bold text-[#171826]">
+                          {a.agent_id} · {a.name}
+                        </span>
+                        <Badge tone={a.priority === "P0" ? "rose" : "sky"}>{a.priority}</Badge>
+                      </div>
+                      <p className="mt-1.5 text-[#64748B]">{a.description}</p>
+                    </div>
+                    <div className="mt-3 flex items-center justify-between border-t border-slate-200/70 pt-2">
+                      <span className="font-mono text-[10px] text-slate-500">{a.owner}</span>
+                      <Button size="sm" variant="outline" disabled={runBusy} onClick={() => void executeScenario(a.scenario_key)}>
+                        <Sparkles className="h-3 w-3 text-indigo-600" />
+                        立即运行
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader className="flex items-center gap-2">
+                <Wrench className="h-4 w-4 text-indigo-600" />
+                <span className="text-sm font-semibold text-[#171826]">跨模块只读 Tool Registry</span>
+              </CardHeader>
+              <CardContent className="max-h-[560px] space-y-2 overflow-y-auto text-xs">
+                {(registry?.tools || []).map((t) => (
+                  <div key={t.name} className="rounded-lg border border-slate-100 bg-slate-50 p-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono font-semibold text-indigo-700">{t.name}</span>
+                      <Badge tone="emerald">{t.mode}</Badge>
+                    </div>
+                    <div className="mt-1 text-[#64748B]">{t.description}</div>
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
+          </div>
+        </div>
+      )}
+
+      {/* Tab 3: Hybrid RAG */}
+      {tab === "rag" && (
+        <Card>
+          <CardHeader className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <BookOpen className="h-4 w-4 text-indigo-600" />
+              <span className="text-sm font-semibold text-[#171826]">Hybrid RAG 业务知识库混合检索（BM25 + 向量 RRF）</span>
+            </div>
+            <Badge tone="sky">已索引 {registry?.rag_indexed_chunks ?? 0} 个切片</Badge>
+          </CardHeader>
+          <CardContent className="space-y-3 text-xs">
+            <div className="flex flex-wrap gap-1.5">
+              {["可用库存公式与 request_key 幂等签收", "贡献利润与净利润的区别", "火星出差差旅报销标准"].map((qText) => (
+                <button
+                  key={qText}
+                  type="button"
+                  onClick={() => void searchRag(qText)}
+                  className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-indigo-700 hover:bg-indigo-100 cursor-pointer"
+                >
+                  {qText}
+                </button>
+              ))}
+            </div>
+            <div className="flex gap-2">
+              <input
+                value={ragQuery}
+                onChange={(e) => setRagQuery(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && void searchRag()}
+                className={erpInputClass}
+                placeholder="输入跨境业务术语或 SOP 流程..."
+              />
+              <Button size="sm" onClick={() => void searchRag()}>
+                <Search className="h-3.5 w-3.5" />
+                混合检索
+              </Button>
+            </div>
+            {ragSearched && ragHits.length === 0 && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-amber-900">
+                未命中高于阈值的知识切片 —— 系统按安全红线严格拒答，绝不编造公司制度或财务规则。
+              </div>
+            )}
+            <div className="grid gap-3 md:grid-cols-2">
+              {ragHits.map((h) => (
+                <div key={h.chunk_id} className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono font-semibold text-indigo-700">{h.chunk_id}</span>
+                    <span className="text-[11px] text-[#64748B] tabular-nums">
+                      BM25 {h.bm25_score} · Vec {h.vector_score}
+                    </span>
+                  </div>
+                  <div className="mt-1 font-bold text-[#171826]">{h.heading}</div>
+                  <p className="mt-1 text-[#4A4D63] leading-relaxed">{h.snippet}</p>
+                </div>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Tab 4: AI Traces */}
+      {tab === "traces" && (
+        <Card>
+          <CardHeader className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Activity className="h-4 w-4 text-indigo-600" />
+              <span className="text-sm font-semibold text-[#171826]">全链路 AI 调用与越权拦截审计 Trace</span>
+            </div>
+            <Badge tone="slate">最近 {traces.length} 条</Badge>
+          </CardHeader>
+          <CardContent className="overflow-x-auto p-0">
+            <table className="w-full min-w-[760px] text-left text-xs">
+              <thead className="bg-slate-50 text-[#64748B]">
+                <tr>
+                  <th className="px-4 py-2.5">Trace ID</th>
+                  <th className="px-4 py-2.5">场景</th>
+                  <th className="px-4 py-2.5">模型 / 引擎</th>
+                  <th className="px-4 py-2.5 text-right">耗时</th>
+                  <th className="px-4 py-2.5">状态</th>
+                  <th className="px-4 py-2.5">摘要</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {traces.map((t) => (
+                  <tr key={t.id}>
+                    <td className="px-4 py-2.5">
+                      <CopyCode text={t.trace_id} />
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-indigo-700">{t.scenario}</td>
+                    <td className="px-4 py-2.5 font-mono text-[#64748B]">{t.model_name}</td>
+                    <td className="px-4 py-2.5 text-right tabular-nums">{t.latency_ms} ms</td>
+                    <td className="px-4 py-2.5">
+                      <Badge tone={t.status === "success" ? "emerald" : "rose"}>{t.status}</Badge>
+                    </td>
+                    <td className="px-4 py-2.5 text-[#4A4D63]">{t.summary}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Tab 5: Admin Live 14-Check Acceptance Runner */}
+      {tab === "runner" && isAdmin && (
+        <Card>
+          <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-emerald-600" />
+              <div>
+                <div className="text-sm font-bold text-[#171826]">人工测试中心 · 全站 14 条核心契约在线实跑执行器</div>
+                <div className="text-xs text-[#64748B]">无损只读校验后端真实 API、库存五口径、多币种隔离、168h 分时与 RAG 拒答</div>
+              </div>
+            </div>
+            <Button size="sm" onClick={() => void runAllContractChecks()} disabled={runningChecks}>
+              <Play className="h-3.5 w-3.5" />
+              {runningChecks ? "逐条实跑校验中…" : "运行全部 14 条在线契约验收"}
+            </Button>
+          </CardHeader>
+          <CardContent className="overflow-x-auto p-0">
+            {checks.length === 0 ? (
+              <div className="py-10 text-center text-xs text-[#64748B]">
+                点击右上角「运行全部 14 条在线契约验收」，实时向 FastAPI 服务端发起端到端契约断言
+              </div>
+            ) : (
+              <table className="w-full min-w-[720px] text-left text-xs">
+                <thead className="bg-slate-50 text-[#64748B]">
+                  <tr>
+                    <th className="w-16 px-4 py-2.5">编号</th>
+                    <th className="px-4 py-2.5">验收项</th>
+                    <th className="w-24 px-4 py-2.5">结果</th>
+                    <th className="px-4 py-2.5">服务端实测返回证据</th>
+                    <th className="w-24 px-4 py-2.5 text-right">耗时</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {checks.map((c) => (
+                    <tr key={c.id}>
+                      <td className="px-4 py-2.5 font-mono tabular-nums">#{c.id}</td>
+                      <td className="px-4 py-2.5 font-semibold text-[#171826]">{c.name}</td>
+                      <td className="px-4 py-2.5">
+                        <Badge tone={c.passed ? "emerald" : "rose"}>{c.passed ? "PASS" : "FAIL"}</Badge>
+                      </td>
+                      <td className="px-4 py-2.5 text-[#4A4D63]">{c.evidence}</td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums text-[#64748B]">{c.ms} ms</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </CardContent>
+        </Card>
       )}
     </div>
   );

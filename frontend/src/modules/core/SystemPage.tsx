@@ -1,6 +1,6 @@
 import { Head } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, RefreshCw, Search, ShieldCheck, UserCog } from "lucide-react";
+import { CheckCircle2, RefreshCw, Search, UserCog } from "lucide-react";
 import {
   apiFetch,
   type AuditLogItem,
@@ -188,14 +188,19 @@ export function SystemPage({
       setResetUser(null);setPassword("");await loadAll();
     }catch(e){setErr(e instanceof Error?e.message:String(e))}
   }
+  const [roleKey,setRoleKey]=useState("");
+  const [scopeUser,chooseScope]=useState("");
+  const scoped=users.find(u=>u.id===scopeUser)??users.find(u=>u.role!=="admin");
+  const activeRole=roles.find(r=>r.role===roleKey)??roles.find(r=>r.role!=="admin");
   return (
     <div className="v214 system">
       <Head title="系统管理" sub="组织、授权与审计 · 本地演示"/>
-      {resetUser&&<AccessibleModal title={"重置密码 · "+resetUser.username} onClose={()=>{setResetUser(null);setPassword("")}}>
-        <p>更改后请使用新密码登录，演示快捷登录可能失效。</p>
-        <input className={erpInputClass} type="password" autoComplete="new-password" placeholder="新密码" value={password} onChange={e=>setPassword(e.target.value)} maxLength={128}/>
+      {resetUser&&<AccessibleModal title={"重置密码 · "+resetUser.display_name} onClose={()=>{setResetUser(null);setPassword("")}}
+        footer={<><Button variant="outline" onClick={()=>{setResetUser(null);setPassword("")}}>取消</Button>
+        <Button disabled={password.trim().length<6} onClick={()=>void resetPassword()}>确认保存</Button></>}>
+        <label className="mt-4"><span>演示密码（至少 6 位）</span>
+        <input className={erpInputClass} type="password" autoComplete="new-password" placeholder="新密码" value={password} onChange={e=>setPassword(e.target.value)} maxLength={128}/></label>
         {err&&<p role="alert">{err}</p>}
-        <Button disabled={!password.trim()} onClick={()=>void resetPassword()}>确认重置</Button>
       </AccessibleModal>}
       <SubTabs
         active={tab}
@@ -249,7 +254,7 @@ export function SystemPage({
         </CardContent>
       </Card>}
       {tab==="rules"&&<Card>
-        <CardHeader>审批流与业务规则<p className="text-xs">审批分工取自当前角色授权。更改权限请前往「角色与菜单权限」。</p></CardHeader>
+        <CardHeader>订单规则、业务配置与审批路线<p className="text-xs">审批分工取自当前角色授权。更改权限请前往「角色与菜单权限」。</p></CardHeader>
         <CardContent>
           <table className="min-w-[620px]"><thead><tr><th>业务</th><th>发起岗位</th><th>复核或执行岗位</th><th>生效条件</th></tr></thead>
           <tbody>{[["采购订单","purchase","final","审批通过后方可收货"],["请款与付款","final","refund","终审后由财务登记水单，审批与付款分离"],["广告变更","ads","final","草稿经终审生效"],["售后退款","ops","refund","核对原收、已退与在审占额"]].map(([name,first,last,note])=>
@@ -258,6 +263,21 @@ export function SystemPage({
       </Card>}
       {tab==="scope" && (
         <Card>
+          <div className="d-head"><div><h3>员工数据范围</h3><p>仅可在授权范围内选择店铺和仓库。提交后写入审计日志。</p></div>
+          {scoped&&scoped.role!=="admin"&&<Button onClick={()=>{const u=scoped;
+                            setEditingUser(u);
+                            setUserForm({
+                              username: u.username,
+                              display_name: u.display_name,
+                              role: u.role,
+                              allowed_store_ids: u.allowed_store_ids,
+                              allowed_warehouse_ids: u.allowed_warehouse_ids,
+                              status: u.status || "active",
+                            });
+          }}>编辑授权范围</Button>}</div>
+          <label>员工　<select value={scoped?.id||""} onChange={e=>chooseScope(e.target.value)}>{users.map(u=><option key={u.id} value={u.id}>{u.display_name} · {u.username}</option>)}</select></label>
+          {scoped&&<div className="my-4 grid gap-4">{[["授权店铺",scoped.allowed_store_ids,["store-amz-us","store-amz-uk"]],["授权仓库",scoped.allowed_warehouse_ids,["wh-sz-cn","wh-fba-us","wh-fba-uk"]]].map(([name,value,ids])=>
+            <div key={String(name)}><b>{name}</b><div className="mt-2 flex flex-wrap gap-3">{(ids as string[]).map(id=><label key={id} className="rounded-lg border border-slate-200 px-3 py-2"><input type="checkbox" disabled checked={value==="*"||String(value).split(",").includes(id)}/> {id.toUpperCase().replace(/^(WH|STORE)-/,"")}</label>)}</div></div>)}</div>}
           <CardHeader className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <UserCog className="h-4 w-4 text-indigo-600" />
@@ -345,16 +365,12 @@ export function SystemPage({
 
       {tab === "roles" && (
         <div className="space-y-3">
-          {roles.map((r) => {
+          {roles.filter(r=>r===activeRole).map((r) => {
             const isAdmin = r.role === "admin";
             return (
               <Card key={r.role}>
                 <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <ShieldCheck className="h-4 w-4 text-indigo-600" />
-                    <span className="text-sm font-bold text-[#171826]">{r.title}</span>
-                    <Badge tone="indigo">{r.role}</Badge>
-                  </div>
+                  <div><h3>发布角色权限</h3><p className="text-xs">系统管理员权限锁定。发布后重新切换账号加载授权。</p></div>
                   <div className="flex items-center gap-2">
                     <label className="flex items-center gap-1.5 text-xs text-[#64748B]">
                       默认着陆模块:
@@ -377,8 +393,9 @@ export function SystemPage({
                   </div>
                 </CardHeader>
                 <CardContent className="space-y-3 text-xs">
+                  <label>选择岗位　<select value={r.role} onChange={e=>setRoleKey(e.target.value)}>{roles.map(item=><option key={item.role} value={item.role}>{item.title} · {item.role}</option>)}</select></label>
                   <div>
-                    <div className="mb-1.5 font-semibold text-[#64748B]">可见业务模块 (allowed_modules)：</div>
+                    <div className="mt-5 mb-2 font-semibold">一级菜单</div>
                     <div className="flex flex-wrap gap-2">
                       {ALL_MODULES.map((m) => {
                         const checked = r.allowed_modules.includes(m.key);
@@ -449,8 +466,8 @@ export function SystemPage({
           })}
         </div>
       )}
-
-      {tab==="audit" && <div className="v-row">
+      {tab==="audit"&&(<Card>
+        <div className="d-head"><div><h3>全局审计日志</h3><p>会话、关键业务操作和审批记录 · 按当前授权范围过滤。</p></div><div className="flex gap-2">
           <CsvExportButton
             filename="system_audit_logs.csv"
             headers={["时间", "操作人", "角色", "动作", "资源类型", "资源ID", "结果", "详情"]}
@@ -470,11 +487,8 @@ export function SystemPage({
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             刷新
           </Button>
-      </div>}
-      {tab === "audit" && (
-        <Card>
-          <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-sm font-semibold text-[#171826]">全链路安全与业务审计流水</span>
+        </div></div>
+        <CardHeader className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <select
                 value={prefixFilter}
@@ -558,8 +572,19 @@ export function SystemPage({
       )}
 
       {(editingUser || creatingUser) && (
-        <AccessibleModal
-          title={creatingUser ? "新增员工账号" : `编辑员工授权 · ${editingUser?.display_name}`}
+        <AccessibleModal footer={<>
+<Button
+                variant="outline"
+                onClick={() => {
+                  setEditingUser(null);
+                  setCreatingUser(false);
+                }}
+              >
+                取消
+              </Button>
+              <Button onClick={() => void saveEmployee()}>保存授权变更</Button>
+          </>}
+          title={creatingUser ? "新增演示员工" : `编辑员工授权 · ${editingUser?.display_name}`}
           subtitle="店铺范围填 * 或逗号分隔 store-amz-us,store-amz-uk；仓库范围填 * 或 wh-sz-cn,wh-fba-us,wh-fba-uk"
           onClose={() => {
             setEditingUser(null);
@@ -658,19 +683,7 @@ export function SystemPage({
                 ))}
               </div>
             </label>
-            <div className="flex justify-end gap-2 pt-3">
-              <Button
-                variant="outline"
-                onClick={() => {
-                  setEditingUser(null);
-                  setCreatingUser(false);
-                }}
-              >
-                取消
-              </Button>
-              <Button onClick={() => void saveEmployee()}>保存授权变更</Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
     </div>

@@ -1,9 +1,9 @@
+import { RuleDialog } from "./RuleDialog";
 import { ChartCard, Head, Metrics, Delta, Plot, Ring, Switch } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
 import {
   CheckCircle2,
   Eye,
-  Play,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -32,7 +32,7 @@ import {
   erpInputClass,
   erpSelectClass,
 } from "@/components/ui/primitives";
-import { DonutBreakdownChart } from "@/components/ui/charts";
+
 import { AIPanel } from "@/components/ai/AIPanel";
 
 type AdsTab =
@@ -82,8 +82,11 @@ export function AdsWorkspace({
   const [readonlyListing, setReadonlyListing] = useState<any | null>(null);
 
   const [daypartData, setDaypartData] = useState<any | null>(null);
+  const [editingRule,setEditingRule]=useState<string|null>(null);
   const [rules, setRules] = useState<any[]>([]);
-  const [dryRunRes, setDryRunRes] = useState<any | null>(null);
+  const [trial, setTrial] = useState<{store: string; user: typeof userVersion; result: any} | null>(null);
+  const [runningRules, setRunningRules] = useState(false);
+  const dryRunRes = trial?.store === storeId && trial.user === userVersion ? trial.result : null;
   const [assetsData, setAssetsData] = useState<any | null>(null);
   const [offsiteData, setOffsiteData] = useState<any | null>(null);
   const [billingData, setBillingData] = useState<{ drafts: any[]; batches: any[] }>({ drafts: [], batches: [] });
@@ -180,16 +183,11 @@ export function AdsWorkspace({
       } else if (tab === "dayparting") {
         setDaypartData(await apiFetch<any>(`/api/sales-ads/ads/dayparting?store_id=${storeId}`));
       } else if (tab === "rules") {
+        setTrial(null);
         if (canWriteAds) {
           const rRes = await apiFetch<{ items: any[] }>("/api/sales-ads/ads/rules");
           setRules(rRes.items || []);
         }
-        setDryRunRes(
-          await apiFetch<any>("/api/sales-ads/ads/rules/dry-run", {
-            method: "POST",
-            body: JSON.stringify({ store_id: storeId, create_drafts: false }),
-          }),
-        );
       } else if (tab === "assets") {
         setAssetsData(await apiFetch<any>(`/api/sales-ads/ads/placements-assets?store_id=${storeId}&ad_type=ALL`));
       } else if (tab === "offsite") {
@@ -317,6 +315,8 @@ export function AdsWorkspace({
   }
 
   async function handleDryRun(createDrafts: boolean) {
+    if (runningRules) return;
+    setRunningRules(true);
     setErr(null);
     setNotice(null);
     try {
@@ -324,13 +324,15 @@ export function AdsWorkspace({
         method: "POST",
         body: JSON.stringify({ store_id: storeId, create_drafts: createDrafts }),
       });
-      setDryRunRes(res);
+      setTrial({ store: storeId, user: userVersion, result: res });
       if (createDrafts) {
         setNotice(`已将 ${res.drafts?.length || 0} 条规则命中项生成待审批草稿，小样本词已自动跳过保护`);
         await loadBase();
       }
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRunningRules(false);
     }
   }
 
@@ -441,8 +443,12 @@ export function AdsWorkspace({
   };
   const pendingDraftCount = billingData.drafts.filter((d) => d.status === "pending_approval").length;
 
+
+  const outside=(offsiteData?.items||[]).filter((r:any)=>r.currency===currency);
+  const spendTotal=outside.reduce((n:number,r:any)=>n+r.spend,0);
+  const attributedTotal=outside.reduce((n:number,r:any)=>n+r.attributed_sales,0);
   return (
-    <div className="v214 ads">
+    <div className={tab==="dashboard"?"v214 ads":"v214 ads ads-detail"}>
       <Head title="广告中心" sub="7d_click · 本地投放演示 · 变更需人工审批" info={<>
               <p>1. ACOS = SUM(spend) / SUM(attributed_sales)，ROAS = SUM(attributed_sales) / SUM(spend)，必须先按同店铺、同币种、同归因窗口聚合再求比。</p>
               <p>2. 小样本保护红线：点击不足 10 次的词禁止批量否词或自动降价。</p>
@@ -484,7 +490,7 @@ export function AdsWorkspace({
         <label>币种<select value={storeId} onChange={e=>switchStore(e.target.value)}>
           {stores.map(s=><option key={s.id} value={s.id}>{s.currency}</option>)}
         </select></label>
-        <label>广告类型
+        {tab==="dashboard"&&<><label>广告类型
           <select
             aria-label="选择广告类型"
             value={adType}
@@ -504,7 +510,11 @@ export function AdsWorkspace({
             <option value={14}>近 14 天</option>
             <option value={30}>近 30 天</option>
           </select>
-        </label>
+        </label></>}
+        {["campaigns","dayparting"].includes(tab)&&<label>当前活动
+          <select aria-label="当前广告活动" value={selectedCampId} onChange={e=>{setSelectedCampId(e.target.value);setSelectedKwIds([])}}>
+            {campaigns.map(c=><option key={c.id} value={c.id}>{c.ad_type} · {c.campaign_name}</option>)}
+          </select></label>}
       </div>
       {err && <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">{err}</div>}
       {notice && (
@@ -545,7 +555,7 @@ export function AdsWorkspace({
         <Card>
           <CardHeader className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <div className="text-sm font-semibold text-[#171826]">广告活动列表（SP / SB / SD · 实时联动 FBA 可售覆盖天数）</div>
+              <div>广告活动 · {currency==="USD"?"US":"UK"}</div>
               <div className="text-xs text-[#64748B]">点击行切换当前选中活动；预算变更进入人工审批草稿队列</div>
             </div>
             <div className="flex items-center gap-2">
@@ -716,7 +726,7 @@ export function AdsWorkspace({
             <Card>
               <CardHeader className="flex items-center justify-between">
                 <span className="text-sm font-semibold text-[#171826]">
-                  {kwPill === "keyword" ? "投放关键词竞价与样本状态" : "买家真实搜索词报告（勾选烧钱词提交否词审批）"}
+                  {kwPill==="keyword"?"投放关键词竞价":"买家搜索词报告"}<p className="text-xs">按当前站点统计，勾选搜索词后可提交否词草稿。</p>
                 </span>
                 <Badge tone="amber">点击 &lt; 10 次触发小样本保护</Badge>
               </CardHeader>
@@ -823,7 +833,7 @@ export function AdsWorkspace({
           <Card>
             <CardHeader className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <div className="text-sm font-semibold text-[#171826]">7 × 24（168 小时）站点本地时区转化热力图</div>
+                <div>7 × 24 小时分时调价与预算</div>
                 <div className="text-xs text-[#64748B]">
                   站点时区：<b className="font-mono text-indigo-700">{daypartData.timezone}</b> · 高转化晚高峰 18:00–22:00 深色标记
                 </div>
@@ -907,45 +917,44 @@ export function AdsWorkspace({
         </div>
       )}
 
+      {editingRule!==null&&canWriteAds&&<RuleDialog rule={rules.find(r=>r.id===editingRule)} currency={currency}
+        close={()=>setEditingRule(null)} saved={()=>{setEditingRule(null);void loadTabSpecific()}}/>}
       {tab === "rules" && (
         <div className="space-y-4">
           <Card>
-            <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+            <div className="d-head">
               <div>
-                <div className="text-sm font-semibold text-[#171826]">库存与投产联动自动化规则引擎</div>
-                <div className="text-xs text-[#64748B]">试跑仅评估命中与小样本保护项；生成草稿后仍由人工终审拍板</div>
+                <h3>自动化投放规则 · {currency === "USD" ? "US" : "UK"}</h3>
+                <p>试跑扫描本站授权的启用活动，不直接改变投放。点击不足 10 次始终禁止自动否词。</p>
               </div>
-              <div className="flex items-center gap-2">
-                <Button size="sm" variant="outline" onClick={() => void handleDryRun(false)}>
-                  <Play className="h-3.5 w-3.5" />
-                  规则试跑 (Dry-Run)
+              <div className="flex flex-wrap items-center gap-2">
+                {canWriteAds && <Button size="sm" variant="outline" onClick={() => setEditingRule("")}>新建规则</Button>}
+                <Button size="sm" disabled={runningRules} onClick={() => void handleDryRun(false)}>
+                  {runningRules ? "处理中…" : "一键试跑规则"}
                 </Button>
-                {canWriteAds && (
-                  <Button size="sm" onClick={() => void handleDryRun(true)}>
+                {canWriteAds && !!dryRunRes?.hits?.length && (
+                  <Button size="sm" variant="outline" disabled={runningRules} onClick={() => void handleDryRun(true)}>
                     一键生成待批草稿
                   </Button>
                 )}
               </div>
-            </CardHeader>
-            {rules.length > 0 && (
-              <CardContent className="grid gap-2.5 md:grid-cols-2 text-xs">
-                {rules.map((r) => (
-                  <div key={r.id} className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
-                    <div>
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-mono font-bold text-indigo-700">{r.rule_code}</span>
-                        <span className="font-semibold text-[#171826]">{r.name}</span>
-                      </div>
-                      <div className="mt-1 text-[#64748B]">{r.condition_text}</div>
-                    </div>
-                    {canWriteAds && (
-                      <Button size="sm" variant="outline" onClick={() => void handleToggleRule(r)}>
-                        {r.enabled ? "已启用" : "已停用"}
-                      </Button>
-                    )}
-                  </div>
-                ))}
-              </CardContent>
+            </div>
+            {canWriteAds && rules.length > 0 && (
+              <div className="overflow-auto"><table><thead><tr><th>名称</th><th>条件与动作</th><th>状态</th><th>操作</th></tr></thead>
+                <tbody>{rules.map(r => (
+                  <tr key={r.id}>
+                    <td title={r.rule_code}>{r.name}</td>
+                    <td>{r.condition_text}{r.action_type === "negative_keyword" ? " → 否词"
+                      : r.action_type === "skip" || /预算[上下]调/.test(r.condition_text) || r.params?.percent == null ? ""
+                      : " → " + (r.action_type === "decrease_budget" ? "降" : "加") + "预算 " + r.params.percent + "%"}</td>
+                    <td><Badge tone={r.enabled ? "emerald" : "slate"}>{r.enabled ? "启用" : "停用"}</Badge></td>
+                    <td>
+                      <Button size="sm" variant="outline" onClick={() => setEditingRule(r.id)}>编辑</Button>{" "}
+                      <Button size="sm" variant="outline" onClick={() => void handleToggleRule(r)}>{r.enabled ? "停用" : "启用"}</Button>
+                    </td>
+                  </tr>
+                ))}</tbody>
+              </table></div>
             )}
           </Card>
 
@@ -997,23 +1006,11 @@ export function AdsWorkspace({
       )}
 
       {tab === "assets" && assetsData && (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[360px_minmax(0,1fr)]">
-          <Card>
-            <CardHeader>
-              <span className="text-sm font-semibold text-[#171826]">广告版位花费分布</span>
-            </CardHeader>
-            <CardContent>
-              <DonutBreakdownChart
-                centerTitle="版位总花费"
-                slices={(assetsData.placements || []).map((p: any, i: number) => ({
-                  label: p.placement,
-                  value: Number(p.spend || 0),
-                  color: ["#4F46E5", "#0EA5E9", "#F59E0B"][i % 3],
-                }))}
-              />
-            </CardContent>
+        <div className="grid min-w-0 gap-4">
+          <Card><div className="d-head"><div><h3>广告位表现 · {currency}</h3><p>按当前授权站点汇总版位花费，缺少的维度保留为空。</p></div></div>
+            <table><thead><tr><th>广告位</th><th>曝光量</th><th>点击</th><th>广告花费</th><th>归因销售额</th></tr></thead>
+            <tbody>{(assetsData.placements||[]).map((p:any)=><tr key={p.placement}><td>{p.placement}</td><td>{p.impressions??"—"}</td><td>{p.clicks??"—"}</td><td>{fmtMoney(p.spend,currency)}</td><td>{p.attributed_sales==null?"—":fmtMoney(p.attributed_sales,currency)}</td></tr>)}</tbody></table>
           </Card>
-
           <Card>
             <CardHeader className="flex items-center justify-between">
               <span className="text-sm font-semibold text-[#171826]">SP / SB / SD 创意素材库</span>
@@ -1065,7 +1062,7 @@ export function AdsWorkspace({
         <Card>
           <CardHeader className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <div className="text-sm font-semibold text-[#171826]">站外推广与红人寄样归因（TikTok Shop / Meta / KOL）</div>
+              <div>站外引流与社媒投放</div>
               <div className="text-xs text-[#64748B]">按币种独立计算站外引流 ROI，不混入站内 SP/SB/SD 广告分子分母</div>
             </div>
             {canWriteAds && (
@@ -1075,6 +1072,7 @@ export function AdsWorkspace({
               </Button>
             )}
           </CardHeader>
+          <div className="d-stats"><div>合计花费<strong>{fmtMoney(spendTotal,currency)}</strong></div><div>归因销售<strong>{fmtMoney(attributedTotal,currency)}</strong></div><div>综合 ROI<strong>{spendTotal?fmtPct((attributedTotal-spendTotal)*100/spendTotal):"—"}</strong></div></div>
           <CardContent className="overflow-x-auto p-0">
             <table className="w-full min-w-[720px] text-left text-xs">
               <thead className="bg-slate-50 text-[#64748B]">
@@ -1119,7 +1117,7 @@ export function AdsWorkspace({
         <div className="space-y-4">
           <Card>
             <CardHeader className="flex items-center justify-between">
-              <span className="text-sm font-semibold text-[#171826]">广告动作草稿审批台（预算 / 否词 / 分时绑定）</span>
+              <div>广告审批台<p className="text-xs">本地记录 · 不直连平台 API · 按草稿核对进度与变更</p></div>
               <Badge tone="indigo">批准后实时写回本地广告活动与词表</Badge>
             </CardHeader>
             <CardContent className="space-y-2.5 text-xs">
@@ -1209,8 +1207,13 @@ export function AdsWorkspace({
 
       {/* Modals */}
       {budgetModalCamp && (
-        <AccessibleModal
-          title={`提交预算调整草稿 · ${budgetModalCamp.campaign_name}`}
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setBudgetModalCamp(null)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleSubmitBudgetDraft()}>提交审批草稿</Button>
+          </>}
+          title={`发起广告预算变更草稿 · ${budgetModalCamp.campaign_name}`}
           subtitle="提交后进入待审批队列，不直接改写线上预算"
           onClose={() => setBudgetModalCamp(null)}
           maxWidth="max-w-md"
@@ -1239,19 +1242,18 @@ export function AdsWorkspace({
                 className={erpInputClass}
               />
             </label>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setBudgetModalCamp(null)}>
-                取消
-              </Button>
-              <Button onClick={() => void handleSubmitBudgetDraft()}>提交审批草稿</Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
 
       {newCampOpen && (
-        <AccessibleModal title="新建广告活动" onClose={() => setNewCampOpen(false)} maxWidth="max-w-md">
-          <div className="space-y-3 text-xs">
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setNewCampOpen(false)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleCreateCampaign()}>创建活动</Button>
+          </>} title="新建广告活动 · 本地向导" onClose={() => setNewCampOpen(false)} maxWidth="max-w-md">
+          <div className="space-y-3 text-xs"><div className="d-note">01　选择投放范围 · {stores.find(s=>s.id===storeId)?.store_code}</div>
             <label className="block space-y-1">
               <span className="font-medium text-slate-700">广告类型</span>
               <select
@@ -1295,18 +1297,20 @@ export function AdsWorkspace({
                 className={erpInputClass}
               />
             </label>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setNewCampOpen(false)}>
-                取消
-              </Button>
-              <Button onClick={() => void handleCreateCampaign()}>创建活动</Button>
-            </div>
+
+            <label><span>竞价策略</span><select value={campForm.bidding_strategy} onChange={e=>setCampForm({...campForm,bidding_strategy:e.target.value})}>
+              <option value="dynamic_down_only">动态只降</option><option value="dynamic_up_and_down">提高和降低</option><option value="fixed">固定</option></select></label>
           </div>
         </AccessibleModal>
       )}
 
       {newAssetOpen && (
-        <AccessibleModal title="登记新创意素材" onClose={() => setNewAssetOpen(false)} maxWidth="max-w-md">
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setNewAssetOpen(false)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleCreateAsset()}>保存素材</Button>
+          </>} title="新建素材记录" onClose={() => setNewAssetOpen(false)} maxWidth="max-w-md">
           <div className="space-y-3 text-xs">
             <label className="block space-y-1">
               <span className="font-medium text-slate-700">关联 SKU</span>
@@ -1342,18 +1346,19 @@ export function AdsWorkspace({
                 className={erpInputClass}
               />
             </label>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setNewAssetOpen(false)}>
-                取消
-              </Button>
-              <Button onClick={() => void handleCreateAsset()}>保存素材</Button>
-            </div>
+
+            <label><span>版本</span><input maxLength={24} value={assetForm.version_label} onChange={e=>setAssetForm({...assetForm,version_label:e.target.value})}/></label>
           </div>
         </AccessibleModal>
       )}
 
       {newOffsiteOpen && (
-        <AccessibleModal title="新增站外推广归因记录" onClose={() => setNewOffsiteOpen(false)} maxWidth="max-w-md">
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setNewOffsiteOpen(false)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleCreateOffsite()}>保存记录</Button>
+          </>} title="站外投放" onClose={() => setNewOffsiteOpen(false)} maxWidth="max-w-md">
           <div className="space-y-3 text-xs">
             <div className="grid grid-cols-2 gap-2">
               <label className="space-y-1">
@@ -1413,12 +1418,12 @@ export function AdsWorkspace({
                 />
               </label>
             </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setNewOffsiteOpen(false)}>
-                取消
-              </Button>
-              <Button onClick={() => void handleCreateOffsite()}>保存记录</Button>
-            </div>
+
+            <label><span>寄样状态</span><select value={offsiteForm.sample_status} onChange={e=>setOffsiteForm({...offsiteForm,sample_status:e.target.value})}>
+              <option value="not_required">无需寄样</option><option value="pending">待寄样</option><option value="shipped">已寄出</option><option value="delivered">已签收</option></select></label>
+            <label><span>专属折扣码 / 归因链接</span><input maxLength={80} value={offsiteForm.attribution_code} onChange={e=>setOffsiteForm({...offsiteForm,attribution_code:e.target.value})}/></label>
+            <label><span>引流点击</span><input type="number" min="0" value={offsiteForm.clicks} onChange={e=>setOffsiteForm({...offsiteForm,clicks:e.target.value})}/></label>
+            <div className="d-note">本次站外归因按 {currency} 独立计算，站内广告花费不合并。</div>
           </div>
         </AccessibleModal>
       )}

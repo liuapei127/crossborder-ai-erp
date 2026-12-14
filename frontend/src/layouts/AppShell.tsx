@@ -4,7 +4,9 @@ import {
 } from "lucide-react";
 import { BOSS_AGENT_KEYS, apiFetch, type DemoUser, type NavModuleKey, type UserProfile } from "@/lib/api";
 import { AccessibleModal } from "@/components/ui/primitives";
-import { WorkspaceContext } from "@/components/ui/Workspace";
+import { WorkspaceContext } from "@/components/ui/WorkspaceContext";
+import "@/components/ui/prototype.css";
+import "@/components/ui/workspace.css";
 import "./shell.css";
 
 export type NavKey = NavModuleKey;

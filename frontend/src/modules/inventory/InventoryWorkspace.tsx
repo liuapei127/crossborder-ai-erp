@@ -30,7 +30,6 @@ import {
   erpInputClass,
   erpSelectClass,
 } from "@/components/ui/primitives";
-import { HorizontalCompareChart } from "@/components/ui/charts";
 import { AIPanel } from "@/components/ai/AIPanel";
 
 type InvTab = "balances" | "age" | "qc" | "transfers" | "stocktakes" | "txns" | "warehouses";
@@ -407,6 +406,14 @@ export function InventoryWorkspace({
       acc[0]+(fba(b)?0:b.available),acc[1]+(fba(b)?b.available:0),acc[2]+b.reserved,
       acc[3]+b.inbound,acc[4]+b.damaged+b.inspection_hold,Math.max(acc[5],Number(low(b)))],[0,0,0,0,0,0])};
   });
+  const stockFilters=<div className="v-filters" style={{marginBottom:18}}>
+            {["全部仓库","全部 SKU","全部站点","全部风险"].map((name,i)=>
+              <select key={name} value={filters[i]} aria-label={name} onChange={e=>setFilters(filters.map((v,j)=>j===i?e.target.value:v))}>
+                <option value="">{name}</option>{choices[i].map(v=><option key={v}>{v}</option>)}
+              </select>)}
+            <button onClick={()=>setFilters(["","","",""])}>清空筛选</button>
+  </div>;
+  const matchesBalance=(r:any)=>visible.some(b=>b.sku_code===r.sku_code&&b.warehouse_code===r.warehouse_code);
   return (
     <div className="v214 inventory">
       <Head title="库存仓储" sub={"分仓核算 · 本地演示账本 · "+actor(profile)} info={<>
@@ -422,6 +429,13 @@ export function InventoryWorkspace({
         <AIPanel title="Agent 06 · 库存断货与滞销双向健康扫描" result={aiResult} loading={loadingAi} error={null} />
       )}
 
+      {tab!=="balances"&&<div className="d-grid inv-metrics">
+        <button onClick={()=>setTab("warehouses")}>授权仓库<strong>{warehouses.length}</strong><small>仓库主档</small></button>
+        <button onClick={()=>{setFilters(["","","","缺货风险"]);setTab("balances")}}>缺货风险 SKU<strong>{new Set(balances.filter(low).map(b=>b.sku_code)).size}</strong><small>可售覆盖不足 7 天</small></button>
+        <button onClick={()=>setTab("transfers")}>在途件数<strong>{balances.reduce((n,b)=>n+b.inbound,0)}</strong><small>独立于可用库存</small></button>
+        <button onClick={()=>setTab("qc")}>待检件数<strong>{balances.reduce((n,b)=>n+b.inspection_hold,0)}</strong><small>待仓管复检</small></button>
+        <button onClick={()=>setTab("stocktakes")}>待审批单据<strong>{plans.filter(p=>p.status==="draft").length+stocktakes.filter(t=>t.status==="counted").length}</strong><small>调拨与盘点差异</small></button>
+      </div>}
       <SubTabs
         active={tab}
         onChange={setTab}
@@ -447,13 +461,7 @@ export function InventoryWorkspace({
 
       {tab === "balances" && (
         <>
-          <div className="v-filters" style={{marginBottom:18}}>
-            {["全部仓库","全部 SKU","全部站点","全部风险"].map((name,i)=>
-              <select key={name} value={filters[i]} aria-label={name} onChange={e=>setFilters(filters.map((v,j)=>j===i?e.target.value:v))}>
-                <option value="">{name}</option>{choices[i].map(v=><option key={v}>{v}</option>)}
-              </select>)}
-            <button onClick={()=>setFilters(["","","",""])}>清空筛选</button>
-          </div>
+          {stockFilters}
           <div className="vzBoard">
             <Metrics items={["本地可用 A","FBA 可售 B","在途库存","低于安全线"].map((label,i)=>{
               const data=groups.map(g=>g.v[[0,1,3,5][i]]);
@@ -564,26 +572,14 @@ export function InventoryWorkspace({
 
       {tab === "age" && (
         <Card>
-          <CardHeader className="flex items-center justify-between">
-            <span className="text-sm font-semibold text-[#171826]">分仓平均库龄与超期冗余风险分布</span>
-            <Badge tone="slate">按仓库与 SKU 平均库龄分桶估算</Badge>
-          </CardHeader>
-          <CardContent>
-            <HorizontalCompareChart
-              primaryLegend="当前平均库龄 (天)"
-              secondaryLegend="90天超期仓储费红线"
-              rows={ageRows.map((r) => ({
-                id: r.id,
-                label: `${r.sku_code} @ ${r.warehouse_code}`,
-                subLabel: `现存 ${r.on_hand} 件 · 分桶 ${r.age_bucket} 天`,
-                primary: r.avg_age_days || 0,
-                secondary: 90,
-                unit: " 天",
-                status: r.age_risk === "high_90d" ? "danger" : r.age_risk === "watch_60d" ? "warn" : "ok",
-                note: r.age_risk === "high_90d" ? "超 90 天长库龄预警" : undefined,
-              }))}
-            />
-          </CardContent>
+          <div className="d-head"><div><h3>批次与库龄</h3><p>按仓库与 SKU 展示账本平均库龄。缺少原始日期的批次不推算库龄。</p></div>
+            <Button variant="outline" onClick={()=>void runInvAgent()} disabled={loadingAi}>✦ 运行 06</Button></div>
+          {stockFilters}
+          <div className="d-note mb-4">✦ Agent 06 · 库龄预警　{ageRows.filter(r=>matchesBalance(r)&&r.age_risk==="high_90d").length} 个库存项达到 90 天预警线。</div>
+          <div className="overflow-auto"><table><thead><tr><th>仓库</th><th>SKU</th><th>现存</th><th>加权库龄</th><th>库龄段</th><th>风险</th><th>追溯</th></tr></thead>
+          <tbody>{ageRows.filter(matchesBalance).map(r=><tr key={r.id}><td>{r.warehouse_code}</td><td>{r.sku_code}</td><td>{r.on_hand} 件</td><td>{r.avg_age_days??"—"} 天</td><td>{r.age_bucket}</td><td>
+          <Badge tone={r.age_risk==="high_90d"?"rose":r.age_risk==="watch_60d"?"amber":"emerald"}>{r.age_risk==="high_90d"?"高库龄":r.age_risk==="watch_60d"?"关注":"正常"}</Badge></td>
+          <td><button className="v-link" onClick={()=>{setFilters([r.warehouse_code,r.sku_code,"",""]);setTab("txns")}}>查看流水</button></td></tr>)}</tbody></table></div>
         </Card>
       )}
 
@@ -593,7 +589,7 @@ export function InventoryWorkspace({
             {/* Pending RMA Returns for QC */}
             <Card>
               <CardHeader className="flex items-center justify-between">
-                <span className="text-sm font-semibold text-[#171826]">待清点质检退货包裹 ({qcData.pending_returns.length})</span>
+            <div>入库核验与待检复检<p className="text-xs">待清点质检退货包裹（{qcData.pending_returns.length}） · 退货、采购到货和复检分别入账</p></div>
                 <Badge tone="amber">次品严格入 damaged，不入可用库存</Badge>
               </CardHeader>
               <CardContent className="space-y-2.5 text-xs">
@@ -733,7 +729,7 @@ export function InventoryWorkspace({
         <Card>
           <CardHeader className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <div className="text-sm font-semibold text-[#171826]">国内仓 → 海外 FBA 头程调拨计划（草稿 → 审批锁库 → 发运 → 分批签收）</div>
+              <div className="text-sm font-semibold">调拨与发仓计划</div>
               <div className="text-xs text-[#64748B]">锁库阶段占用国内仓 reserved；发运扣减国内现存并增加目的仓 inbound</div>
             </div>
             {canPlan && (
@@ -843,7 +839,7 @@ export function InventoryWorkspace({
         <Card>
           <CardHeader className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <div className="text-sm font-semibold text-[#171826]">仓库独立盘点快照与差异过账</div>
+              <div className="text-sm font-semibold">盘点与差异调整</div>
               <div className="text-xs text-[#64748B]">冻结账面快照 → 录入实盘数 → 差异自动生成 adjustment 流水</div>
             </div>
             {canStock && (
@@ -911,7 +907,12 @@ export function InventoryWorkspace({
       )}
 
       {tab === "txns" && (
-        <Card>
+        <><Card>
+          <div className="d-head"><div><h3>账实复算</h3><p>现存 − 预留 − 次品 − 待检 = 可用库存。在途独立核算。</p></div></div>
+          {stockFilters}
+          <div className="grid gap-3 md:grid-cols-2">{visible.map(b=><div key={b.id} className="rounded-xl border border-slate-200 p-3"><b>{b.warehouse_code} · {b.sku_code}</b>
+          <p>{b.on_hand} − {b.reserved} − {b.damaged} − {b.inspection_hold} = {b.available} 件</p></div>)}</div>
+        </Card><Card className="mt-4">
           <CardHeader className="flex items-center justify-between">
             <span className="text-sm font-semibold text-[#171826]">不可篡改库存事务流水（含操作人岗位与幂等键 request_key）</span>
             <Badge tone="sky">最近 {txns.length} 条</Badge>
@@ -930,7 +931,7 @@ export function InventoryWorkspace({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {txns.map((t) => (
+                {txns.filter(t=>(!filters[0]||filters[0]===t.warehouse_code)&&(!filters[1]||filters[1]===t.sku_code)).map((t) => (
                   <tr key={t.id} className="hover:bg-slate-50/70">
                     <td className="px-4 py-2.5">
                       <CopyCode text={t.txn_no} />
@@ -961,29 +962,30 @@ export function InventoryWorkspace({
               </tbody>
             </table>
           </CardContent>
-        </Card>
+        </Card></>
       )}
 
       {tab === "warehouses" && (
-        <div className="grid gap-3 sm:grid-cols-3">
-          {warehouses.map((w) => (
-            <Card key={w.id}>
-              <CardContent className="space-y-2 p-4 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="font-mono text-sm font-bold text-indigo-700">{w.code}</span>
-                  <Badge tone="emerald">{w.status}</Badge>
-                </div>
-                <div className="font-semibold text-[#171826]">{w.name}</div>
-                <div className="text-[#64748B]">仓库类型：{w.warehouse_type}</div>
-              </CardContent>
-            </Card>
-          ))}
-        </div>
+        <Card>
+          <div className="d-head"><div><h3>仓库主档</h3><p>演示配置 · 仅展示当前岗位授权仓库。</p></div></div>
+          <div className="overflow-auto"><table><thead><tr><th>仓库 / 编码</th><th>类型</th><th>现存</th><th>可用</th><th>状态</th><th>操作</th></tr></thead>
+            <tbody>{warehouses.map(w=>{
+              const rows=balances.filter(b=>b.warehouse_code===w.code);
+              return <tr key={w.id}><td><b>{w.name}</b><br/>{w.code}</td><td>{w.warehouse_type}</td>
+              <td>{rows.reduce((n,b)=>n+b.on_hand,0)}</td><td>{rows.reduce((n,b)=>n+b.available,0)}</td>
+              <td><Badge tone="emerald">{w.status}</Badge></td><td><button className="v-link" onClick={()=>{setFilters([w.code,"","",""]);setTab("balances")}}>看库存</button></td></tr>
+            })}</tbody></table></div>
+        </Card>
       )}
 
       {/* Modals */}
       {qcReturnModal && (
-        <AccessibleModal
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setQcReturnModal(null)}>
+                取消
+              </Button>
+              <Button onClick={() => void submitReturnQc()}>确认质检入库</Button>
+          </>}
           title={`退货包裹质检过账 · ${qcReturnModal.return_no}`}
           subtitle={`SKU: ${qcReturnModal.sku_code} · 待收上限 ${qcReturnModal.remaining_qty} 件（实收合计须大于 0）`}
           onClose={() => setQcReturnModal(null)}
@@ -1030,18 +1032,17 @@ export function InventoryWorkspace({
                 className={`${erpInputClass} font-mono`}
               />
             </label>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setQcReturnModal(null)}>
-                取消
-              </Button>
-              <Button onClick={() => void submitReturnQc()}>确认质检入库</Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
 
       {holdModal && (
-        <AccessibleModal
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setHoldModal(null)}>
+                取消
+              </Button>
+              <Button onClick={() => void submitHoldRelease()}>确认放行</Button>
+          </>}
           title={`待检品复检放行 · ${holdModal.sku_code}`}
           subtitle={`当前仓库待检冻结数：${holdModal.inspection_hold} 件`}
           onClose={() => setHoldModal(null)}
@@ -1078,18 +1079,17 @@ export function InventoryWorkspace({
                 className={`${erpInputClass} font-mono`}
               />
             </label>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setHoldModal(null)}>
-                取消
-              </Button>
-              <Button onClick={() => void submitHoldRelease()}>确认放行</Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
 
       {poReceiveModal && (
-        <AccessibleModal
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setPoReceiveModal(null)}>
+                取消
+              </Button>
+              <Button onClick={() => void submitPoReceive()}>确认收货入库</Button>
+          </>}
           title={`采购到货质检入库 · ${poReceiveModal.po_no}`}
           onClose={() => setPoReceiveModal(null)}
           maxWidth="max-w-md"
@@ -1149,32 +1149,32 @@ export function InventoryWorkspace({
                 className={`${erpInputClass} font-mono`}
               />
             </label>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setPoReceiveModal(null)}>
-                取消
-              </Button>
-              <Button onClick={() => void submitPoReceive()}>确认收货入库</Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
 
       {countWarehouse !== null && canStock && (
-        <AccessibleModal title="新建盘点" onClose={()=>{if(!creatingCount)setCountWarehouse(null)}} maxWidth="max-w-md">
-          <label>盘点仓库
+        <AccessibleModal title="新建独立盘点快照" onClose={()=>{if(!creatingCount)setCountWarehouse(null)}}
+          footer={<><Button variant="outline" disabled={creatingCount} onClick={()=>setCountWarehouse(null)}>取消</Button>
+            <Button disabled={!countWarehouse || creatingCount} onClick={()=>void handleCreateStocktake()}>生成盘点快照</Button></>}>
+          <label className="mt-4"><span>盘点仓库</span>
             <select className={erpSelectClass} value={countWarehouse} disabled={creatingCount}
               onChange={e=>setCountWarehouse(e.target.value)}>
               <option value="">请选择仓库</option>
               {warehouses.map(w=><option key={w.id} value={w.id}>{w.code} · {w.name}</option>)}
             </select>
           </label>
-          <p className="my-4 text-sm">创建当前库存快照。录入实盘数量并审批过账后才调整库存。</p>
+          <p className="d-note mt-4">按建单瞬间的库存生成独立快照。请逐行核对同一时点的实盘数量，审批过账后才会调整库存。盘点期间仍可查看库存流水和出入库单据。</p>
           {countError && <p role="alert">{countError}</p>}
-          <Button disabled={!countWarehouse || creatingCount} onClick={()=>void handleCreateStocktake()}>生成盘点快照</Button>
         </AccessibleModal>
       )}
       {scanOpen && (
-        <AccessibleModal title="PDA 扫码快捷出库" onClose={() => setScanOpen(false)} maxWidth="max-w-md">
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setScanOpen(false)}>
+                取消
+              </Button>
+              <Button onClick={() => void submitScanOutbound()}>确认扫码出库</Button>
+          </>} title="PDA 扫码快捷出库" onClose={() => setScanOpen(false)} maxWidth="max-w-md">
           <div className="space-y-3 text-xs">
             <label className="block space-y-1">
               <span className="font-medium text-slate-700">出库仓库</span>
@@ -1224,18 +1224,17 @@ export function InventoryWorkspace({
                 />
               </label>
             </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setScanOpen(false)}>
-                取消
-              </Button>
-              <Button onClick={() => void submitScanOutbound()}>确认扫码出库</Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
 
       {newPlanOpen && (
-        <AccessibleModal title="新建国内仓 → 海外 FBA 头程调拨计划" onClose={() => setNewPlanOpen(false)} maxWidth="max-w-md">
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setNewPlanOpen(false)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleCreatePlan()}>保存计划草稿</Button>
+          </>} title="新建调拨计划 · 演示" onClose={() => setNewPlanOpen(false)} maxWidth="max-w-md">
           <div className="space-y-3 text-xs">
             <div className="grid grid-cols-2 gap-2">
               <label className="space-y-1">
@@ -1287,18 +1286,33 @@ export function InventoryWorkspace({
                 />
               </label>
             </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setNewPlanOpen(false)}>
-                取消
-              </Button>
-              <Button onClick={() => void handleCreatePlan()}>保存计划草稿</Button>
+
+            <div className="overflow-auto my-3">
+              <table><thead><tr><th>SKU</th><th>源仓可调</th><th>目的仓可用 / 在途</th><th>覆盖</th><th>计划数量</th></tr></thead>
+              <tbody>{balances.filter(b=>b.warehouse_id===planForm.to_warehouse_id).map(b=>{
+                const from=balances.find(r=>r.sku_id===b.sku_id&&r.warehouse_id===planForm.from_warehouse_id);
+                return <tr key={b.id}><td><button className="text-indigo-700 font-semibold" onClick={()=>setPlanForm({...planForm,sku_id:b.sku_id})}>{b.sku_code}</button></td>
+                  <td>{from?.available??0}</td><td>{b.available} / {b.inbound}</td><td>{b.cover_days??"—"} 天</td>
+                  <td>{planForm.sku_id===b.sku_id?planForm.planned_qty:"—"}</td></tr>
+              })}</tbody></table>
+            </div>
+            <div className="d-note">12 + 06 · 先核对现货可调量与运输时效，覆盖不足时复核新增采购。未发运的中转库存不冲抵海外可售库存。</div>
+            <div className="d-fields mt-3">
+              <label><span>承运商</span><input value={planForm.carrier} onChange={e=>setPlanForm({...planForm,carrier:e.target.value})}/></label>
+              <label><span>渠道编码</span><input value={planForm.channel_code} onChange={e=>setPlanForm({...planForm,channel_code:e.target.value})}/></label>
+              <label><span>计划到货日</span><input type="date" value={planForm.planned_eta} onChange={e=>setPlanForm({...planForm,planned_eta:e.target.value})}/></label>
             </div>
           </div>
         </AccessibleModal>
       )}
 
       {receivePlanModal && (
-        <AccessibleModal
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setReceivePlanModal(null)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleReceivePlan()}>确认签收上架</Button>
+          </>}
           title={`目的仓分批签收 · ${receivePlanModal.plan_no}`}
           onClose={() => setReceivePlanModal(null)}
           maxWidth="max-w-md"
@@ -1322,18 +1336,17 @@ export function InventoryWorkspace({
                 className={`${erpInputClass} font-mono`}
               />
             </label>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setReceivePlanModal(null)}>
-                取消
-              </Button>
-              <Button onClick={() => void handleReceivePlan()}>确认签收上架</Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
 
       {countingSnap && (
-        <AccessibleModal
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setCountingSnap(null)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleSubmitCount()}>保存实盘结果</Button>
+          </>}
           title={`录入实盘数量 · ${countingSnap.stocktake_no}`}
           onClose={() => setCountingSnap(null)}
           maxWidth="max-w-md"
@@ -1353,13 +1366,7 @@ export function InventoryWorkspace({
                 />
               </label>
             ))}
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setCountingSnap(null)}>
-                取消
-              </Button>
-              <Button onClick={() => void handleSubmitCount()}>保存实盘结果</Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
     </div>

@@ -1,16 +1,9 @@
-import { createContext, useContext, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ScopePopover } from "./primitives";
 import { renderPlot, type PlotSpec } from "./plot.js";
-import { fmtNum, fmtPct, type NavModuleKey, type UserProfile } from "@/lib/api";
-import "./prototype.css";
-import "./workspace.css";
+import { fmtNum, fmtPct, type UserProfile } from "@/lib/api";
 
-export const WorkspaceContext = createContext<{
-  go:(mod:NavModuleKey,tab?:string,ref?:string)=>void;
-  user:UserProfile|null;
-}>({go:()=>{}, user:null});
-export const useWorkspace=()=>useContext(WorkspaceContext);
 export function actor(user?:UserProfile|null) {
   return user ? user.display_name.split("·")[0].trim()+" · "+user.job_title+" / "+user.username : "";
 }

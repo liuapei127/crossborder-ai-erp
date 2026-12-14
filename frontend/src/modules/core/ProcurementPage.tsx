@@ -1,4 +1,5 @@
-import { Head, useWorkspace } from "@/components/ui/Workspace";
+import { useWorkspace } from "@/components/ui/WorkspaceContext";
+import { Head } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CheckCircle2 } from "lucide-react";
 import { apiFetch, getCurrentDemoUser, runAIScenario, type AIScenarioResponse, type AIActionDraft,

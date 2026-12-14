@@ -1,4 +1,5 @@
-import { Bars, useWorkspace } from "@/components/ui/Workspace";
+import { useWorkspace } from "@/components/ui/WorkspaceContext";
+import { Bars } from "@/components/ui/Workspace";
 import { Fragment, useState } from "react";
 import { ChevronDown, FilePlus2, RefreshCw, ScanLine } from "lucide-react";
 import { Badge, Button, Card, CardContent, CardHeader } from "@/components/ui/primitives";

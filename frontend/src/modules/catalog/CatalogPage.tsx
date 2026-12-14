@@ -1,4 +1,5 @@
-import { Head, actor, Metrics, useWorkspace } from "@/components/ui/Workspace";
+import { useWorkspace } from "@/components/ui/WorkspaceContext";
+import { Head, actor, Metrics } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
 import {
   Archive,
@@ -74,6 +75,7 @@ export function CatalogPage({
     listing_status: "active",
   });
 
+  const [sourceText,setSourceText]=useState("");
   const [newSkuOpen, setNewSkuOpen] = useState(false);
   const [skuForm, setSkuForm] = useState({
     sku_code: "",
@@ -323,6 +325,7 @@ export function CatalogPage({
           note: quoteForm.note,
         }),
       });
+      setQuoteOpen(false);
       setNotice(`已保存 ${created.sku_code} 报价 v${created.version_no}`);
       await loadAll();
     } catch (e) {
@@ -407,10 +410,28 @@ export function CatalogPage({
 
   const {go}=useWorkspace();
   const [filter,setFilter]=useState("");
+  const [quoteOpen,setQuoteOpen]=useState(false);
+  const [compOpen,setCompOpen]=useState(false);
+  const [competitors,setCompetitors]=useState<Record<string,string[]>>({});
+  const [comp,setComp]=useState(["","","","","",""]);
+  const current=skus.find(s=>s.sku_code===selectedSkuCode);
+  function chooseSku(s:any){
+    setSelectedSkuCode(s.sku_code);
+    setPricingForm(p=>({...p,sku_code:s.sku_code,target_price:String(s.sale_price??"")}));
+    setPricingRes(null);setArchiveCheck(null);
+  }
+  useEffect(()=>{
+    if(tab!=="archive"||!selectedSkuCode)return;
+    let cancelled=false;
+    apiFetch<any>("/api/catalog/skus/"+encodeURIComponent(selectedSkuCode)+"/archive-precheck")
+      .then(res=>{if(!cancelled)setArchiveCheck(res)}).catch(e=>{if(!cancelled)setErr(String(e))});
+    return ()=>{cancelled=true};
+  },[tab,selectedSkuCode]);
   const pending=listings.filter(x=>["draft","pending","pending_approval"].includes(x.listing_status));
   const quality=(x:any)=>Math.round(100*[x.title,x.brand,x.category,x.sku_code,x.sale_price,x.specs?.material,x.specs?.weight_g,x.specs?.box_cm?.length===3].filter(Boolean).length/8);
   const createSku=()=>{
     setSkuForm(prev=>({...prev,store_id:stores[0]?.id||"",currency:stores[0]?.currency||"USD"}));
+    setSourceText("");
     setNewSkuOpen(true);
   };
   return (
@@ -466,21 +487,12 @@ export function CatalogPage({
 
       <SubTabs active={tab} onChange={setTab} tabs={visibleTabs} ariaLabel="商品中心子页签" />
 
-      {tab !== "master" && <div className="v-row">当前选中 SKU <select
-              aria-label="选择目标 SKU"
-              value={selectedSkuCode}
-              onChange={(e) => {
-                setSelectedSkuCode(e.target.value);
-                setPricingForm((p) => ({ ...p, sku_code: e.target.value }));
-              }}
-              className="font-mono font-semibold text-indigo-700 focus:outline-none cursor-pointer"
-            >
-              {skus.map((s) => (
-                <option key={s.id} value={s.sku_code}>
-                  {s.sku_code}
-                </option>
-              ))}
-            </select></div>}
+      {tab!=="master"&&tab!=="listings"&&<div className="d-chips sku-chips">
+        {skus.map(s=><button key={s.id} aria-pressed={selectedSkuCode===s.sku_code} title={s.title} onClick={()=>chooseSku(s)}>{s.sku_code} · {s.title}</button>)}
+      </div>}
+      {tab==="listings"&&<div className="d-note">多站点完全隔离　同一内部 SKU 在不同站点拥有独立的 ASIN、MSKU、语言、售价与文案版本。修改时请先核对目标店铺，审批通过后仅更新对应站点的本地版本。</div>}
+      {tab==="quotes"&&<div className="d-note">报价排序与历史保护　按供应商、币种与版本记录新报价，选用后更新主档成本。新报价仅作为未来比价和采购草稿参考，不会回写已创建的采购订单或历史结算记录。</div>}
+      {tab==="pricing"&&<div className="d-note">原售价保护　促销试算采用独立参数，不会覆盖商品原始售价或修改平台 Listing。</div>}
       {err && <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">{err}</div>}
       {notice && (
         <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800">
@@ -603,53 +615,22 @@ export function CatalogPage({
 
       {tab === "specs" && (
         <Card>
-          <CardHeader className="flex items-center justify-between">
-            <span className="text-sm font-semibold text-[#171826]">包装物理规格与授权站点合规认证</span>
-            <Badge tone="sky">自动收敛展示当前账号授权站点合规项</Badge>
-          </CardHeader>
-          <CardContent className="overflow-x-auto p-0">
-            <table className="w-full min-w-[700px] text-left text-xs">
-              <thead className="bg-slate-50 text-[#64748B]">
-                <tr>
-                  <th className="px-4 py-2.5">SKU</th>
-                  <th className="px-4 py-2.5">商品名称</th>
-                  <th className="px-4 py-2.5">外箱尺寸 (cm) / 重量</th>
-                  <th className="px-4 py-2.5">主材质</th>
-                  <th className="px-4 py-2.5">授权站点合规状态</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {skus.map((s) => {
-                  const box = s.specs?.box_cm ? s.specs.box_cm.join(" × ") : "—";
-                  const entries = Object.entries((s.visible_compliance || {}) as Record<string, string | null>);
-                  return (
-                    <tr key={s.id} className="hover:bg-slate-50/70">
-                      <td className="px-4 py-3">
-                        <CopyCode text={s.sku_code} />
-                      </td>
-                      <td className="px-4 py-3 font-medium text-[#171826]">{s.title}</td>
-                      <td className="px-4 py-3 tabular-nums">
-                        {box} cm · {s.specs?.weight_g ? `${s.specs.weight_g} g` : "—"}
-                      </td>
-                      <td className="px-4 py-3">{s.specs?.material || "—"}</td>
-                      <td className="px-4 py-3">
-                        <div className="flex flex-wrap gap-1.5">
-                          {entries.map(([mkt, val]) => (
-                            <Badge
-                              key={mkt}
-                              tone={String(val || "").includes("待补齐") ? "amber" : "emerald"}
-                            >
-                              {mkt} · {val || "未配置"}
-                            </Badge>
-                          ))}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </CardContent>
+          <div className="d-head"><div><h3>{selectedSkuCode} · 属性校订与完整度</h3><p>商品原文　{current?.title} · 未提供的规格保留为空，认证范围按岗位授权展示。</p></div>
+            <Button variant="outline" onClick={()=>void runAgent("product_enrichment")} disabled={loadingAi}>运行 Agent 01 对话</Button>
+            {canEditSku&&current&&<Button onClick={()=>{const s=current;
+                              setEditingSku(s);
+                              setSkuPatchForm({
+                                title: s.title,
+                                sale_price: String(s.sale_price ?? ""),
+                                unit_cost: s.unit_cost !== null ? String(s.unit_cost) : "",
+                                safety_stock: String(s.safety_stock ?? 20),
+                                moq: String(s.moq ?? 100),
+                              });
+            }}>校订属性</Button>}</div>
+          {current&&<><table><thead><tr><th>属性项</th><th>当前主档值</th><th>数据来源</th><th>完整度</th></tr></thead><tbody>
+            {[["内部 SKU",current.sku_code],["商品名称",current.title],["品牌",current.brand],["类目",current.category],["外箱尺寸 (cm)",current.specs?.box_cm?.join(" × ")],["毛重 (g)",current.specs?.weight_g],["主材质",current.specs?.material],...Object.entries(current.visible_compliance||{})].map(([key,value])=>
+              <tr key={key}><td>{key}</td><td>{String(value??"—")}</td><td>商品主档</td><td><Badge tone={value?"emerald":"amber"}>{value?"已填":"待补充"}</Badge></td></tr>)}
+          </tbody></table><div className="d-note mt-3">当前属性完整度 {quality(current)}% · 以名称、品牌、类目、编码、售价、材质、毛重和箱规八项为准。</div></>}
         </Card>
       )}
 
@@ -657,7 +638,7 @@ export function CatalogPage({
         <Card>
           <CardHeader className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <div className="text-sm font-semibold text-[#171826]">店铺 Listing 映射与文案版本管理</div>
+              <div className="text-sm font-semibold">多站点 Listing 与文案版本</div>
               <div className="text-xs text-[#64748B]">点击「查看详情」可审阅五点卖点、后台关键词与对应站点合规状态</div>
             </div>
             {canEditListing && (
@@ -666,7 +647,7 @@ export function CatalogPage({
                 onClick={() => {
                   setNewListingForm({
                     store_id: stores[0]?.id || "",
-                    sku_id: skus[0]?.id || "",
+                    sku_id: current?.id || skus[0]?.id || "",
                     asin: "B0DEMO9901",
                     msku: "",
                     title: "",
@@ -677,7 +658,7 @@ export function CatalogPage({
                 }}
               >
                 <Plus className="h-3.5 w-3.5" />
-                新增站点 Listing 映射
+                新增多站点独立 Listing
               </Button>
             )}
           </CardHeader>
@@ -731,12 +712,12 @@ export function CatalogPage({
       )}
 
       {tab === "quotes" && canViewCost && (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[340px_minmax(0,1fr)]">
-          <Card>
-            <CardHeader>
-              <span className="text-sm font-semibold text-[#171826]">登记新供应商报价版本</span>
-            </CardHeader>
-            <CardContent className="space-y-3 text-xs">
+        <>
+          {quoteOpen&&<AccessibleModal title={"新增供应商报价版本 · "+selectedSkuCode} onClose={()=>setQuoteOpen(false)}
+            footer={<><Button variant="outline" onClick={()=>setQuoteOpen(false)}>取消</Button>
+              <Button disabled={!canPurchase} onClick={()=>void handleCreateQuote()}>保存新报价版本</Button></>}>
+            <div className="d-note mb-4">新增报价仅作为未来比价与新建采购草稿参考，不会修改已创建的历史采购单价格。</div>
+            <div className="grid gap-4">
               <label className="block space-y-1">
                 <span className="text-[#64748B]">内部 SKU</span>
                 <select
@@ -803,16 +784,13 @@ export function CatalogPage({
                   className={erpInputClass}
                 />
               </label>
-              <Button disabled={!canPurchase} onClick={() => void handleCreateQuote()} className="w-full">
-                保存新报价版本
-              </Button>
-            </CardContent>
-          </Card>
+            {err&&<p role="alert">{err}</p>}
+            </div></AccessibleModal>}
 
           <Card>
             <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-sm font-semibold text-[#171826]">历史供应商报价与当前选用状态</span>
-              <Badge tone="indigo">点击「选用此报价」实时联动更新主档成本</Badge>
+              <div>{selectedSkuCode} · 供应商报价版本<p className="text-xs">选用报价后同步更新主档采购成本，历史订单保留原价。</p></div>
+              {canPurchase&&<Button onClick={()=>{setQuoteForm({...quoteForm,sku_id:current?.id||""});setQuoteOpen(true)}}>新增报价版本</Button>}
             </CardHeader>
             <CardContent className="overflow-x-auto p-0">
               <table className="w-full min-w-[660px] text-left text-xs">
@@ -827,7 +805,7 @@ export function CatalogPage({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {quotes.map((q) => (
+                  {quotes.filter(q=>q.sku_code===selectedSkuCode).map((q) => (
                     <tr key={q.id} className="hover:bg-slate-50/70">
                       <td className="px-4 py-3">
                         <CopyCode text={q.sku_code} />
@@ -861,22 +839,22 @@ export function CatalogPage({
               </table>
             </CardContent>
           </Card>
-        </div>
+        </>
       )}
 
       {tab === "pricing" && (
-        <div className="grid gap-4 lg:grid-cols-2">
+        <div className="grid gap-4">
           <Card>
             <CardHeader>
-              <span className="text-sm font-semibold text-[#171826]">促销定价与站点合规毛利试算器</span>
+              <div>{selectedSkuCode} · 促销活动试算<p className="text-xs">根据目标售价、广告费率、平台费和履约成本测算贡献利润。</p></div>
             </CardHeader>
             <CardContent className="space-y-3 text-xs">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 <label className="space-y-1">
                   <span className="text-[#64748B]">试算 SKU</span>
                   <select
                     value={pricingForm.sku_code}
-                    onChange={(e) => setPricingForm({ ...pricingForm, sku_code: e.target.value })}
+                    onChange={e=>chooseSku(skus.find(s=>s.sku_code===e.target.value))}
                     className={`${erpSelectClass} w-full`}
                   >
                     {skus.map((s) => (
@@ -998,6 +976,19 @@ export function CatalogPage({
 
       {tab === "reviews" && (
         <Card>
+          <div className="d-head"><div><h3>{selectedSkuCode} · 竞品监控快照</h3><p>人工登记授权来源，仅在本次页面内对比，不自动抓取外部数据。</p></div>
+            {canEditSku&&<Button onClick={()=>{setComp(competitors[selectedSkuCode]||["","","","","",""]);setCompOpen(true)}}>人工登记授权竞品快照</Button>}</div>
+          <div className="grid gap-3 md:grid-cols-2 mb-5">
+            <div className="rounded-xl border border-indigo-100 bg-indigo-50 p-4"><b>我方 {selectedSkuCode}</b><p className="my-3">{current?.title}</p><p>售价　{current?.sale_price} {current?.currency}</p><p>材质　{current?.specs?.material||"待补充"}</p></div>
+            <div className="rounded-xl border border-slate-200 p-4"><b>授权竞品快照 · {competitors[selectedSkuCode]?.[0]||"未登记"}</b>
+              {competitors[selectedSkuCode]?.slice(1).map((v,i)=><p key={i}>{["价格","日期","评分 / 评数","来源","材质 / 尺寸"][i]}　{v||"—"}</p>)||<p className="my-3">暂无授权快照，请先登记来源。</p>}</div>
+          </div>
+          {compOpen&&<AccessibleModal title={"人工登记授权竞品快照 · "+selectedSkuCode} onClose={()=>setCompOpen(false)}
+            footer={<><Button variant="outline" onClick={()=>setCompOpen(false)}>取消</Button><Button disabled={!comp[0].trim()||!comp[4].trim()||!(Number(comp[1])>0)||!comp[2]}
+              onClick={()=>{setCompetitors({...competitors,[selectedSkuCode]:comp});setCompOpen(false)}}>保存本页快照</Button></>}>
+            <div className="d-fields">{["竞品 ASIN","竞品价格（"+current?.currency+"）","抓取日期","评分 / 评数","授权来源说明（必填）","竞品材质 / 尺寸"].map((label,i)=>
+              <label key={label} className={i>=4?"sm:col-span-2":""}><span>{label}</span><input type={i===1?"number":i===2?"date":"text"} value={comp[i]} onChange={e=>setComp(comp.map((x,j)=>j===i?e.target.value:x))}/></label>)}</div>
+          </AccessibleModal>}
           <CardHeader className="flex items-center justify-between">
             <span className="text-sm font-semibold text-[#171826]">授权站点买家评论与差评文案联动修复</span>
             <Badge tone="sky">严格按授权店铺隔离</Badge>
@@ -1041,7 +1032,7 @@ export function CatalogPage({
         <Card>
           <CardHeader className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <div className="text-sm font-semibold text-[#171826]">SKU 归档依赖预检（防止带库存/在途/在售 Listing 误删）</div>
+              <div>产品归档影响预检 · {selectedSkuCode}</div>
               <div className="text-xs text-[#64748B]">已发生业务关联的单据严禁物理删除，仅在零阻塞时允许归档</div>
             </div>
             <div className="flex items-center gap-2">
@@ -1049,7 +1040,7 @@ export function CatalogPage({
                 <Layers className="h-3.5 w-3.5" />
                 预检 {selectedSkuCode}
               </Button>
-              {archiveCheck?.can_archive && canEditSku && (
+              {archiveCheck?.sku_code===selectedSkuCode && archiveCheck?.can_archive && canEditSku && (
                 <Button size="sm" variant="danger" onClick={() => void confirmArchive(selectedSkuCode)}>
                   <Archive className="h-3.5 w-3.5" />
                   确认归档 {selectedSkuCode}
@@ -1058,6 +1049,7 @@ export function CatalogPage({
             </div>
           </CardHeader>
           <CardContent className="text-xs">
+            <div className="d-grid">{[["活动 Listing",listings.filter(l=>l.sku_id===current?.id).length],["商品完整度",current?quality(current)+"%":"—"],["依赖阻塞",archiveCheck?.blocker_count??"—"],["归档状态",archiveCheck?(archiveCheck.can_archive?"可归档":"已拦截"):"核对中"]].map(([k,v])=><div key={k}>{k}<strong>{v}</strong></div>)}</div>
             {!archiveCheck ? (
               <div className="py-8 text-center text-[#64748B]">
                 选择右上角目标 SKU 后点击「预检 {selectedSkuCode}」，核查全仓现存、在途、未结 PO 与在售 Listing 依赖
@@ -1152,12 +1144,29 @@ export function CatalogPage({
 
       {/* New SKU Modal */}
       {newSkuOpen && (
-        <AccessibleModal
-          title={canViewCost ? "新建内部 SKU 主档" : "提交新商品建档申请（运营免填采购底价）"}
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setNewSkuOpen(false)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleCreateSku()}>提交建档</Button>
+          </>}
+          title={canViewCost ? "添加产品 · 建档查重" : "提交新商品建档申请（运营免填采购底价）"}
           subtitle="系统自动拦截重复 SKU 编码；无成本权限岗位提交后自动生成管理员核价待办"
           onClose={() => setNewSkuOpen(false)}
         >
           <div className="grid gap-3 text-xs sm:grid-cols-2">
+            <div className="sm:col-span-2 d-note">L1 知识问答　 /　 L2 数据分析　 /　 L3 决策辅助　 /　 L4 受控执行</div>
+            <label className="sm:col-span-2"><span>供应商资料原文（本地字段提取）</span>
+              <textarea value={sourceText} onChange={e=>setSourceText(e.target.value)} placeholder="SKU：A600　商品名称：折叠置物架　品牌：DemoBrand"/></label>
+            <div className="sm:col-span-2 flex gap-2 flex-wrap">
+              <Button variant="outline" onClick={()=>{
+                const sku=sourceText.match(/(?:SKU[：: -]*)?([A-Z]\d{3,})/i)?.[1]??(!sourceText?"A600":"");
+                const title=sourceText.match(/(?:商品名称|品名)[：:]\s*([^，,；;　\n]+)/)?.[1];
+                setSkuForm({...skuForm,sku_code:sku?"SKU-"+sku.toUpperCase():skuForm.sku_code,title:title||(!sourceText?"折叠置物架":skuForm.title)});
+              }}>✦ 模拟抽取预填 A600</Button>
+              <Button variant="outline" onClick={()=>setSkuForm({...skuForm,sku_code:"SKU-A100"})}>填入已存在 A100 测试查重</Button>
+            </div>
+            {skus.some(s=>s.sku_code===skuForm.sku_code.trim().toUpperCase())&&<p className="sm:col-span-2 text-rose-700" role="alert">当前授权范围已有该 SKU，请核对编码。</p>}
             <label className="space-y-1">
               <span className="font-medium text-slate-700">内部 SKU 编码 *</span>
               <input
@@ -1233,19 +1242,21 @@ export function CatalogPage({
                 className={erpInputClass}
               />
             </label>
-            <div className="flex justify-end gap-2 pt-2 sm:col-span-2">
-              <Button variant="outline" onClick={() => setNewSkuOpen(false)}>
-                取消
-              </Button>
-              <Button onClick={() => void handleCreateSku()}>提交建档</Button>
-            </div>
+
+            <label><span>类目</span><input value={skuForm.category} onChange={e=>setSkuForm({...skuForm,category:e.target.value})}/></label>
+            <label><span>品牌</span><input value={skuForm.brand} onChange={e=>setSkuForm({...skuForm,brand:e.target.value})}/></label>
           </div>
         </AccessibleModal>
       )}
 
       {/* Edit SKU Modal */}
       {editingSku && (
-        <AccessibleModal
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setEditingSku(null)}>
+                取消
+              </Button>
+              <Button onClick={() => void handlePatchSku()}>保存主档</Button>
+          </>}
           title={`编辑主档 · ${editingSku.sku_code}`}
           onClose={() => setEditingSku(null)}
           maxWidth="max-w-lg"
@@ -1301,19 +1312,18 @@ export function CatalogPage({
                 />
               </label>
             </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setEditingSku(null)}>
-                取消
-              </Button>
-              <Button onClick={() => void handlePatchSku()}>保存主档</Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
 
       {/* New Listing Modal */}
       {newListingOpen && (
-        <AccessibleModal title="新增站点 Listing 映射" onClose={() => setNewListingOpen(false)}>
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setNewListingOpen(false)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleCreateListing()}>创建映射</Button>
+          </>} title="新增多站点独立 Listing" onClose={() => setNewListingOpen(false)}>
           <div className="grid gap-3 text-xs sm:grid-cols-2">
             <label className="space-y-1">
               <span className="font-medium text-slate-700">目标授权店铺</span>
@@ -1371,13 +1381,7 @@ export function CatalogPage({
                 className={erpInputClass}
               />
             </label>
-            <div className="flex justify-end gap-2 pt-2 sm:col-span-2">
-              <Button variant="outline" onClick={() => setNewListingOpen(false)}>
-                取消
-              </Button>
-              <Button onClick={() => void handleCreateListing()}>创建映射</Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
     </div>

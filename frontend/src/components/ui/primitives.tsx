@@ -1,3 +1,5 @@
+import { createPortal } from "react-dom";
+import "./detail.css";
 import { useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from "react";
 import { Check, Copy, Download, HelpCircle, X } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -45,6 +47,7 @@ export function Button({
   };
   return (
     <button
+      data-variant={variant}
       type={type}
       className={cn(
         "v-btn inline-flex items-center justify-center gap-1.5 rounded-lg font-medium transition duration-150 focus-visible:ring-2 focus-visible:ring-indigo-500/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer",
@@ -297,6 +300,8 @@ export function AccessibleModal({
   subtitle,
   children,
   onClose,
+  footer,
+  size="standard",
   drawer = false,
   dismissible = true,
   maxWidth = "max-w-2xl",
@@ -305,6 +310,8 @@ export function AccessibleModal({
   subtitle?: string;
   children: ReactNode;
   onClose: () => void;
+  footer?: ReactNode;
+  size?: "standard"|"compact"|"refund"|"wide";
   drawer?: boolean;
   dismissible?: boolean;
   maxWidth?: string;
@@ -330,11 +337,13 @@ export function AccessibleModal({
       const firstInput = panelRef.current?.querySelector<HTMLElement>(
         "input:not(:disabled), select:not(:disabled), textarea:not(:disabled)",
       );
-      if (firstInput) firstInput.focus();
+      if (firstInput) firstInput.focus({preventScroll:true});
       else panelRef.current?.focus();
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
+      const panels = document.querySelectorAll('[aria-modal="true"]');
+      if (panels[panels.length-1] !== panelRef.current) return;
       if (dismissible && e.key === "Escape") {
         e.stopPropagation();
         closeRef.current();
@@ -363,41 +372,19 @@ export function AccessibleModal({
     };
   }, [dismissible]);
 
-  return (
-    <div
-      className={cn(
-        "fixed inset-0 z-50 flex bg-slate-950/35 backdrop-blur-[1px]",
-        drawer ? "justify-end" : "items-center justify-center p-4",
-      )}
-      onMouseDown={(e) => {
-        if (dismissible && e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div
-        ref={panelRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={headingId}
-        tabIndex={-1}
-        className={cn(
-          "flex max-h-full w-full flex-col overflow-hidden bg-white shadow-2xl outline-none",
-          drawer ? cn(maxWidth, "h-full border-l border-slate-200") : cn(maxWidth, "rounded-2xl border border-slate-200"),
-        )}
-      >
-        <div className="flex shrink-0 items-center justify-between gap-4 border-b border-slate-200 bg-slate-50/80 px-5 py-3.5">
-          <div>
-            <h2 id={headingId} className="text-sm font-bold text-[#171826]">
-              {title}
-            </h2>
-            {subtitle && <p className="mt-0.5 text-xs text-[#64748B]">{subtitle}</p>}
-          </div>
-          {dismissible && <Button variant="ghost" size="sm" aria-label="关闭弹窗" onClick={onClose}>
-            <X className="h-4 w-4" />
-          </Button>}
-        </div>
-        <div className="flex-1 overflow-y-auto p-5">{children}</div>
+  return createPortal(
+    <div className={cn("v-overlay", drawer && "is-drawer", !dismissible && "is-login")}
+      onMouseDown={e => { if (dismissible && e.target === e.currentTarget) onClose() }}>
+      <div ref={panelRef} role="dialog" aria-modal="true" aria-labelledby={headingId} tabIndex={-1}
+        className={cn("v-dialog",!dismissible && maxWidth)} data-size={size}>
+        <header>
+          <div><h2 id={headingId}>{title}</h2>{subtitle && <p>{subtitle}</p>}</div>
+          {dismissible && <button type="button" aria-label="关闭弹窗" onClick={onClose}><X size={16}/></button>}
+        </header>
+        <div className="v-dialog-body">{children}</div>
+        {footer && <footer>{footer}</footer>}
       </div>
-    </div>
+    </div>,document.body
   );
 }
 

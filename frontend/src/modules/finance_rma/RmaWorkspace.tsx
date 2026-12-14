@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { Inbox, ShieldAlert, Package, MessageSquareText } from "lucide-react";
 import { Head, ChartCard, Plot, Ring } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
@@ -26,7 +27,6 @@ import {
   CardHeader,
   CopyCode,
   CsvExportButton,
-  PillSwitch,
   SubTabs,
   erpInputClass,
   erpSelectClass,
@@ -93,7 +93,10 @@ export function RmaWorkspace({
   const [rfSkuId, setRfSkuId] = useState("");
   const [rfAmount, setRfAmount] = useState("");
   const [rfReason, setRfReason] = useState("");
+  const [rfProof,setRfProof]=useState("");
+  const [policy,setPolicy]=useState("");
   const [rfRequestKey, setRfRequestKey] = useState("");
+  const refundRequest = useRef(0);
   const [rfSubmitting, setRfSubmitting] = useState(false);
   const [rfFieldErr, setRfFieldErr] = useState<string | null>(null);
 
@@ -151,8 +154,11 @@ export function RmaWorkspace({
 
   async function loadOrderRefundable(orderId: string, forReturn = false) {
     if (!orderId) return;
+    const version=forReturn?0:++refundRequest.current;
+    if(!forReturn){setRfSummary(null);setRfOrderId(orderId);setRfProof("");setPolicy("");setRfReason("");setRfAmount("");setRfFieldErr(null)}
     try {
       const sum = await apiFetch<any>(`/api/finance-rma/orders/${orderId}/refundable-summary`);
+      if (!forReturn && version!==refundRequest.current) return;
       if (forReturn) {
         setRetSummary(sum);
         if (sum.items?.[0]) {
@@ -170,7 +176,8 @@ export function RmaWorkspace({
         setRfRequestKey(`rf-${sum.order_no}-${Date.now().toString().slice(-5)}`);
       }
     } catch (e) {
-      setRfFieldErr(e instanceof Error ? e.message : String(e));
+      if(forReturn)setErr(String(e));
+      else if(version===refundRequest.current)setRfFieldErr(e instanceof Error ? e.message : String(e));
     }
   }
 
@@ -254,8 +261,8 @@ export function RmaWorkspace({
       );
       return;
     }
-    if (rfType === "refund_only_exception" && !rfReason.trim()) {
-      setRfFieldErr("例外仅退款必须填写凭证与原因");
+    if (rfType==="refund_only_exception" && (!rfReason.trim() || !rfProof.trim() || !policy)) {
+      setRfFieldErr("请选择仅退款政策，并填写凭证和批准理由");
       return;
     }
     setRfSubmitting(true);
@@ -270,7 +277,7 @@ export function RmaWorkspace({
           return_id: rfType === "return_refund" ? rfReturnId || null : null,
           amount: amt,
           currency: rfSummary.currency,
-          reason: rfReason,
+          reason: rfType==="refund_only_exception"?[policy,rfProof.trim(),rfReason.trim()].join(" · "):rfReason,
           request_key: rfRequestKey.trim(),
         }),
       });
@@ -352,7 +359,7 @@ export function RmaWorkspace({
   const reasonCounts = (overview?.reason_counts || {}) as Record<string, number>;
   const statusCounts = (overview?.status_counts || {}) as Record<string, number>;
 
-  const shippedOrders = orders.filter((o) => ["paid", "partially_shipped", "shipped"].includes(o.status));
+  const shippedOrders = orders.filter((o) => ["partially_shipped", "shipped", "delivered"].includes(o.status));
   const openTicketsCount = tickets.filter((t) => t.status !== "resolved").length;
 
   // Live over-refund validation per DESIGN.md
@@ -394,7 +401,15 @@ export function RmaWorkspace({
     }catch(e){setErr(e instanceof Error?e.message:String(e))}finally{setSaving(false)}
   }
   return (
-    <div className="v214 rma" aria-busy={loading}>
+    <div className="v214 rma" aria-busy={loading} data-pane={tab}>
+      {(tab==="returns"||tab==="refunds")&&<div className="d-pad return-orders">
+        <div className="d-head"><div><h3>订单退货 · RMA</h3><p>按包裹受理，仓库质检后由财务核准。展示最近两笔已发订单。</p></div></div>
+        <table><thead><tr><th>订单</th><th>退货进度</th><th>操作</th></tr></thead>
+          <tbody>{shippedOrders.filter(o=>["partially_shipped","shipped","delivered"].includes(o.status)).slice(0,2).map(o=>
+            <tr key={o.id}><td>{o.order_no}</td><td>{returns.filter(r=>r.order_id===o.id).length||"按批次核对可退数量"}</td>
+              <td>{canApply&&<Button size="sm" variant="outline" onClick={()=>{setNewReturnOpen(true);void loadOrderRefundable(o.id,true)}}>申请退货</Button>}</td></tr>)}</tbody>
+        </table>
+      </div>}
       <Head title="售后与客服中心">
         <button className="bi-primary" onClick={()=>void runRmaAgent()} disabled={loadingAi}>✦ Agent 09 售后洞察</button>
         {canOps&&<button disabled={loading} onClick={()=>{setMail({kind:"mail",store_id:stores[0]?.id||"",subject:"",customer_message:""});setInbox(true)}}>＋ 模拟接收买家来信</button>}
@@ -404,8 +419,10 @@ export function RmaWorkspace({
                 variant="outline"
                 onClick={() => {
                   const defaultOrd = shippedOrders[0];
-                  setRefundModalOpen(true);
+                setRfType("refund_only_exception");
+                setRefundModalOpen(true);
                   if (defaultOrd) void loadOrderRefundable(defaultOrd.id, false);
+                else {setRfSummary(null);setRfFieldErr("暂无可申请退款的已发货订单")}
                 }}
               >
                 申请仅退款（例外路径）
@@ -440,14 +457,18 @@ export function RmaWorkspace({
           />
         <Button variant="outline" onClick={()=>void loadAll()}>刷新</Button>
       </Card>}
-      {inbox && <AccessibleModal title="模拟接收买家来信" onClose={()=>setInbox(false)}>
-        <div className="grid gap-3">
-          <select aria-label="店铺" value={mail.store_id} onChange={e=>setMail({...mail,store_id:e.target.value})}>{stores.map(x=><option value={x.id} key={x.id}>{x.store_code}</option>)}</select>
-          <select aria-label="来信类型" value={mail.kind} onChange={e=>setMail({...mail,kind:e.target.value})}><option value="mail">客服邮件</option><option value="feedback">Feedback</option></select>
-          <input placeholder="主题" maxLength={200} value={mail.subject} onChange={e=>setMail({...mail,subject:e.target.value})}/>
-          <textarea placeholder="买家留言" maxLength={3000} value={mail.customer_message} onChange={e=>setMail({...mail,customer_message:e.target.value})}/>
+      {inbox && <AccessibleModal size="compact" title="模拟接收新买家来信并建单" onClose={()=>setInbox(false)}
+        footer={<><Button variant="outline" onClick={()=>setInbox(false)}>取消</Button>
+          <Button disabled={saving||!mail.subject.trim()||!mail.customer_message.trim()||!mail.store_id} onClick={()=>void saveMessage(false)}>接收来信</Button></>}>
+        <div className="grid gap-4">
+          <label><span>快捷演示来信场景</span>
+            <select defaultValue="" onChange={e=>{
+              const example=e.target.value;
+              if(example)setMail({...mail,subject:example==="broken"?"商品破损索赔":"物流咨询",customer_message:example==="broken"?"My item arrived damaged. Can you help?":"Please check the tracking of my order "+(shippedOrders.find(o=>o.store_id===mail.store_id)?.order_no||"")});
+            }}><option value="">手工录入</option><option value="broken">场景 A · 无原单破损索赔</option><option value="tracking">场景 B · 已发订单物流咨询</option></select>
+          </label>
+          <div className="d-note">来信将保存在授权店铺的演示工单中。填写买家提供的订单号后，可在工单中核对并关联原订单。</div><label><span>授权店铺</span><select aria-label="店铺" value={mail.store_id} onChange={e=>setMail({...mail,store_id:e.target.value})}>{stores.map(x=><option value={x.id} key={x.id}>{x.store_code}</option>)}</select></label><label><span>来信类型</span><select aria-label="来信类型" value={mail.kind} onChange={e=>setMail({...mail,kind:e.target.value})}><option value="mail">客服邮件</option><option value="feedback">Feedback</option></select></label><label><span>邮件主题</span><input placeholder="主题" maxLength={200} value={mail.subject} onChange={e=>setMail({...mail,subject:e.target.value})}/></label><label><span>买家原文</span><textarea placeholder="买家留言" maxLength={3000} value={mail.customer_message} onChange={e=>setMail({...mail,customer_message:e.target.value})}/></label>
           {err&&<p role="alert">{err}</p>}
-          <Button disabled={saving||!mail.subject.trim()||!mail.customer_message.trim()||!mail.store_id} onClick={()=>void saveMessage(false)}>接收来信</Button>
         </div>
       </AccessibleModal>}
       {(aiResult || loadingAi) && (
@@ -456,7 +477,7 @@ export function RmaWorkspace({
 
       <SubTabs active={tab==="refunds"?"returns":tab} onChange={key=>{setQueue("");setTab(key)}} ariaLabel="售后与客服中心子页签"
         tabs={[{key:"tickets",label:"客服工单与邮件"},{key:"messages",label:"多语言消息中心"},{key:"returns",label:"RMA退货与仅退款"},{key:"reviews",label:"商品评论分析"},{key:"feedback",label:"Feedback管理"},{key:"templates",label:"邮件模板与统计"}]}/>
-      {tab==="tickets"&&<div className="vzPair" style={{marginBottom:18}}>
+      {(tab==="tickets"||tab==="reviews")&&<div className="vzPair" style={{marginBottom:18}}>
         <ChartCard title="退货与客诉原因" sub={"授权范围 · "+reasonTotal+" 条记录 · 每张单据按主因计一次"}>
           <Plot kind="bar" unit="%" labels={["记录占比"]} rows={reasons.map(([k,n],i)=>({name:REASON_LABELS[k]?.split(" (")[0].replace("买家无理由退回","改变主意")||k,v:[n*100/reasonTotal],color:[0,1,3,2,4][i%5],hint:(REASON_LABELS[k]||k)+" · "+n+" 条"}))}/>
           <details className="vzDetail"><summary>查看原因明细</summary>{reasons.map(([k,v])=><p key={k}>{REASON_LABELS[k]||k} · {v} 条</p>)}</details>
@@ -464,6 +485,10 @@ export function RmaWorkspace({
         <ChartCard title="工单与 RMA 状态" sub="授权范围 · 按当前状态计数">
           <Ring items={statusSlices} center={String(statusSlices.reduce((n,x)=>n+x.value,0))} caption="条记录"/>
         </ChartCard>
+      </div>}
+      {(tab==="returns"||tab==="refunds")&&<div className="d-grid mb-4">
+        <button onClick={()=>setTab("returns")}><b>路径 A · 普通退货（RMA 闭环）</b>退货授权 → 仓库质检入库 → 财务审批并确认退款。零实收退货不能退款。</button>
+        <button onClick={()=>setTab("refunds")}><b>路径 B · 仅退款（例外路径）</b>保留凭证与政策依据，按原单实收、已退金额和在审占额核算。</button>
       </div>}
       {(tab==="returns"||tab==="refunds")&&<div className="v-row">
         <button className={"v-button "+(tab==="returns"?"active":"")} onClick={()=>setTab("returns")}>退货单管理 (RMA)</button>
@@ -653,7 +678,15 @@ export function RmaWorkspace({
         </Card>
       )}
 
-      {["tickets","feedback","messages"].includes(tab)&&<div className="grid gap-3 lg:grid-cols-[232px_minmax(0,1fr)]">
+      {tab==="messages"&&<div className="d-note">多语言消息中心（本地模拟）　按授权店铺查看买家来信，选择语言并套用回复模板。请先核对工单与订单，再编辑回复。保存的草稿仅用于内部复核，不会发送到 Amazon 站内信或外部邮箱。</div>}
+      {tab==="feedback"&&<>
+        <div className="d-note">独立口径声明　卖家店铺 Feedback 与商品评论分别记录。此处仅统计明确标识为店铺反馈的工单。</div>
+        <div className="d-chips mt-4">{["","open","evidence_pending","resolved"].map(x=><button key={x} aria-pressed={queue===x} onClick={()=>setQueue(x)}>{names[x]||"全部分类"} ({feedback.filter(f=>!x||f.status===x).length})</button>)}</div>
+        <Card><CardHeader>卖家店铺 Feedback</CardHeader><table><thead><tr><th>反馈编号</th><th>授权店铺</th><th>反馈内容</th><th>处理状态</th><th>操作</th></tr></thead>
+          <tbody>{ticketsShown.map(t=><tr key={t.id}><td>{t.ticket_no}</td><td>{t.store_id}</td><td>{t.subject}</td><td>{names[t.status]||t.status}</td><td><button className="v-link" onClick={()=>select(t.id)}>查看反馈</button></td></tr>)}</tbody></table>
+          {!ticketsShown.length&&<p className="d-note mt-3">当前分类暂无店铺反馈。</p>}</Card>
+      </>}
+      {(["tickets","messages"].includes(tab)||tab==="feedback"&&!!active)&&<div className={tab==="tickets"?"grid gap-3 lg:grid-cols-[232px_minmax(0,1fr)]":"grid gap-3 lg:grid-cols-[320px_minmax(0,1fr)]"}>
         <Card>
           <CardHeader className="flex flex-wrap items-center justify-between gap-1">工单队列
             <select value={queue} aria-label="工单状态" onChange={e=>setQueue(e.target.value)}>
@@ -712,12 +745,17 @@ export function RmaWorkspace({
           </div>
         </Card>}
       </div>}
-      {tab==="templates"&&<Card>
+      {tab==="templates"&&<>
+        <div className="d-note">统计区间　当前授权店铺的工单记录按会话去重，已办结与待处理分别统计。模板只用于草稿，客服核实订单、物流和退款信息后方可使用。</div>
+        <div className="d-grid mt-4">{[["工单总量（会话去重）",tickets.length],["待处理",openTicketsCount],["待取证",tickets.filter(t=>t.status==="evidence_pending").length],["已办结",tickets.length-openTicketsCount]].map(([k,v])=><div key={k}>{k}<strong>{v}</strong></div>)}</div>
+        <div className="grid gap-3 md:grid-cols-2 mb-4">
+        <Card><CardHeader>积压问题类型分布</CardHeader>{statusSlices.map(r=><p key={r.label}>{r.label}　{r.value}</p>)}</Card>
+        <Card><CardHeader>会话防重核验明细</CardHeader><table><thead><tr><th>工单号</th><th>授权店铺</th><th>状态</th></tr></thead><tbody>{tickets.map(t=><tr key={t.id}><td>{t.ticket_no}</td><td>{t.store_id}</td><td>{names[t.status]||t.status}</td></tr>)}</tbody></table></Card></div><Card>
         <CardHeader>邮件模板与统计 · 已办结 {tickets.length-openTicketsCount} / {tickets.length}</CardHeader>
         {Object.entries(templates).map(([lang,lines])=><div key={lang} className="border-t border-slate-200 py-3"><b>{lang}</b>
           {lines.map(t=><p className="my-2" key={t}>{t}　<button className="v-link" onClick={()=>{setDraft(t);setLanguage(lang);setTab("messages")}}>使用模板</button></p>)}
         </div>)}
-      </Card>}
+        </Card></>}
       {tab === "reviews" && (
         <Card>
           <CardHeader>
@@ -744,14 +782,15 @@ export function RmaWorkspace({
       {/* DESIGN.md Specification Refund Application Modal */}
       {refundModalOpen && (
         <AccessibleModal
-          title="申请退款 / 仅退款（实时核算剩余可退额度）"
-          subtitle="提交前自动扣减已退金额与在审占额；切换订单自动重算并清除上一单凭证"
-          onClose={() => setRefundModalOpen(false)}
-          maxWidth="max-w-lg"
-        >
-          <div className="space-y-4 text-xs">
-            <label className="block space-y-1">
-              <span className="font-semibold text-slate-700">1. 选择原销售订单 *</span>
+          title={rfType==="refund_only_exception"?"申请仅退款（例外路径 · 独立于普通退货）":"普通退货退款 · 关联已收货 RMA"}
+          onClose={() => setRefundModalOpen(false)} size="refund"
+          footer={<><Button variant="outline" onClick={()=>setRefundModalOpen(false)}>取消</Button>
+            <Button disabled={!rfSummary||rfSubmitting||overDiff>1e-6} onClick={()=>void handleSubmitRefund()}>
+              {rfSubmitting?"提交中…":rfType==="refund_only_exception"?"提交仅退款例外审批":"提交退货退款审批"}</Button></>}>
+          <div className="d-refund">
+            <div className="d-note"><b>路径声明　</b>{rfType==="refund_only_exception"?"本入口仅受理仅退款例外，不会放开普通零实收退货的拦截规则。提交后须经财务或管理员批准，方可确认模拟退款。":"普通退货退款必须关联已质检入库的退货单。"}实时核算剩余可退额度。</div>
+            <label><span>退款类型（强制锁定）</span><input disabled value={rfType==="refund_only_exception"?"仅退款 · 例外路径（不退回实物）":"普通退货退款"}/></label>
+            <label><span>关联已发订单（仅限已发货授权订单）</span>
               <select
                 value={rfOrderId}
                 onChange={(e) => void loadOrderRefundable(e.target.value, false)}
@@ -766,37 +805,16 @@ export function RmaWorkspace({
             </label>
 
             {rfSummary && (
-              <div className="rounded-xl border border-indigo-200/90 bg-indigo-50/40 p-4">
-                <div className="flex items-baseline justify-between gap-2">
-                  <span className="font-semibold text-[#4A4D63]">当前剩余最多可退金额</span>
-                  <span className="text-2xl font-bold text-[#171826] tabular-nums">
-                    {rfSummary.currency} {Number(rfSummary.remaining_refundable).toFixed(2)}
-                  </span>
-                </div>
-                <div className="mt-2 flex flex-wrap items-center gap-3 border-t border-indigo-100 pt-2 text-[11px] tabular-nums text-[#64748B]">
-                  <span>原单实收：{rfSummary.currency} {Number(rfSummary.paid_amount).toFixed(2)}</span>
-                  <span>·</span>
-                  <span>已退入账：{rfSummary.currency} {Number(rfSummary.refunded_amount).toFixed(2)}</span>
-                  <span>·</span>
-                  <span className="font-medium text-amber-800">
-                    在审占额：{rfSummary.currency} {Number(rfSummary.pending_hold_amount).toFixed(2)}
-                  </span>
-                </div>
-              </div>
-            )}
-
-            <div className="space-y-1.5">
-              <span className="font-semibold text-slate-700">2. 退款路径政策</span>
-              <PillSwitch
-                value={rfType}
-                onChange={setRfType}
-                options={[
-                  { key: "refund_only_exception", label: "仅退款（例外路径 · 须填原因）" },
-                  { key: "return_refund", label: "普通退货退款（须关联已收货RMA）" },
-                ]}
-              />
-            </div>
-
+              <div className="d-balance"><div><b>{shippedOrders.find(o=>o.id===rfOrderId)?.store_code} · 剩余可退</b><strong>{fmtMoney(rfSummary.remaining_refundable,rfSummary.currency)}</strong></div>
+                <div><span>原收 {fmtMoney(rfSummary.paid_amount,rfSummary.currency)}</span><span>已退 {fmtMoney(rfSummary.refunded_amount,rfSummary.currency)}</span><span>在审占额 {fmtMoney(rfSummary.pending_hold_amount,rfSummary.currency)}</span></div>
+              </div>)}
+            {rfType==="refund_only_exception"&&<label><span>公司仅退款政策条款（必选）</span>
+              <select value={policy} onChange={e=>setPolicy(e.target.value)}>
+                <option value="">请选择适用的政策条款</option>
+                <option>POL-RO-01 · 低货值破损免退回例外（单件 ≤ $25 且附破损实拍凭证）</option>
+                <option>POL-RO-02 · 物流签收丢件核实例外（承运商书面确认丢件或超期未妥投）</option>
+                <option>POL-RO-03 · 管理员/财务特批客诉止损例外（需附工单凭证与审批理由）</option>
+              </select></label>}
             {rfType === "return_refund" && (
               <label className="block space-y-1">
                 <span className="font-semibold text-slate-700">关联已质检入库退货单 *</span>
@@ -817,10 +835,10 @@ export function RmaWorkspace({
               </label>
             )}
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="d-fields">
               <label className="space-y-1">
                 <span className="font-semibold text-slate-700">
-                  3. 申请退款金额 ({rfSummary?.currency || "USD"}) *
+                  {rfType==="refund_only_exception"?"仅退款金额（已扣除普通退款、仅退款及在审占额）":"申请退款金额"}
                 </span>
                 <input
                   type="number"
@@ -833,14 +851,7 @@ export function RmaWorkspace({
                   className={erpInputClass}
                 />
               </label>
-              <label className="space-y-1">
-                <span className="font-semibold text-slate-700">幂等键 request_key *</span>
-                <input
-                  value={rfRequestKey}
-                  onChange={(e) => setRfRequestKey(e.target.value)}
-                  className={`${erpInputClass} font-mono`}
-                />
-              </label>
+              {rfType==="refund_only_exception"&&<label><span>凭证编号 / 附件（必填）</span><input value={rfProof} maxLength={120} onChange={e=>setRfProof(e.target.value)}/></label>}
             </div>
 
             {overDiff > 1e-6 && rfSummary && (
@@ -860,7 +871,7 @@ export function RmaWorkspace({
             )}
 
             <label className="block space-y-1">
-              <span className="font-semibold text-slate-700">4. 凭证与申请理由 {rfType === "refund_only_exception" ? "*" : ""}</span>
+              <span>批准理由说明 {rfType==="refund_only_exception"?"（必填）":""}</span>
               <textarea
                 rows={2}
                 value={rfReason}
@@ -870,21 +881,18 @@ export function RmaWorkspace({
               />
             </label>
 
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setRefundModalOpen(false)}>
-                取消
-              </Button>
-              <Button disabled={rfSubmitting || overDiff > 1e-6} onClick={() => void handleSubmitRefund()}>
-                {rfSubmitting ? "提交中…" : "提交审批"}
-              </Button>
-            </div>
           </div>
         </AccessibleModal>
       )}
 
       {/* New Return Modal */}
       {newReturnOpen && (
-        <AccessibleModal title="发起买家退货申请 (RMA)" onClose={() => setNewReturnOpen(false)} maxWidth="max-w-md">
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setNewReturnOpen(false)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleCreateReturn()}>提交退货申请</Button>
+          </>} title="发起买家退货申请 (RMA)" onClose={() => setNewReturnOpen(false)} maxWidth="max-w-md">
           <div className="space-y-3 text-xs">
             <label className="block space-y-1">
               <span className="font-medium text-slate-700">已发货订单 *</span>
@@ -940,19 +948,25 @@ export function RmaWorkspace({
                 className={erpInputClass}
               />
             </label>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setNewReturnOpen(false)}>
-                取消
-              </Button>
-              <Button onClick={() => void handleCreateReturn()}>提交退货申请</Button>
-            </div>
+
+            <div className="d-note"><b>✦ Agent 09 · {retSummary?.items?.[0]?.sku_code} 退货核对</b>
+              <div className="grid grid-cols-[86px_1fr] gap-y-2 mt-3">
+              <b>依据</b><span>原订单当前可退 {retSummary?.items?.[0]?.returnable_qty??"—"} 件。</span>
+              <b>建议</b><span>核对照片、商品规格及退货条件，由运营确认。</span>
+              <b>缺失信息</b><span>未核实照片或规格前暂不承诺退款。</span>
+              <b>待确认人</b><span>售后运营</span></div></div>
           </div>
         </AccessibleModal>
       )}
 
       {/* Bind Ticket Modal */}
       {bindingTicket && (
-        <AccessibleModal
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setBindingTicket(null)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleBindTicketOrder()}>确认绑定</Button>
+          </>}
           title={`关联绑定订单 · ${bindingTicket.ticket_no}`}
           onClose={() => setBindingTicket(null)}
           maxWidth="max-w-md"
@@ -974,13 +988,7 @@ export function RmaWorkspace({
                   ))}
               </select>
             </label>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setBindingTicket(null)}>
-                取消
-              </Button>
-              <Button onClick={() => void handleBindTicketOrder()}>确认绑定</Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
     </div>

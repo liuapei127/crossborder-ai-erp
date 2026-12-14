@@ -97,7 +97,7 @@ export function HandoffDrawer({
 
   return (
     <AccessibleModal
-      title="跨岗位协同待办交接箱"
+      title="我的待办与跨岗位交接箱"
       subtitle="首次打开自动标记已读；未办结事项保留在交接箱，业务流转或手动结案后归档"
       onClose={onClose}
       drawer

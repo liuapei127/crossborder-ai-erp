@@ -1,6 +1,7 @@
 import { IndexDialog, BatchPanel } from "./WorkbenchTools";
 import type { NavModuleKey } from "@/lib/api";
-import { Head, actor, useWorkspace } from "@/components/ui/Workspace";
+import { useWorkspace } from "@/components/ui/WorkspaceContext";
+import { Head, actor } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
 import {
   Activity,
@@ -55,6 +56,23 @@ interface CheckResult {
   evidence: string;
   ms: number;
 }
+
+const CHECK_TITLES = [
+  "健康检查与 RAG 索引基线",
+  "8 岗位动态 RBAC 与授权矩阵",
+  "商品多站点映射与合规检验",
+  "智能补货扫描与提前期公式",
+  "五口径库存公式一致性校验",
+  "库存事务操作人完整性核验",
+  "头程物流与断货空窗图数据",
+  "全链路广告 SP 口径与 TACOS",
+  "168 小时分时策略与小样本保护",
+  "多币种贡献利润分币隔离",
+  "平台结算延迟与请款职责分离",
+  "售后原因聚类与无单工单",
+  "Hybrid RAG 命中与越界拒答红线",
+  "Agent 11 并行晨报与 Trace 落库"
+];
 
 export function AIWorkbenchPage({
   userVersion,
@@ -221,7 +239,8 @@ export function AIWorkbenchPage({
   async function runAllContractChecks() {
     setRunningChecks(true);
     const out: CheckResult[] = [];
-    async function step(id: number, name: string, fn: () => Promise<string>) {
+    async function step(id: number, fn: () => Promise<string>) {
+      const name=CHECK_TITLES[id-1];
       const t0 = performance.now();
       try {
         const evidence = await fn();
@@ -238,12 +257,12 @@ export function AIWorkbenchPage({
       setChecks([...out]);
     }
 
-    await step(1, "健康检查与 RAG 索引基线", async () => {
+    await step(1, async () => {
       const h = await apiFetch<any>("/api/health");
       if (h.status !== "ok" || !h.rag_chunks) throw new Error("健康检查异常");
       return `模型 ${h.llm_model} · 切片 ${h.rag_chunks} 条`;
     });
-    await step(2, "8 岗位动态 RBAC 与授权矩阵", async () => {
+    await step(2, async () => {
       const [u, r] = await Promise.all([
         apiFetch<{ items: any[] }>("/api/system/users"),
         apiFetch<{ items: any[] }>("/api/system/roles"),
@@ -251,7 +270,7 @@ export function AIWorkbenchPage({
       if (u.items.length < 8 || r.items.length < 8) throw new Error("岗位数不足 8");
       return `${u.items.length} 员工 · ${r.items.length} 角色定义`;
     });
-    await step(3, "商品多站点映射与合规检验", async () => {
+    await step(3, async () => {
       const [s, l] = await Promise.all([
         apiFetch<{ items: any[] }>("/api/catalog/skus"),
         apiFetch<{ items: any[] }>("/api/catalog/listings"),
@@ -260,12 +279,12 @@ export function AIWorkbenchPage({
       if (a300.length < 2) throw new Error("SKU-A300 双站点映射缺失");
       return `主档 ${s.items.length} 款 · A300 映射 ${a300.map((x) => x.marketplace).join("+")}`;
     });
-    await step(4, "智能补货扫描与提前期公式", async () => {
+    await step(4, async () => {
       const scan = await apiFetch<any>("/api/procurement/replenishment/scan?transit_days=15");
       const a100 = scan.items.find((x: any) => x.sku_code === "SKU-A100");
       return `扫描 ${scan.items.length} SKU · A100 建议补 ${a100?.recommended_qty ?? 0} 件`;
     });
-    await step(5, "五口径库存公式一致性校验", async () => {
+    await step(5, async () => {
       const b = await apiFetch<{ items: any[] }>("/api/inventory/balances");
       const mismatch = b.items.find(
         (x) => x.available !== Math.max(0, x.on_hand - x.reserved - x.damaged - x.inspection_hold),
@@ -273,22 +292,22 @@ export function AIWorkbenchPage({
       if (mismatch) throw new Error(`${mismatch.sku_code} 可用公式不一致`);
       return `${b.items.length} 仓记录全部符合 available 唯一公式`;
     });
-    await step(6, "库存事务操作人零 undefined 核验", async () => {
+    await step(6, async () => {
       const t = await apiFetch<{ items: any[] }>("/api/inventory/transactions?limit=30");
       const bad = t.items.find((x) => !x.operator_name || String(x.operator_name).includes("undefined"));
       if (bad) throw new Error("发现 undefined 操作人");
       return `抽检 ${t.items.length} 条流水操作人姓名与岗位完整`;
     });
-    await step(7, "头程物流与断货空窗图数据", async () => {
+    await step(7, async () => {
       const ov = await apiFetch<any>("/api/inventory/logistics-overview");
       return `在途运单 ${ov.shipments.length} 票 · 空窗对比 ${ov.eta_vs_stockout_chart.length} 项`;
     });
-    await step(8, "全链路广告 SP 口径与 TACOS", async () => {
+    await step(8, async () => {
       const ad = await apiFetch<any>("/api/sales-ads/ads/dashboard?store_id=store-amz-us&ad_type=SP&days=7");
       const us = ad.items[0];
       return `花费 $${us.spend} / 销售 $${us.attributed_sales} · ACOS ${us.acos_pct}% · TACOS ${us.tacos_pct}%`;
     });
-    await step(9, "168 小时分时策略与小样本保护", async () => {
+    await step(9, async () => {
       const [dp, dr] = await Promise.all([
         apiFetch<any>("/api/sales-ads/ads/dayparting?store_id=store-amz-us"),
         apiFetch<any>("/api/sales-ads/ads/rules/dry-run", { method: "POST", body: JSON.stringify({}) }),
@@ -296,26 +315,26 @@ export function AIWorkbenchPage({
       if (dp.heatmap.length !== 168) throw new Error("分时网格非 168 小时");
       return `${dp.timezone} 168格 · 小样本保护 ${dr.protected_items.length} 词`;
     });
-    await step(10, "多币种贡献利润分币隔离", async () => {
+    await step(10, async () => {
       const pf = await apiFetch<any>("/api/finance-rma/profit?days=7");
       const currs = Object.keys(pf.totals_by_currency);
       return `分币种 ${currs.join(" / ")} · 未计入项 ${pf.excluded_items.length} 类已明示`;
     });
-    await step(11, "平台结算延迟与请款职责分离", async () => {
+    await step(11, async () => {
       const [st, pr] = await Promise.all([
         apiFetch<{ items: any[] }>("/api/finance-rma/settlements"),
         apiFetch<{ items: any[] }>("/api/finance-rma/payment-requests"),
       ]);
       return `结算批次 ${st.items.length} 批 · 请款记录 ${pr.items.length} 笔`;
     });
-    await step(12, "售后原因聚类与无单工单", async () => {
+    await step(12, async () => {
       const [ov, tk] = await Promise.all([
         apiFetch<any>("/api/finance-rma/aftersales-overview"),
         apiFetch<{ items: any[] }>("/api/finance-rma/tickets"),
       ]);
       return `原因分类 ${Object.keys(ov.reason_counts).length} 类 · 工单 ${tk.items.length} 单`;
     });
-    await step(13, "Hybrid RAG 命中与越界拒答红线", async () => {
+    await step(13, async () => {
       const [hit, miss] = await Promise.all([
         apiFetch<any>(`/api/ai/knowledge/search?q=${encodeURIComponent("贡献利润")}`),
         apiFetch<any>(`/api/ai/knowledge/search?q=${encodeURIComponent("火星出差报销标准")}`),
@@ -323,7 +342,7 @@ export function AIWorkbenchPage({
       if (!hit.hits.length || miss.hits.length > 0) throw new Error("RAG 命中或拒答阈值异常");
       return `业务词命中 ${hit.hits.length} 片 · 火星差旅返回 0 片触发拒答`;
     });
-    await step(14, "Agent 11 并行晨报与 Trace 落库", async () => {
+    await step(14, async () => {
       const mb = await runAIScenario("morning_brief");
       if (!mb.trace_id || !mb.demo) throw new Error("缺少 trace_id 或 demo 标识");
       return `Trace ${mb.trace_id} · 节点 ${mb.graph_trace.length} 步`;
@@ -364,7 +383,7 @@ export function AIWorkbenchPage({
           <button className="bi-primary" onClick={()=>setTab("runner")}>运行验收 →</button></>}
       </Head>
       {index&&<IndexDialog type={index} close={()=>setIndex(null)}/>}
-      <div className="work-groups">
+      <div className="work-groups" style={{marginBottom:tab==="agents"?20:15}}>
         <section><b>AI 协作</b><nav className="v-tabs" aria-label="AI 协作">
           <button aria-current={tab==="agents"?"page":undefined} onClick={()=>setTab("agents")}>{visibleAgents.length} Agent 与跨模块协调</button>
           <button aria-current={tab==="rag"?"page":undefined} onClick={()=>setTab("rag")}>Hybrid RAG 知识库</button>
@@ -392,10 +411,10 @@ export function AIWorkbenchPage({
       {/* Tab 1: HITL & Executive Final Approval Hub */}
       {tab === "approvals" && (
         <div className="space-y-4">
-          <div className="grid gap-4 lg:grid-cols-2">
+          <div className="grid min-w-0 gap-4">
             <Card>
               <CardHeader className="flex items-center justify-between">
-                <span className="text-sm font-semibold text-[#171826]">AI 操作草稿审批队列（采购 / 广告治理）</span>
+                <div>HITL 审批台 · 操作草稿<p className="text-xs">按当前岗位权限人工复核，审批前不执行。</p></div>
                 <Badge tone="amber">只出草稿不直写</Badge>
               </CardHeader>
               <CardContent className="space-y-2.5 text-xs">
@@ -628,23 +647,11 @@ export function AIWorkbenchPage({
           <CardHeader className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <BookOpen className="h-4 w-4 text-indigo-600" />
-              <span className="text-sm font-semibold text-[#171826]">Hybrid RAG 业务知识库混合检索（BM25 + 向量 RRF）</span>
+              <div>Hybrid RAG 知识库<p className="text-xs">按当前权限检索，BM25 与向量结果通过 RRF 融合。</p></div>
             </div>
             <Badge tone="sky">已索引 {registry?.rag_indexed_chunks ?? 0} 个切片</Badge>
           </CardHeader>
           <CardContent className="space-y-3 text-xs">
-            <div className="flex flex-wrap gap-1.5">
-              {["可用库存公式与 request_key 幂等签收", "贡献利润与净利润的区别", "火星出差差旅报销标准"].map((qText) => (
-                <button
-                  key={qText}
-                  type="button"
-                  onClick={() => void searchRag(qText)}
-                  className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-indigo-700 hover:bg-indigo-100 cursor-pointer"
-                >
-                  {qText}
-                </button>
-              ))}
-            </div>
             <div className="flex gap-2">
               <input
                 value={ragQuery}
@@ -655,8 +662,21 @@ export function AIWorkbenchPage({
               />
               <Button size="sm" onClick={() => void searchRag()}>
                 <Search className="h-3.5 w-3.5" />
-                混合检索
+                检索知识库
               </Button>
+            </div>
+            <div className="d-head mt-8"><div><h3>切片目录</h3><p>点击术语检索相关知识切片与出处。</p></div></div>
+            <div className="flex flex-wrap gap-1.5">
+              {["FNSKU","可用库存","贡献利润","采购审批","售后政策","火星出差差旅报销标准"].map((qText) => (
+                <button
+                  key={qText}
+                  type="button"
+                  onClick={() => void searchRag(qText)}
+                  className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-indigo-700 hover:bg-indigo-100 cursor-pointer"
+                >
+                  {qText}
+                </button>
+              ))}
             </div>
             {ragSearched && ragHits.length === 0 && (
               <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-amber-900">
@@ -731,7 +751,7 @@ export function AIWorkbenchPage({
             <div className="flex items-center gap-2">
               <ShieldCheck className="h-4 w-4 text-emerald-600" />
               <div>
-                <div className="text-sm font-bold text-[#171826]">人工测试中心 · 全站 14 条核心契约在线实跑执行器</div>
+                <div className="text-sm font-bold">人工测试中心 · 14 项核心验收</div>
                 <div className="text-xs text-[#64748B]">无损只读校验后端真实 API、库存五口径、多币种隔离、168h 分时与 RAG 拒答</div>
               </div>
             </div>
@@ -742,9 +762,9 @@ export function AIWorkbenchPage({
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
             {checks.length === 0 ? (
-              <div className="py-10 text-center text-xs text-[#64748B]">
-                点击右上角「运行全部 14 条在线契约验收」，实时向 FastAPI 服务端发起端到端契约断言
-              </div>
+              <><div className="v-row"><Badge>0 / 14 PASS</Badge>　0 FAIL　·　仅管理员可执行跨角色回归</div>
+                <table><thead><tr><th>场景</th><th>实跑断言与证据</th><th>结果</th><th>耗时</th></tr></thead><tbody>
+                {CHECK_TITLES.map((x,i)=><tr key={x}><td>{i+1} · {x}</td><td>运行后查看接口核验结果</td><td>待运行</td><td>—</td></tr>)}</tbody></table></>
             ) : (
               <table className="w-full min-w-[720px] text-left text-xs">
                 <thead className="bg-slate-50 text-[#64748B]">

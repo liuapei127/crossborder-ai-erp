@@ -1,4 +1,5 @@
-import { Head, ChartCard, Metrics, Plot, Ring, Switch, Delta, useWorkspace } from "@/components/ui/Workspace";
+import { useWorkspace } from "@/components/ui/WorkspaceContext";
+import { Head, ChartCard, Metrics, Plot, Ring, Switch, Delta } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
 import {
   CheckCircle2,
@@ -273,6 +274,10 @@ export function FinanceWorkspace({
   const pendingPayCount = payments.filter((p) => p.status !== "paid" && p.status !== "rejected").length;
 
   const {go}=useWorkspace();
+  const [orderQuery,setOrderQuery]=useState("");
+  const [orderCurrency,setOrderCurrency]=useState("");
+  const [payPane,setPayPane]=useState(1);
+  const [invoicePane,setInvoicePane]=useState(0);
   const [choice,choose]=useState("USD");
   const [mode,setMode]=useState("资金收支");
   const sites=Object.keys(profit?.totals_by_currency??{}).sort().reverse();
@@ -287,8 +292,8 @@ export function FinanceWorkspace({
   const ranked=focus?[focus.revenue_delta,-focus.ad_spend_delta,-focus.refund_delta,focus.profit_delta]:[];
   const bridge=["收入变化","广告变化","退款变化","净变动"];
   return (
-    <div className="v214 finance">
-      <Head title="财务中心" sub="按站点原币核算 · 近 7 天快照与本轮资金流水分列" info={<>
+    <div className="v214 finance" data-pane={tab}>
+      <Head title="财务中心" sub={tab==="profit"?"按站点原币核算 · 近 7 天快照与本轮资金流水分列":"多币种利润核算、平台结算对账、应收应付请款、资金流水、成本分摊与未来汇率锁定 · 本地演示 · "+(profile?.display_name||"")} info={<>
               <p>1. 贡献利润 = 销售净收入 - COGS - 平台费用 - 广告费用 - 退款（严禁等同于最终净利润）。</p>
               <p>2. 未计入项：头程物流费、FBA 长期仓储费、公司人工管理费、税费与汇兑损益。</p>
               <p>3. 严禁跨币种直接相加；请款遵循职责分离：老板终审批准，财务专员登记水单付款。</p>
@@ -323,6 +328,12 @@ export function FinanceWorkspace({
         <AIPanel title="Agent 08 · SKU 贡献利润下滑多因子归因 (P0)" result={aiResult} loading={loadingAi} error={null} />
       )}
 
+      {tab!=="profit"&&<div className="d-grid f-metrics">
+        <button onClick={()=>setTab("profit")}>历史快照贡献利润（7d）<strong>{sites.map(c=>fmtMoney(profit.totals_by_currency[c].contribution_profit,c)).join(" / ")||"—"}</strong><small>各币种独立快照，按交易原币核算</small></button>
+        <button onClick={()=>setTab("ledger")}>本轮资金流水净额<strong>{Object.entries(ledger?.totals_by_currency||{}).map(([c,t]:[string,any])=>fmtMoney(t.revenue-t.refund-t.payments,c)).join(" / ")||"—"}</strong><small>实时汇聚收款、退款与付款（分币种）</small></button>
+        <button onClick={()=>setTab("settlements")}>待核结算差异行<strong>{pendingSettlements} 条</strong><small>{settlements.filter(t=>t.status!=="reconciled").map(t=>fmtMoney(t.diff_amount,t.currency)).join(" · ")||"暂无待核差异"}</small></button>
+        <button onClick={()=>setTab("payments")}>待审请款 / 待付数<strong>{pendingPayCount} 笔</strong><small>终审与付款分离，登记水单后确认支付</small></button>
+      </div>}
       <SubTabs
         active={tab}
         onChange={setTab}
@@ -429,9 +440,15 @@ export function FinanceWorkspace({
       )}
 
       {tab === "orders" && orderProfits && (
-        <Card>
+        <>
+        <div className="d-note">逐单核算口径　净收入扣除商品成本、平台佣金及已记账退款。未完成结算的订单按当前可用成本暂估，缺失成本保留空值。订单利润未分摊广告费，跨站点金额分别以原币列示。</div>
+        <div className="v-filters mb-4">
+          <select aria-label="站点币种" value={orderCurrency} onChange={e=>setOrderCurrency(e.target.value)}><option value="">全部授权站点</option>{sites.map(c=><option key={c}>{c}</option>)}</select>
+          <input placeholder="搜索订单号 / SKU" value={orderQuery} onChange={e=>setOrderQuery(e.target.value)}/>
+          <button onClick={()=>{setOrderQuery("");setOrderCurrency("")}}>清空筛选</button>
+        </div><Card>
           <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-sm font-semibold text-[#171826]">订单级毛利与退款追溯明细</span>
+            <span>订单利润明细（原币核算）</span>
             <span className="text-xs text-[#64748B]">{orderProfits.notice}</span>
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
@@ -449,7 +466,7 @@ export function FinanceWorkspace({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {(orderProfits.items || []).slice(0, 40).map((row: any, i: number) => (
+                {(orderProfits.items || []).filter((r:any)=>(!orderCurrency||r.currency===orderCurrency)&&(r.order_no+" "+r.sku_code).toLowerCase().includes(orderQuery.trim().toLowerCase())).map((row: any, i: number) => (
                   <tr key={`${row.order_id}-${row.sku_id}-${i}`} className="hover:bg-slate-50/70">
                     <td className="px-4 py-2.5">
                       <CopyCode text={row.order_no} />
@@ -476,13 +493,13 @@ export function FinanceWorkspace({
               </tbody>
             </table>
           </CardContent>
-        </Card>
+        </Card></>
       )}
 
       {tab === "settlements" && (
         <Card>
           <CardHeader className="flex items-center justify-between">
-            <span className="text-sm font-semibold text-[#171826]">Amazon 平台周结算与广告扣款对账批次</span>
+            <div>亚马逊结算批次列表<p className="text-xs">按期间核对系统应收与平台实结，差异需单独核销。</p></div>
             <Badge tone="indigo">{canBook ? "可确认对账核销" : "管理层只读督办视图"}</Badge>
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
@@ -535,13 +552,18 @@ export function FinanceWorkspace({
         </Card>
       )}
 
-      {tab === "payments" && (
+      {tab==="payments"&&<>
+        <div className="d-chips">{["应收管理（平台回款）","应付管理（采购与争议挂起）","请款池（审批与实际付款分离）"].map((t,i)=><button key={t} aria-pressed={i===payPane} onClick={()=>setPayPane(i)}>{t} · {i===0?settlements.length:i===1?pendingPayCount:payments.length}</button>)}</div>
+        {payPane===0?<Card><CardHeader>应收管理 · 平台回款</CardHeader><table><thead><tr><th>批次</th><th>系统应收</th><th>实结</th><th>差异</th><th>操作</th></tr></thead><tbody>{settlements.map(s=><tr key={s.id}><td>{s.batch_no}</td><td>{fmtMoney(s.expected_amount,s.currency)}</td><td>{fmtMoney(s.settled_amount,s.currency)}</td><td>{fmtMoney(s.diff_amount,s.currency)}</td><td><button className="v-link" onClick={()=>setTab("settlements")}>平台对账</button></td></tr>)}</tbody></table></Card>:
+        <div className="d-note">应付独立核算　请款分币种列示，老板终审与财务实际付款分离。审批完成后，财务核对银行水单再入账。</div>}
+      </>}
+      {tab === "payments" && payPane!==0 && (
         <Card>
           <CardHeader className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <div className="text-sm font-semibold text-[#171826]">采购应付请款台（审批与出纳付款职责分离）</div>
+              <div>{payPane===1?"应付管理与质量争议":"请款池 · 审批与付款"}</div>
               <div className="text-xs text-[#64748B]">
-                财务发起请款 → 老板 (`boss`) 终审批准为 `approved_pending_payment`（老板直接付款将被 403 拦截）→ 财务登记水单付款
+                财务发起请款 → 老板终审批准 → 财务登记水单付款
               </div>
             </div>
             {canBook && (
@@ -563,7 +585,7 @@ export function FinanceWorkspace({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {payments.map((p) => (
+                {payments.filter(p=>payPane!==1||!["paid","rejected"].includes(p.status)).map((p) => (
                   <tr key={p.id} className="hover:bg-slate-50/70">
                     <td className="px-4 py-3">
                       <CopyCode text={p.req_no} />
@@ -636,7 +658,7 @@ export function FinanceWorkspace({
             {Object.entries((ledger.totals_by_currency || {}) as Record<string, any>).map(([curr, t]) => (
               <Card key={curr}>
                 <CardHeader className="flex items-center justify-between">
-                  <span className="text-sm font-bold text-[#171826]">原币总账汇总 · {curr}</span>
+                <span>{curr} 资金流水汇总</span>
                   <FileSpreadsheet className="h-4 w-4 text-indigo-600" />
                 </CardHeader>
                 <CardContent className="grid grid-cols-3 gap-2.5 text-xs tabular-nums">
@@ -699,7 +721,13 @@ export function FinanceWorkspace({
         </div>
       )}
 
-      {tab === "invoices" && (
+      {tab==="invoices"&&<>
+        <div className="d-chips">{["成本中心分摊与规则版本","商业发票（模拟）"].map((t,i)=><button key={t} aria-pressed={invoicePane===i} onClick={()=>setInvoicePane(i)}>{t} · {i?invoices.items.length:sites.length}</button>)}</div>
+        <div className="d-note">分摊守恒与版本隔离　以交易原币核对当前成本构成，后续汇率版本仅影响未来单据。演示发票不用于真实申报。</div>
+        {invoicePane===0&&<Card><div className="d-head"><div><h3>待分摊与已分摊成本</h3><p>按账本汇总广告费及平台费，未将广告费重复计入单笔订单。</p></div></div>
+          <table><thead><tr><th>币种</th><th>广告费</th><th>平台费</th><th>合计</th></tr></thead><tbody>{Object.entries(ledger?.totals_by_currency||{}).map(([c,t]:[string,any])=><tr key={c}><td>{c}</td><td>{fmtMoney(t.ad_spend,c)}</td><td>{fmtMoney(t.platform_fee,c)}</td><td>{fmtMoney(t.ad_spend+t.platform_fee,c)}</td></tr>)}</tbody></table></Card>}
+      </>}
+      {tab === "invoices" && invoicePane===1 && (
         <Card>
           <CardHeader className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -769,11 +797,12 @@ export function FinanceWorkspace({
         </Card>
       )}
 
+      {tab==="fx"&&<div className="d-note">未来汇率生效与历史锁定　发布新版本时指定未来生效日期。已开具的商业发票和历史订单继续绑定原始版本，不跨币种直接汇总，也不按新汇率追溯改写账本。</div>}
       {tab === "fx" && (
         <Card>
           <CardHeader className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <div className="text-sm font-semibold text-[#171826]">多币种汇率版本管理（严禁追溯篡改历史订单）</div>
+              <div>汇率版本主档（演示）</div>
               <div className="text-xs text-[#64748B]">新汇率生效日不得早于演示当前日 2026-12-11，仅对后续新单据生效</div>
             </div>
             {canBook && (
@@ -818,7 +847,12 @@ export function FinanceWorkspace({
 
       {/* Modals */}
       {newPayOpen && (
-        <AccessibleModal title="发起供应商应付请款申请" onClose={() => setNewPayOpen(false)} maxWidth="max-w-md">
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setNewPayOpen(false)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleCreatePaymentReq()}>提交老板终审</Button>
+          </>} title="发起供应商应付请款申请" onClose={() => setNewPayOpen(false)} maxWidth="max-w-md">
           <div className="space-y-3 text-xs">
             <label className="block space-y-1">
               <span className="font-medium text-slate-700">收款供应商</span>
@@ -865,18 +899,17 @@ export function FinanceWorkspace({
                 className={erpInputClass}
               />
             </label>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setNewPayOpen(false)}>
-                取消
-              </Button>
-              <Button onClick={() => void handleCreatePaymentReq()}>提交老板终审</Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
 
       {payingReq && (
-        <AccessibleModal
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setPayingReq(null)}>
+                取消
+              </Button>
+              <Button onClick={() => void handlePaySubmit()}>确认付款过账</Button>
+          </>}
           title={`登记付款银行水单 · ${payingReq.req_no}`}
           subtitle={`金额 ${fmtMoney(payingReq.amount, payingReq.currency)} · 收款方 ${payingReq.supplier_name}`}
           onClose={() => setPayingReq(null)}
@@ -891,18 +924,17 @@ export function FinanceWorkspace({
                 className={`${erpInputClass} font-mono`}
               />
             </label>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setPayingReq(null)}>
-                取消
-              </Button>
-              <Button onClick={() => void handlePaySubmit()}>确认付款过账</Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
 
       {newInvOpen && (
-        <AccessibleModal title="按订单开具模拟商业发票草稿" onClose={() => setNewInvOpen(false)} maxWidth="max-w-md">
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setNewInvOpen(false)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleCreateInvoice()}>生成发票草稿</Button>
+          </>} title="按订单开具模拟商业发票草稿" onClose={() => setNewInvOpen(false)} maxWidth="max-w-md">
           <div className="space-y-3 text-xs">
             <label className="block space-y-1">
               <span className="font-medium text-slate-700">选择销售订单</span>
@@ -918,18 +950,17 @@ export function FinanceWorkspace({
                 ))}
               </select>
             </label>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setNewInvOpen(false)}>
-                取消
-              </Button>
-              <Button onClick={() => void handleCreateInvoice()}>生成发票草稿</Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
 
       {newFxOpen && (
-        <AccessibleModal
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setNewFxOpen(false)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleCreateFx()}>发布汇率版本</Button>
+          </>}
           title="发布新汇率版本（仅未来生效）"
           subtitle="生效日期早于 2026-12-11 将被系统拦截，保障历史利润可复核"
           onClose={() => setNewFxOpen(false)}
@@ -981,13 +1012,7 @@ export function FinanceWorkspace({
                 />
               </label>
             </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setNewFxOpen(false)}>
-                取消
-              </Button>
-              <Button onClick={() => void handleCreateFx()}>发布汇率版本</Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
     </div>

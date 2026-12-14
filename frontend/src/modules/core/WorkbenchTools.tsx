@@ -41,19 +41,21 @@ export function BatchPanel(){
     }
     setReport(lines);setBusy(false);
   }
-  return <Card>
-    <CardHeader>批量导入与下载中心<p className="text-xs">本地演示订单 · 每行一笔，使用英文逗号分隔，不含字段内逗号。按店铺和平台订单号去重。</p></CardHeader>
-    <div className="v-row">
+  return <><Card>
+    <CardHeader>CSV 订单导入 · 映射与逐行预检<p className="text-xs">本地演示订单 · 每行一笔，使用英文逗号分隔，不含字段内逗号。按店铺和平台订单号去重。</p></CardHeader>
+    <textarea className="w-full" rows={6} value={text} disabled={busy} onChange={e=>update(e.target.value)} placeholder={columns.join(",")}/>
+    <div className="v-row"><Button variant="outline" disabled={busy} onClick={()=>update(columns.join(",")+"\nstore-amz-us,DEMO-BATCH-214,US-A100-BLK,1,29.99,true")}>载入演示 CSV</Button>
       <Button variant="outline" onClick={()=>exportCsv("orders.csv",columns,[])}>下载订单模板</Button>
       <input type="file" accept=".csv" aria-label="选择订单文件" disabled={busy} onChange={async e=>{
         const file=e.target.files?.[0];if(file)update(await file.text());
       }}/>
     </div>
-    <textarea className="w-full" rows={7} value={text} disabled={busy} onChange={e=>update(e.target.value)} placeholder={columns.join(",")}/>
     <div className="v-row">
       <Button disabled={busy||!data.length||data.some(r=>!r.valid)} onClick={()=>void execute()}>{busy?"导入中…":"确认导入"}</Button>
       已读取 {data.length} 笔 · 格式异常 {data.filter(r=>!r.valid).length} 笔
     </div>
     {report.map((line,i)=><p key={i}>{line}</p>)}
-  </Card>
+  </Card><Card><CardHeader>受控下载中心 · 本地文件</CardHeader>
+    <div className="v-row"><Button variant="outline" onClick={()=>exportCsv("orders.csv",columns,[])}>订单导入模板</Button>
+      <Button variant="outline" disabled={!report.length} onClick={()=>exportCsv("import-report.csv",["导入结果"],report.map(x=>[x]))}>本次导入结果</Button></div></Card></>
 }

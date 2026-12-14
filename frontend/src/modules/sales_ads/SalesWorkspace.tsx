@@ -572,12 +572,18 @@ export function SalesWorkspace({
 
       {/* Import Order Modal */}
       {importOpen && (
-        <AccessibleModal
-          title="导入平台订单（支持重复单号防重与未知 MSKU 异常捕获）"
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setImportOpen(false)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleImport()}>确认导入</Button>
+          </>}
+          title="手工录入 / 模拟同步平台订单"
           subtitle="同一店铺导入相同平台订单号将触发幂等去重；输入未映射 MSKU 将进入 mapping_exception 待人工配对"
           onClose={() => setImportOpen(false)}
         >
           <div className="grid gap-3 text-xs sm:grid-cols-2">
+            <div className="sm:col-span-2 d-note">店铺 + 平台单号唯一。重复同步不会重复建单。未映射的 MSKU 在订单审核时人工配对。</div>
             <label className="space-y-1">
               <span className="font-medium text-slate-700">目标店铺</span>
               <select
@@ -637,19 +643,24 @@ export function SalesWorkspace({
               />
               <span>买家已完成支付 (paid)</span>
             </label>
-            <div className="flex justify-end gap-2 pt-2 sm:col-span-2">
-              <Button variant="outline" onClick={() => setImportOpen(false)}>
-                取消
-              </Button>
-              <Button onClick={() => void handleImport()}>确认导入</Button>
-            </div>
+
+            <div className="sm:col-span-2 d-note"><b>平台行 1 · 导入预检</b><div className="d-stats">
+              <div>平台 MSKU<strong>{importForm.msku||"—"}</strong></div>
+              <div>订购数量<strong>{importForm.qty}</strong></div>
+              <div>原币合计<strong>{fmtMoney(Number(importForm.qty)*Number(importForm.unit_price),stores.find(x=>x.id===importForm.store_id)?.currency||currency)}</strong></div></div>
+              当前接口每笔订单接收一条明细。多笔订单可通过 AI 工作台的批量导入处理。</div>
           </div>
         </AccessibleModal>
       )}
 
       {/* Pair MSKU Modal */}
       {pairingOrder && (
-        <AccessibleModal
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setPairingOrder(null)}>
+                取消
+              </Button>
+              <Button onClick={() => void handlePairMsku()}>确认配对</Button>
+          </>}
           title={`配对未知 MSKU · ${pairingOrder.order_no}`}
           subtitle={`原始平台 MSKU：${pairingOrder.msku_raw}`}
           onClose={() => setPairingOrder(null)}
@@ -678,19 +689,20 @@ export function SalesWorkspace({
               />
               <span>同时写入店铺 Listing 映射表，后续同 MSKU 自动识别</span>
             </label>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setPairingOrder(null)}>
-                取消
-              </Button>
-              <Button onClick={() => void handlePairMsku()}>确认配对</Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
 
       {/* Freeze Modal */}
       {freezingOrder && (
-        <AccessibleModal
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setFreezingOrder(null)}>
+                取消
+              </Button>
+              <Button variant="danger" onClick={() => void handleFreeze()}>
+                确认冻结
+              </Button>
+          </>}
           title={`冻结异常订单 · ${freezingOrder.order_no}`}
           subtitle="冻结后将拦截一切出库发货请求，并保留原状态供核实后恢复"
           onClose={() => setFreezingOrder(null)}
@@ -706,21 +718,18 @@ export function SalesWorkspace({
                 className="w-full rounded-lg border border-slate-300 p-2.5 text-xs outline-none focus:border-indigo-500"
               />
             </label>
-            <div className="flex justify-end gap-2">
-              <Button variant="outline" onClick={() => setFreezingOrder(null)}>
-                取消
-              </Button>
-              <Button variant="danger" onClick={() => void handleFreeze()}>
-                确认冻结
-              </Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
 
       {/* Ship Modal */}
       {shippingOrder && (
-        <AccessibleModal
+        <AccessibleModal footer={<>
+<Button variant="outline" onClick={() => setShippingOrder(null)}>
+                取消
+              </Button>
+              <Button onClick={() => void handleShip()}>确认出库并生成运单</Button>
+          </>}
           title={`销售订单分批发货出库 · ${shippingOrder.order_no}`}
           subtitle="传入唯一幂等键 request_key，重试相同键将安全返回原运单且不重复扣库存"
           onClose={() => setShippingOrder(null)}
@@ -783,13 +792,7 @@ export function SalesWorkspace({
                 />
               </label>
             </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" onClick={() => setShippingOrder(null)}>
-                取消
-              </Button>
-              <Button onClick={() => void handleShip()}>确认出库并生成运单</Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
     </div>

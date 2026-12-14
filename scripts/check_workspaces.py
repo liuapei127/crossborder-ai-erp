@@ -45,7 +45,25 @@ def check_layout(main, name):
         assert box and abs(box["y"] - top) <= 2, (name, selector, top, box)
 
 
-def check(page, url, output, all_roles):
+# The first major panel varies by tab. The Y coordinate comes from the
+# corresponding section in the local V2.14-final prototype, in CSS pixels.
+DETAILS = {
+    0: [(".d-pad", 295), (".d-note", 305), (".v-card", 295), (".v-card", 295),
+        (".bi-panel", 295), (".v-card", 295)],
+    1: [(".v-card", y) for y in (444, 461, 509, 489, 444, 444)],
+    2: [(".v-card", 208), (".d-pad", 208)],
+    4: [(".v-card", y) for y in (262, 319, 262, 262, 262, 262, 262)],
+    5: [(".v-card", 332)] * 6,
+    6: [(".v-card", y) for y in (358, 464, 358, 358, 514)],
+    7: [(".v-card", y) for y in (545, 420, 527, 420, 527, 499)],
+    8: [(".v-card", 323), (".return-orders", 84), (".vzPair", 258),
+        (".v-card", 383), (".d-note", 258)],
+    9: [(".v-card", 241), (".v-row", 241), (".v-card", 241), (".v-card", 241)],
+    10: [(".v-card", 208)] * 4,
+}
+
+
+def check(page, url, output, all_roles, details=None):
     pending, errors = set(), []
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.on("console", lambda msg: errors.append(msg.text) if msg.type in ["warning", "error"] else None)
@@ -90,7 +108,7 @@ def check(page, url, output, all_roles):
             page.get_by_label("切换演示岗位").select_option(uid)
         expect(nav.locator("button")).to_have_count(expected)
         settle()
-        for name in nav.locator("button").all_inner_texts():
+        for module, name in enumerate(nav.locator("button").all_inner_texts()):
             nav.get_by_role("button", name=name, exact=True).click()
             expect(main.locator("h1")).to_be_visible()
             inspect(name)
@@ -103,7 +121,7 @@ def check(page, url, output, all_roles):
                 if output:
                     output.mkdir(exist_ok=True, parents=True)
                     page.screenshot(path=output / (name + ".png"), animations="disabled")
-            if all_roles:
+            if all_roles or details:
                 first = tabs.evaluate_all("items=>items.findIndex(b=>b.hasAttribute('aria-current'))")
                 for i in range(tabs.count()):
                     if i == first:
@@ -112,6 +130,15 @@ def check(page, url, output, all_roles):
                     label = button.inner_text()
                     button.click()
                     inspect(name + " / " + label)
+                    if details and uid == "u-admin" and i > 0:
+                        details.mkdir(exist_ok=True, parents=True)
+                        page.evaluate("window.scrollTo(0,0)")
+                        page.screenshot(path=details / f"d{module}-{i}.png", animations="disabled")
+                        if page.viewport_size["width"] == 1270:
+                            selector, top = DETAILS[module][i-1]
+                            box = main.locator(selector).first.bounding_box() if main.locator(selector).count() else None
+                            if not box or abs(box["y"] - top) > 2:
+                                errors.append((module, i, selector, top, box and box["y"]))
         print(uid, states, "states checked,", len(errors), "issues", flush=True)
     assert not errors, errors
 
@@ -157,6 +184,15 @@ def check_actions(page):
     page.keyboard.press("Escape")
     expect(page.locator(".vzHint")).not_to_be_visible()
 
+    open_page("广告中心")
+    main.locator("nav button", has_text="自动化规则").click()
+    drafts = main.get_by_role("button", name="一键生成待批草稿")
+    expect(main.get_by_role("row", name=re.compile("高投产放量"))).to_contain_text("加预算 20%")
+    expect(drafts).not_to_be_visible()
+    main.get_by_role("button", name="一键试跑规则").click()
+    expect(main.get_by_text("试跑命中建议", exact=False)).to_be_visible()
+    expect(drafts).to_be_visible()
+
     open_page("售后中心")
     main.get_by_role("button", name="申请仅退款（例外路径）").click()
     expect(dialog).to_contain_text("实时核算剩余可退额度")
@@ -175,6 +211,7 @@ if __name__ == "__main__":
     parser.add_argument("--url", default="http://127.0.0.1:5174/")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--all-roles", action="store_true")
+    parser.add_argument("--details", type=Path)
     parser.add_argument("--actions", action="store_true")
     parser.add_argument("--width", type=int, default=1270)
     args = parser.parse_args()
@@ -182,7 +219,7 @@ if __name__ == "__main__":
         browser = pw.chromium.launch(channel="msedge")
         page = browser.new_page(viewport={"width": args.width, "height": 800})
         page.set_default_timeout(12000)
-        check(page, args.url, args.output, args.all_roles)
+        check(page, args.url, args.output, args.all_roles, args.details)
         if args.actions:
             if args.all_roles:
                 page.get_by_label("切换演示岗位").select_option("u-admin")

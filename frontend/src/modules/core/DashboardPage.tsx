@@ -219,6 +219,10 @@ export function DashboardPage({
   }));
 
   const usAdSummary = (adsDash?.items || []).find((g: any) => g.currency === "USD");
+  const [storeCurrency,filterCurrency]=useState("");
+  const [targetForm,adjust]=useState<{store:string;amount:string;reason:string;currency:string}|null>(null);
+  const [changes,setChanges]=useState<Record<string,{amount:number;reason:string}>>({});
+  const [dimensions,setDimensions]=useState(["销售额","按站点原币","近 7 天","按店铺"]);
   const targets = [
     { store: "store-amz-us", currency: "USD", target: 8500 },
     { store: "store-amz-uk", currency: "GBP", target: 4200 },
@@ -237,7 +241,7 @@ export function DashboardPage({
   });
 
   return (
-    <div className="bi-desk">
+    <div className={biTab==="overview"?"bi-desk":"bi-desk v214 d-bi"}>
       <div className="bi-head">
         <div>
           <div className="bi-heading">
@@ -320,6 +324,19 @@ export function DashboardPage({
           </button>}
         </div>
       )}
+      {biTab!=="overview"&&<div className="d-water">
+        {["订单","广告 7d_click","库存物流",...(canViewCost?["亚马逊结算账单"]:[])].map((label,i)=><button key={label} className={i===3&&delayedBatch?"late":""} onClick={()=>setBiTab("watermarks")}>
+          <span>{label}　<b>{i===3&&delayedBatch?"● 迟到 "+delayedBatch.delay_hours+"h 告警":"● 正常"}</b></span>
+          <strong>{["09:42 PST · 0 min","09:30 PST · 12 min","09:40 PST · 2 min","2026-12-10 15:00 PST"][i]}</strong></button>)}
+      </div>}
+      {targetForm&&<AccessibleModal title={"调整目标 · "+targetForm.currency+" · 12 月销售目标"} onClose={()=>adjust(null)} footer={<>
+        <Button variant="outline" onClick={()=>adjust(null)}>取消</Button>
+        <Button disabled={!targetForm.reason.trim()||!(Number(targetForm.amount)>0)||!Number.isFinite(Number(targetForm.amount))}
+          onClick={()=>{setChanges({...changes,[targetForm.store]:{amount:Number(targetForm.amount),reason:targetForm.reason}});adjust(null)}}>确认本页调整</Button></>}>
+        <div className="grid gap-4"><div className="d-note">原版目标保留，累计完成不变。调整仅用于本页模拟预测。</div>
+        <label><span>新目标 · {targetForm.currency}</span><input type="number" value={targetForm.amount} onChange={e=>adjust({...targetForm,amount:e.target.value})}/></label>
+        <label><span>纠偏动作 / 调整依据</span><textarea value={targetForm.reason} onChange={e=>adjust({...targetForm,reason:e.target.value})}/></label></div>
+      </AccessibleModal>}
       {isExecutive && biTab === "overview" && (
         <div className="mb-4 rounded-xl border border-indigo-200/90 bg-gradient-to-r from-[#F5F3FF] via-white to-indigo-50/40 shadow-2xs">
           {briefCollapsed ? (
@@ -570,76 +587,39 @@ export function DashboardPage({
       )}
 
       {biTab === "store_stats" && (
-        <div className="grid gap-4 md:grid-cols-2">
-          {(adsDash?.items || []).map((g: any) => (
-            <Card key={`${g.store_id}-${g.currency}`}>
-              <CardHeader className="flex items-center justify-between">
-                <span className="text-sm font-bold text-[#171826]">
-                  站点经营与投放卡片 · {g.store_id} ({g.currency})
-                </span>
-                <Badge tone="indigo">归因 {g.attribution_window}</Badge>
-              </CardHeader>
-              <CardContent className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-3">
-                <div className="rounded-lg bg-slate-50 p-3">
-                  <div className="text-[#64748B]">全店总销售额</div>
-                  <div className="mt-1 text-base font-bold text-[#171826] tabular-nums">
-                    {fmtMoney(g.total_store_sales, g.currency)}
-                  </div>
-                </div>
-                <div className="rounded-lg bg-slate-50 p-3">
-                  <div className="text-[#64748B]">广告归因销售额</div>
-                  <div className="mt-1 text-base font-bold text-indigo-700 tabular-nums">
-                    {fmtMoney(g.attributed_sales, g.currency)}
-                  </div>
-                </div>
-                <div className="rounded-lg bg-slate-50 p-3">
-                  <div className="text-[#64748B]">广告总花费</div>
-                  <div className="mt-1 text-base font-bold text-slate-900 tabular-nums">
-                    {fmtMoney(g.spend, g.currency)}
-                  </div>
-                </div>
-                <div className="rounded-lg bg-slate-50 p-3">
-                  <div className="text-[#64748B]">ACOS / ROAS</div>
-                  <div className="mt-1 font-semibold text-[#171826] tabular-nums">
-                    {fmtPct(g.acos_pct)} / {g.roas ?? "—"}
-                  </div>
-                </div>
-                <div className="rounded-lg bg-slate-50 p-3">
-                  <div className="text-[#64748B]">TACOS</div>
-                  <div className="mt-1 font-semibold text-[#171826] tabular-nums">{fmtPct(g.tacos_pct, 2)}</div>
-                </div>
-                <div className="rounded-lg bg-slate-50 p-3">
-                  <div className="text-[#64748B]">点击 / 订单转化</div>
-                  <div className="mt-1 font-semibold text-[#171826] tabular-nums">
-                    {g.clicks} 次 / {g.orders} 单
-                  </div>
-                </div>
-              </CardContent>
-            </Card>
-          ))}
-        </div>
+        <>
+          <div className="d-pad">
+            <div className="d-head"><div><h3>销售总览 · 有效订单样本</h3><p>{adsDash?.date_range} · 以授权站点的销售和广告归因报告为准，按原币分列。</p></div>
+              <label>站点 / 币种　<select value={storeCurrency} onChange={e=>filterCurrency(e.target.value)}><option value="">全部</option>{targets.map(t=><option key={t.id}>{t.unit.trim()}</option>)}</select></label></div>
+            <div className="overflow-auto"><table><thead><tr><th>站点 / 币种</th><th>全店销售额</th><th>归因销售额</th><th>广告花费</th><th>ACOS</th><th>TACOS</th><th>ROAS</th></tr></thead>
+              <tbody>{adsDash?.items.filter((g:any)=>!storeCurrency||storeCurrency===g.currency).map((g:any)=><tr key={g.store_id}><td>{g.store_id} / {g.currency}</td><td>{fmtMoney(g.total_store_sales,g.currency)}</td><td>{fmtMoney(g.attributed_sales,g.currency)}</td><td>{fmtMoney(g.spend,g.currency)}</td><td>{fmtPct(g.acos_pct)}</td><td>{fmtPct(g.tacos_pct,2)}</td><td>{g.roas??"—"}</td></tr>)}</tbody></table></div>
+          </div>
+          <div className="d-pad"><div className="d-head"><div><h3>商品与店铺统计</h3><p>按分仓库存关联内部 SKU，授权范围内独立查看。</p></div></div>
+          <table><thead><tr><th>商品</th><th>仓库</th><th>可用</th><th>在途</th></tr></thead>
+          <tbody>{balances.filter(b=>!storeCurrency||b.warehouse_code.includes(storeCurrency==="USD"?"US":"UK")).map(b=><tr key={b.sku_code+b.warehouse_code}><td>{b.sku_code}</td><td>{b.warehouse_code}</td><td>{b.available}</td><td>{b.inbound}</td></tr>)}</tbody></table></div>
+        </>
       )}
 
       {biTab === "targets" && (
-        <Card>
-          <CardHeader className="flex items-center justify-between">
-            <span className="text-sm font-semibold text-[#171826]">12 月站点目标达成与月末节奏预测（只读治理视图）</span>
-            <Badge tone="slate">分币种独立考核</Badge>
-          </CardHeader>
-          <CardContent>
-            <HorizontalCompareChart
-              primaryLegend="近 7 天店铺日均销售额 × 31 天"
-              secondaryLegend="月度目标基线"
-              rows={targets}
-            />
-          </CardContent>
-        </Card>
+        <div className="pt-2.5">
+          <div className="d-note mb-4">12 月目标独立于当期销售快照。按近 7 天日均销售额 × 31 天预测，调整值只在本页有效。</div>
+          {targets.map(t=>{
+            const change=changes[t.id],goal=change?.amount??t.secondary,c=t.unit.trim();
+            return <div className="d-pad" key={t.id}>
+              <div className="d-head"><div><h3>{c==="USD"?"US":"UK"} / {c} · 12 月销售目标</h3><p>{change?.reason||"月度目标基线 · "+fmtMoney(t.secondary,c)}</p></div>
+              {profile?.role==="admin"&&<Button variant="outline" onClick={()=>adjust({store:t.id,amount:String(goal),currency:c,reason:""})}>调整目标</Button>}</div>
+              <div className="d-stats">{[["目标",fmtMoney(goal,c)],["月末预测",fmtMoney(t.primary,c)],["预计达成率",fmtPct(t.primary/goal*100)],["预测缺口",fmtMoney(Math.max(0,goal-t.primary),c)]].map(([k,v])=><div key={k}>{k}<strong>{v}</strong></div>)}</div>
+              <progress className="my-4 w-full accent-indigo-600" max={goal} value={t.primary}/>
+              <div className="d-note">{t.primary>=goal?"预计达标":"未达目标 · 请核对广告效率与缺货风险"}</div>
+            </div>
+          })}
+        </div>
       )}
 
       {biTab === "supply" && (
         <Card>
           <CardHeader className="flex items-center justify-between">
-            <span className="text-sm font-semibold text-[#171826]">授权分仓库存水位与在途健康总览</span>
+            <div>分仓库存与批次库龄<p className="text-xs">授权仓库现存量、可用量与在途库存分开核算。</p></div>
             <Badge tone="indigo">available = on_hand - reserved - damaged - inspection_hold</Badge>
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
@@ -684,10 +664,12 @@ export function DashboardPage({
       {biTab === "bi_query" && (
         <Card>
           <CardHeader className="flex items-center justify-between">
-            <span className="text-sm font-semibold text-[#171826]">受控数据分析（BI 问数 · 跨币种澄清与行级 RBAC 防护）</span>
+            <div>受控数据分析 · BI 问数<p className="text-xs">在已授权的业务域内查询，跨币种保持原币分列。</p></div>
             <Badge tone="indigo">Agent 10 只读工具编排</Badge>
           </CardHeader>
           <CardContent className="space-y-3">
+            <div className="grid gap-3 sm:grid-cols-4 mb-4">{[["销售额","贡献利润","广告花费","可用库存"],["按站点原币",...targets.map(t=>t.unit.trim())],["近 7 天","昨日","本月"],["按店铺","按 SKU","按仓库"]].map((arr,i)=>
+              <label key={i}>{["指标","站点 / 币种","时间范围","分组维度"][i]}<select className="mt-2 w-full" value={dimensions[i]} onChange={e=>{const values=dimensions.map((x,j)=>i===j?e.target.value:x);setDimensions(values);setBiQuestion(values.join(" · "))}}>{arr.map(v=><option key={v}>{v}</option>)}</select></label>)}</div>
             <div className="flex flex-wrap gap-1.5">
               {(!profile || profile.role === "admin" || profile.allowed_store_ids.includes("*") || profile.allowed_store_ids.includes("store-amz-uk")
                 ? [
@@ -735,42 +717,17 @@ export function DashboardPage({
 
       {biTab === "watermarks" && (
         <Card>
-          <CardHeader className="flex items-center justify-between">
-            <span className="text-sm font-semibold text-[#171826]">报表中心与各域数据新鲜度水位</span>
-            <Badge tone="amber">演示基准日 2026-12-11</Badge>
-          </CardHeader>
-          <CardContent className="space-y-3 text-xs">
-            <div className="grid gap-3 md:grid-cols-3">
-              <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3.5">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-[#171826]">销售订单与库存事务</span>
-                  <Badge tone="emerald">实时同步</Badge>
-                </div>
-                <p className="mt-1.5 text-[#64748B]">库存覆盖的销量统计截至 {stockDate || "—"}</p>
-              </div>
-              <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3.5">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-[#171826]">SP / SB / SD 广告报告</span>
-                  <Badge tone="emerald">归因窗口 7d_click</Badge>
-                </div>
-                <p className="mt-1.5 text-[#64748B]">SP 广告报告周期 {adsDash?.date_range || "暂无报告"}</p>
-              </div>
-              <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-3.5">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-[#171826]">Amazon 平台财务结算单</span>
-                  <Badge tone="amber">{delayedBatch ? "延迟" : "结算进度"}</Badge>
-                </div>
-                <p className="mt-1.5 text-amber-900">
-                  {canViewCost ? delayText : "请联系财务核对结算批次"}
-                </p>
-              </div>
-            </div>
-          </CardContent>
+          <div className="d-head"><div><h3>数据质量与 ETL 水位</h3><p>演示基准日 2026-12-11 · 原始报告时间与业务时间分别核对。</p></div></div>
+          <div className="overflow-auto"><table><thead><tr><th>数据源</th><th>最后成功水位</th><th>延迟</th><th>状态</th><th>数据范围</th></tr></thead><tbody>
+          {[["订单","09:42","0 min",stockDate],["广告 7d_click","09:30","12 min",adsDash?.date_range],["库存物流","09:40","2 min",stockDate],...(canViewCost?[["亚马逊结算账单","12-10 15:00",delayedBatch?delayedBatch.delay_hours+"h":"—",delayText]]:[])].map(([k,t,h,scope],i)=><tr key={k}><td>{k}</td><td>{t} PST</td><td>{h}</td><td><Badge tone={i===3&&delayedBatch?"amber":"emerald"}>{i===3&&delayedBatch?"告警":"正常"}</Badge></td><td>{scope||"待核"}</td></tr>)}
+          </tbody></table></div>{canViewCost&&<p className="d-note mt-4">{delayText}</p>}
         </Card>
       )}
 
       {scheduleModalOpen && (
-        <AccessibleModal
+        <AccessibleModal footer={<>
+<Button onClick={() => setScheduleModalOpen(false)}>完成设置</Button>
+          </>}
           title="站内自动晨报 · 定时与历史归档"
           subtitle="演示时间仅用于本页显示，打开页面时更新摘要。历史为示例，不向外部推送。"
           onClose={() => setScheduleModalOpen(false)}
@@ -811,10 +768,7 @@ export function DashboardPage({
               />
             </label>
 
-            <div className="flex justify-end gap-2 pt-2">
-              <Button onClick={() => setScheduleModalOpen(false)}>完成设置</Button>
             </div>
-          </div>
         </AccessibleModal>
       )}
     </div>

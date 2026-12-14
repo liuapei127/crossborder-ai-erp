@@ -1,3 +1,4 @@
+import { ShipmentPlanDialog, TrackDialog, type TrackEvent } from "./LogisticsDialogs";
 import { Head, actor, Metrics, Bars } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
 import { CheckCircle2, Lock, RefreshCw, Send, Truck } from "lucide-react";
@@ -115,6 +116,18 @@ export function LogisticsWorkspace({
   const [sku,setSku]=useState("");
   const [query,setQuery]=useState("");
   const [units,setUnits]=useState(1);
+  const [planOpen,showPlan]=useState(false);
+  const [trackOpen,showTrack]=useState(false);
+  const [previews,saveEvents]=useState<Record<string,TrackEvent>>({});
+  const canDraft=canViewMoney&&profile?.allowed_modules.includes("inventory")&&(canStock||profile.allowed_actions.includes("purchase"));
+  const [trackType,setTrackType]=useState("fba_inbound");
+  const [shipmentId,pickShipment]=useState("");
+  const [rateSku,pickRateSku]=useState("");
+  const tracked=shipments.filter(s=>trackType==="fba_inbound"?s.shipment_type===trackType:s.shipment_type!=="fba_inbound");
+  const trackedShipment=tracked.find(s=>s.id===shipmentId)??tracked[0];
+  const preview=previews[trackedShipment?.shipment_no];
+  const rateCodes=Array.from(new Set(bills.map(b=>b.sku_code)));
+  const rateRows=bills.filter(b=>b.sku_code===(rateSku||rateCodes[0]));
   useEffect(()=>{
     if(deepLink?.refId?.startsWith("SKU-"))setSku(deepLink.refId);
     if(deepLink?.refId?.startsWith("FRT-") && canViewMoney)setTab("bills");
@@ -197,27 +210,48 @@ export function LogisticsWorkspace({
         </Card>}
       </>}
       {tab==="rates"&&canViewMoney&&<Card>
-        <CardHeader>运费试算与渠道</CardHeader>
-        <label>试算件数 <input type="number" value={units} min="1" onChange={e=>setUnits(Math.max(1,Math.floor(Number(e.target.value))))}/></label>
-        <p className="my-3 text-slate-500">按同渠道历史报价与件数等比例估算，不含查验等附加费。</p>
-        {bills.map(b=><p key={b.id} className="border-t border-slate-200 py-3">{b.channel_code} · {b.carrier} · 报价 {fmtMoney(b.quote_amount,b.currency)} / {b.qty} 件　<b>{b.qty>0?fmtMoney(units*b.quote_amount/b.qty,b.currency):"待报价"}</b></p>)}
+        <div className="d-head"><div><h3>计费重与同币种运费试算</h3><p>按渠道历史报价与件数等比例估算，不含查验等附加费。报价仅供演示。</p></div></div>
+        <div className="d-chips">{rateCodes.map(c=><button key={c} aria-pressed={(rateSku||rateCodes[0])===c} onClick={()=>pickRateSku(c)}>{c}</button>)}</div>
+        <div className="v-filters"><label>试算件数 <input type="number" value={units} min="1" onChange={e=>setUnits(Math.max(1,Math.floor(Number(e.target.value))))}/></label></div>
+        <div className="d-grid mt-4">{rateRows.map(b=><div key={b.id}>历史报价 · {b.channel_code}<strong>{fmtMoney(b.quote_amount,b.currency)}</strong><small>{b.carrier} · {b.qty} 件</small></div>)}</div>
+        <table><thead><tr><th>承运商</th><th>渠道</th><th>试算件数</th><th>试算运费</th></tr></thead><tbody>{rateRows.map(b=><tr key={b.id}><td>{b.carrier}</td><td>{b.channel_code}</td><td>{units}</td><td>{b.qty>0?fmtMoney(b.quote_amount*units/b.qty,b.currency):"待核对"}</td></tr>)}</tbody></table>
         {!bills.length&&"暂无历史报价"}
       </Card>}
-      {tab==="carriers"&&canViewMoney&&<Card><CardHeader>承运商与时效</CardHeader>
+      {tab==="carriers"&&canViewMoney&&<Card><div className="d-head"><div><h3>承运商履约画像（演示）</h3><p>按授权货件统计承运商样本、延误与 ETA 待确认票数。</p></div></div>
+        <table><thead><tr><th>承运商 / 样本口径</th><th>货件数</th><th>延误</th><th>ETA 待确认</th><th>操作</th></tr></thead><tbody>
         {carriers.map(c=>{
           const list=shipments.filter(x=>x.carrier===c);
-          return <p key={c} className="border-t border-slate-200 py-3"><b>{c}</b> · {list.length} 票 · 延误 {list.filter(x=>x.delay_days>0).length} 票 · ETA 待确认 {list.filter(x=>x.eta_pending).length} 票</p>
-        })}
-        {!carriers.length&&"暂无承运记录"}
-      </Card>}
+          return <tr key={c}><td><b>{c}</b></td><td>{list.length} 票</td><td>{list.filter(x=>x.delay_days>0).length} 票</td><td>{list.filter(x=>x.eta_pending).length} 票</td><td><button className="v-link" onClick={()=>{setSku("");setQuery("");setCarrier(c);setTab("overview")}}>下钻关联货件</button></td></tr>
+        })}</tbody></table>{!carriers.length&&"暂无承运记录"}</Card>}
+      {canDraft&&planOpen&&<ShipmentPlanDialog close={()=>showPlan(false)} saved={no=>{showPlan(false);setNotice("已保存发货计划草稿 "+no);void loadAll()}}/>}
+      {canDraft&&trackOpen&&trackedShipment&&<TrackDialog shipment={trackedShipment.shipment_no} close={()=>showTrack(false)}
+        preview={item=>{saveEvents({...previews,[trackedShipment.shipment_no]:item});showTrack(false)}}/>}
+      {tab==="tracking"&&<>
+        <div className="d-note mb-4">头程补仓 ETA 与客户尾程妥投 ETA 独立核对，缺少轨迹时保留待确认状态。</div>
+        <div className="d-chips">{["fba_inbound","last"].map((k,i)=><button key={k} aria-pressed={trackType===k} onClick={()=>setTrackType(k)}>{i?"销售客户尾程包裹（妥投 ETA）":"跨境头程货件（补仓 ETA）"}</button>)}</div>
+        <div className="grid gap-3 lg:grid-cols-[52%_1fr]">
+          <Card><div className="d-head"><div><h3>{trackType==="fba_inbound"?"跨境头程货件列表":"销售客户尾程包裹"}</h3><p>选择货件查看轨迹与异常。</p></div></div>
+          <table><thead><tr><th>货件单号</th><th>SKU</th><th>状态</th></tr></thead><tbody>{tracked.map(s=><tr key={s.id} className={s===trackedShipment?"bg-indigo-50":""}><td><button className="v-link" onClick={()=>pickShipment(s.id)}>{s.shipment_no}</button></td><td>{s.sku_code}</td><td>{s.status}</td></tr>)}</tbody></table></Card>
+          <Card><CardHeader>轨迹与异常详情</CardHeader>{trackedShipment?<div className="grid gap-4">
+          {canDraft&&trackType==="fba_inbound"&&<Button onClick={()=>showTrack(true)}>录入轨迹节点</Button>}
+          {preview&&<p className="d-note">本页预览 · {preview.status} · {preview.note} {preview.eta} {preview.exception}</p>}
+          <b>{trackedShipment.shipment_no}</b><p>{trackedShipment.carrier} · {trackedShipment.tracking_no||"待回传运单号"}</p>
+          <div className="d-note">{trackedShipment.warehouse_code} · 预计到达 {trackedShipment.eta_days??"待确认"} 天 · 延误 {trackedShipment.delay_days??"待确认"} 天</div></div>:"暂无该类货件"}</Card>
+        </div></>}
+      {canViewMoney&&tab==="bills"&&<div className="d-grid">
+        {Array.from(new Set(bills.map(b=>b.currency))).sort().reverse().map(c=>{
+          const rows=bills.filter(b=>b.currency===c);
+          return <div key={c}>{c} 物流费用汇总<strong>{fmtMoney(rows.reduce((n,b)=>n+(b.status==="booked"?b.total_amount:0),0),c)}</strong>
+          <small>已入账 · 待对账 {rows.filter(b=>b.status!=="booked").length} 票</small></div>
+        })}</div>}
       {(tab==="plans"||(!canViewMoney&&tab==="overview"))&&(
 
 
-      <div className="grid gap-4 lg:grid-cols-2">
+        <div className="grid gap-4">
         <Card>
           <CardHeader className="flex items-center justify-between">
-            <span className="text-sm font-semibold text-[#171826]">待打包发运调拨计划 ({pendingPlans.length})</span>
-            <Badge tone="indigo">实时联动库存调拨发运</Badge>
+            <div>发货计划与路线规划<p className="text-xs">待打包发运调拨计划（{pendingPlans.length}）</p></div>
+            {canDraft?<Button onClick={()=>showPlan(true)}>起草发货计划</Button>:<Badge tone="indigo">实时联动库存调拨发运</Badge>}
           </CardHeader>
           <CardContent className="space-y-2.5 text-xs">
             {pendingPlans.length === 0 ? (
@@ -288,7 +322,7 @@ export function LogisticsWorkspace({
         <Card>
           <CardHeader className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <div className="text-sm font-semibold text-[#171826]">承运商头程运费账单与附加费对账（分币种）</div>
+              <div>物流账单对账、分摊与入账</div>
               <div className="text-xs text-[#64748B]">核对报价与海关查验附加费差异；财务确认入账不污染历史 SKU 贡献利润快照</div>
             </div>
             <Badge tone="amber">美线 USD / 英线 GBP 分币种核算</Badge>
@@ -352,7 +386,7 @@ export function LogisticsWorkspace({
       )}
 
       {/* Shipments Table */}
-      {(tab==="tracking"||tab==="overview")&&<Card>
+      {tab==="overview"&&<Card>
         <CardHeader className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Truck className="h-4 w-4 text-indigo-600" />
@@ -373,7 +407,7 @@ export function LogisticsWorkspace({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {(tab==="tracking"?shipments:filtered).map((s) => (
+                {filtered.map((s) => (
                 <tr key={s.id} className="hover:bg-slate-50/70">
                   <td className="px-4 py-3">
                     <CopyCode text={s.shipment_no} />

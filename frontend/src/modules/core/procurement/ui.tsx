@@ -1,6 +1,6 @@
-import { useEffect, useId, useRef, type ReactNode } from "react";
-import { X, AlertCircle } from "lucide-react";
-import { Badge, Button } from "@/components/ui/primitives";
+import { type ReactNode } from "react";
+import { AlertCircle } from "lucide-react";
+import { Badge, AccessibleModal } from "@/components/ui/primitives";
 import type { POStatus } from "@/lib/api";
 
 export const inputClass = "h-9 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-800 outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 disabled:bg-slate-100 disabled:text-slate-500";
@@ -35,31 +35,5 @@ export function Progress({ received, ordered }: { received: number; ordered: num
   return <div className="mt-1.5 h-1.5 w-full min-w-24 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-emerald-500 transition-all" style={{ width: `${Math.min(100, ordered ? received / ordered * 100 : 0)}%` }} /></div>;
 }
 export function Modal({ title, children, onClose, drawer = false }: { title: string; children: ReactNode; onClose: () => void; drawer?: boolean }) {
-  const panel = useRef<HTMLDivElement>(null);
-  const close = useRef(onClose); close.current = onClose;
-  const heading = useId();
-  useEffect(() => {
-    const before = document.activeElement as HTMLElement | null;
-    const oldOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    panel.current?.focus();
-    const keydown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") close.current();
-      if (event.key === "Tab") {
-        const fields = Array.from(panel.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex="0"]') || []);
-        const first = fields[0], last = fields[fields.length - 1];
-        if (event.shiftKey && (document.activeElement === first || document.activeElement === panel.current)) { event.preventDefault(); last?.focus(); }
-        else if (!event.shiftKey && (document.activeElement === last || document.activeElement === panel.current)) { event.preventDefault(); first?.focus(); }
-      }
-    };
-    document.addEventListener("keydown", keydown);
-    return () => { document.body.style.overflow = oldOverflow; document.removeEventListener("keydown", keydown); before?.focus(); };
-  }, []);
-  return <div className={`fixed inset-0 z-50 flex bg-slate-950/35 backdrop-blur-[2px] ${drawer ? "justify-end" : "items-center justify-center p-4"}`} onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
-    <div ref={panel} role="dialog" aria-modal="true" aria-labelledby={heading} tabIndex={-1}
-      className={`flex max-h-full w-full flex-col overflow-hidden bg-white shadow-2xl outline-none ${drawer ? "max-w-3xl border-l border-slate-200" : "max-w-3xl rounded-2xl"}`}>
-      <div className="flex shrink-0 items-center justify-between gap-4 border-b border-slate-200 bg-slate-50/80 px-6 py-4"><h2 id={heading} className="font-semibold text-slate-900">{title}</h2><Button variant="ghost" size="sm" aria-label="关闭弹窗" onClick={onClose}><X className="h-4 w-4" /></Button></div>
-      <div className="overflow-y-auto p-6">{children}</div>
-    </div>
-  </div>;
+  return <AccessibleModal title={title} onClose={onClose} drawer={drawer}>{children}</AccessibleModal>;
 }

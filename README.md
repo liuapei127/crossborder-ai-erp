@@ -1,6 +1,6 @@
 # 跨境电商 AI ERP
 
-刘培阳单人开发，五天内交付。范围覆盖 10 个业务模块与 12 个 AI 场景。进度和验收以 [单人五天交付计划](./docs/单人五天交付计划.md) 为准。
+刘培阳单人开发。V2.14 演示版含 10 个业务模块、系统管理、8 个岗位与 12 个 AI 场景。查看[本地验收记录与 12 分钟演示步骤](./docs/V2.14-验收与演示.md)和[原交付计划](./docs/单人五天交付计划.md)。
 
 ---
 
@@ -38,12 +38,12 @@ Copy-Item .env.example .env
 ```powershell
 cd backend
 uv sync --extra dev
-uv run python -m app.seed
 uv run uvicorn app.main:app --reload --port 8000
 ```
 
 - Swagger 接口文档：`http://localhost:8000/docs`
-- 自动化测试：`cd backend && uv run pytest -v`
+- 空库首次启动会自动初始化。`uv run python -m app.seed` 会重建数据表，只在需要清空演示数据时使用。
+- 自动化测试会重建所连数据库，请使用[独立测试库](./docs/V2.14-验收与演示.md#独立测试库)。
 
 ### 4. 启动前端（React 19 + Vite + Tailwind）
 

@@ -20,7 +20,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, select
+from sqlalchemy import desc, select, update
 from sqlalchemy.orm import Session, scoped_session
 
 from app.ai.agents import register_all_agents_and_tools
@@ -35,7 +35,9 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import UserContext, get_current_user
 from app.domains.procurement.service import create_purchase_order, require_recommendation_access
-from app.models.entities import AIActionDraft, AIAnalysis
+from app.models.entities import (
+    AIActionDraft, AIAnalysis, AdCampaign, AdDaypartingPolicy, AdKeywordFact, HandoffTodo, Store, utcnow,
+)
 
 # Ensure all 5 members' tools + 12 Agents + 3 LangGraph workflows are registered
 register_all_agents_and_tools()
@@ -203,6 +205,10 @@ def search_knowledge(
 
 def _draft_visible(db, user, draft):
     payload = json.loads(draft.payload_json)
+    if draft.action_type.startswith("ad_") and not (
+        user.can_view_money and user.can_access_module("ads") and payload.get("store_id")
+    ):
+        return False
     if draft.action_type == "create_purchase_order" and not user.can_view_cost:
         return False
     return ((not payload.get("warehouse_id") or user.can_access_warehouse(payload["warehouse_id"]))
@@ -255,7 +261,7 @@ def approve_or_reject_draft(
     1. 校验审批角色（admin / approver 终审，兼容 buyer 审批采购草稿）
     2. 校验草稿状态与有效期，防止重复执行
     3. 恢复 LangGraph HITL `interrupt()` 线程 (`Command(resume=...)`)
-    4. 若批准，则经确定性采购接口创建正式 PO 并写审计日志
+    4. 若批准，创建正式 PO 或执行广告调整，并写审计日志
     """
     try:
         user.require_roles(["admin", "buyer", "approver"])
@@ -275,18 +281,17 @@ def approve_or_reject_draft(
     exp = draft.expires_at
     if exp.tzinfo is None:
         exp = exp.replace(tzinfo=timezone.utc)
-    if exp < now:
-        draft.status = "expired"
-        db.commit()
-        raise HTTPException(status_code=400, detail="草稿已过期，请重新生成")
-
     original = json.loads(draft.payload_json)
-    payload = {**original, **body.model_dump(include={"ordered_qty", "supplier_id", "warehouse_id", "unit_cost"}, exclude_none=True)}
+    payload = original.copy()
     if draft.action_type == "create_purchase_order":
+        payload.update(body.model_dump(include={"ordered_qty", "supplier_id", "warehouse_id", "unit_cost"}, exclude_none=True))
         payload["estimated_amount"] = float((Decimal(str(payload["unit_cost"])) *
                                              Decimal(payload["ordered_qty"])).quantize(Decimal("0.01")))
     try:
-        user.require_warehouse_access(payload.get("warehouse_id", "wh-sz-cn"))
+        if draft.action_type == "create_purchase_order" or payload.get("warehouse_id"):
+            user.require_warehouse_access(payload.get("warehouse_id", "wh-sz-cn"))
+        if payload.get("store_id"):
+            user.require_store_access(payload["store_id"])
         rec = require_recommendation_access(db, user, original["source_recommendation_id"]) if original.get("source_recommendation_id") else None
         if rec and (rec.status != "draft_created" or rec.linked_draft_id != draft.id):
             raise ValueError("补货建议与当前待审批草稿状态不一致")
@@ -294,6 +299,27 @@ def approve_or_reject_draft(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # 条件更新与业务写入共用同一事务，避免两人同时决策时重复执行。
+    decision = "expired" if exp < now else ("executed" if body.approved else "rejected")
+    claimed = db.execute(
+        update(AIActionDraft)
+        .where(AIActionDraft.id == draft.id, AIActionDraft.status == "pending_approval")
+        .values(status=decision)
+    )
+    if claimed.rowcount != 1:
+        raise HTTPException(400, "草稿已处理，不可重复审批")
+    db.execute(
+        update(HandoffTodo)
+        .where(HandoffTodo.ref_type == "ai_action_draft", HandoffTodo.ref_id == draft.id,
+               HandoffTodo.status == "open")
+        .values(status="done", is_read=True, resolved_at=utcnow())
+    )
+    if decision == "expired":
+        if rec:
+            rec.status, rec.linked_draft_id = "open", None
+        db.commit()
+        raise HTTPException(status_code=400, detail="草稿已过期，请重新生成")
 
     graph_resume = None
 
@@ -322,7 +348,7 @@ def approve_or_reject_draft(
             "message": "已驳回草稿，未执行任何业务写入",
         }
 
-    # Execute deterministic business action for approved purchase order draft
+    # Execute deterministic business action for approved draft
     executed_ref_id = None
     executed_po_id = None
     if draft.action_type == "create_purchase_order":
@@ -341,6 +367,47 @@ def approve_or_reject_draft(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         executed_ref_id = po.po_no
         executed_po_id = po.id
+    elif draft.action_type == "ad_budget_update":
+        camp = db.get(AdCampaign, payload.get("campaign_id"))
+        if not camp:
+            raise HTTPException(status_code=404, detail="广告活动不存在")
+        if camp.store_id != payload["store_id"] or camp.currency != payload["currency"]:
+            raise HTTPException(409, "广告活动的店铺或币种已变更")
+        new_budget = Decimal(str(payload["new_budget"])).quantize(Decimal("0.01"))
+        if new_budget <= 0:
+            raise HTTPException(status_code=400, detail="广告日预算必须大于 0")
+        changed = db.execute(
+            update(AdCampaign)
+            .where(AdCampaign.id == camp.id, AdCampaign.daily_budget == Decimal(str(payload["old_budget"])))
+            .values(daily_budget=new_budget)
+        )
+        if changed.rowcount != 1:
+            raise HTTPException(409, "广告预算已变更，请驳回旧草稿并重新提交")
+        executed_ref_id = camp.id
+    elif draft.action_type == "ad_negative_keywords":
+        kw_ids = list(dict.fromkeys(payload.get("keyword_ids") or []))
+        kws = [db.get(AdKeywordFact, kid) for kid in kw_ids]
+        if not kws or any(k is None for k in kws):
+            raise HTTPException(status_code=404, detail="关键词记录不存在")
+        if any(k.store_id != payload["store_id"] or k.clicks < 10 for k in kws):
+            raise HTTPException(409, "关键词店铺或样本量已变更，请重新提交")
+        for kw in kws:
+            kw.status = "negated"
+        executed_ref_id = f"negated:{len(kws)}"
+    elif draft.action_type == "ad_dayparting_bind":
+        camp = db.get(AdCampaign, payload.get("campaign_id"))
+        policy = db.get(AdDaypartingPolicy, payload.get("policy_id"))
+        if not camp or not policy:
+            raise HTTPException(status_code=404, detail="广告活动或分时策略不存在")
+        store = db.get(Store, payload["store_id"])
+        if not store or policy.status != "enabled" or (
+            camp.store_id, policy.marketplace, policy.currency
+        ) != (store.id, store.marketplace, store.currency):
+            raise HTTPException(409, "分时策略与店铺不匹配或已停用")
+        camp.dayparting_policy_id = policy.id
+        executed_ref_id = f"{camp.id}:{policy.id}"
+    else:
+        raise HTTPException(400, "不支持的草稿操作")
 
     draft.status = "executed"
     draft.approved_by = user.user_id
@@ -358,6 +425,11 @@ def approve_or_reject_draft(
     if draft.graph_thread_id:
         graph_resume = resume_replenishment_graph(draft.graph_thread_id, approved=True,
             approver_id=user.user_id, note=body.note, original_values=original, adjusted_values=payload)
+    msg = (
+        f"审批通过！LangGraph 线程已恢复并生成正式采购单 {executed_ref_id}"
+        if draft.action_type == "create_purchase_order"
+        else f"审批通过！已执行 {draft.title}（{executed_ref_id or draft.id}）"
+    )
     return {
         "demo": True,
         "draft_id": draft.id,
@@ -365,7 +437,7 @@ def approve_or_reject_draft(
         "executed_ref_id": executed_ref_id,
         "executed_po_id": executed_po_id,
         "graph_resume": graph_resume,
-        "message": f"审批通过！LangGraph 线程已恢复并生成正式采购单 {executed_ref_id}",
+        "message": msg,
     }
 
 

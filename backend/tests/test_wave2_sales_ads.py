@@ -9,7 +9,7 @@ from app.ai.agents.sales_ads import tools
 from app.core.database import SessionLocal
 from app.main import app
 from app.models.entities import (
-    AIActionDraft, AdCampaign, AdDailyFact, AuditLog, HandoffTodo, InventoryBalance,
+    AIActionDraft, AdCampaign, AdDailyFact, AdKeywordFact, AuditLog, HandoffTodo, InventoryBalance,
     InventoryTransaction, Listing, SalesOrder, Shipment,
 )
 from app.seed import US, UK, reset_and_seed
@@ -301,3 +301,51 @@ def test_agents_use_scoped_evidence():
     assert any(x["value"] < 7 for x in evidence if "FBA" in x["metric"])
     assert all(any(x["metric"].startswith(t) for x in evidence) for t in ("SP", "SB", "SD"))
     post("/api/ai/scenarios/ad_diagnosis", ADS, {"store_id": UK}, 403)
+
+
+def test_ad_draft_approval_executes_and_closes_todo():
+    b_draft = post("ads/campaigns/cmp-a100/budget-draft", ADS, {"new_budget": 42})["draft"]
+    n_draft = post("ads/keywords/negative-draft", ADS, {"keyword_ids": ["kw-1", "kw-2"]})["draft"]
+    p_draft = post("ads/dayparting/bind-draft", ADS, {"campaign_id": "cmp-a100", "policy_id": "policy-us"})["draft"]
+
+    post(f"/api/ai/drafts/{b_draft['id']}/approve", ADS, {"approved": True}, 403)
+    res_b = post(f"/api/ai/drafts/{b_draft['id']}/approve", "boss", {"approved": True, "note": "批准控预算"})
+    assert res_b["status"] == "executed" and res_b["executed_ref_id"] == "cmp-a100"
+
+    res_n = post(f"/api/ai/drafts/{n_draft['id']}/approve", "boss", {"approved": True, "note": "批准否词"})
+    assert res_n["status"] == "executed" and res_n["executed_ref_id"] == "negated:2"
+
+    res_p = post(f"/api/ai/drafts/{p_draft['id']}/approve", "boss", {"approved": True, "note": "批准分时"})
+    assert res_p["status"] == "executed" and res_p["executed_ref_id"] == "cmp-a100:policy-us"
+
+    with SessionLocal() as db:
+        camp = db.get(AdCampaign, "cmp-a100")
+        assert float(camp.daily_budget) == 42.0 and camp.dayparting_policy_id == "policy-us"
+        assert all(db.get(AdKeywordFact, kid).status == "negated" for kid in ("kw-1", "kw-2"))
+        open_todos = db.scalar(select(func.count(HandoffTodo.id)).where(
+            HandoffTodo.ref_id.in_([b_draft["id"], n_draft["id"], p_draft["id"]]),
+            HandoffTodo.status == "open",
+        ))
+        assert open_todos == 0
+
+
+def test_ad_draft_scope_and_stale_budget_rollback():
+    path = "ads/campaigns/cmp-a100/budget-draft"
+    first, stale = [post(path, ADS, {"new_budget": n})["draft_id"] for n in (42, 43)]
+    for actor in ("wh_wang", "cs_amy", "buyer_li"):
+        assert not api("/api/ai/drafts", actor)["items"]
+    for actor in (ADS, "boss"):
+        assert {d["id"] for d in api("/api/ai/drafts", actor)["items"]} == {first, stale}
+    decision = f"/api/ai/drafts/{first}/approve"
+    post(decision, "boss", {"approved": True})
+    post(decision, "admin", {"approved": False}, 400)
+    decision = f"/api/ai/drafts/{stale}/approve"
+    post(decision, "boss", {"approved": True}, 409)
+    todo = select(HandoffTodo).where(HandoffTodo.ref_id == stale)
+    with SessionLocal() as db:
+        assert db.get(AIActionDraft, stale).status == "pending_approval"
+        assert db.scalar(todo).status == "open"
+    assert post(decision, "boss", {"approved": False})["status"] == "rejected"
+    with SessionLocal() as db:
+        assert db.scalar(todo).status == "done"
+        assert db.get(AdCampaign, "cmp-a100").daily_budget == 42

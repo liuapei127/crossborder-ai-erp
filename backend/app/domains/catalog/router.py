@@ -98,6 +98,15 @@ class SkuChanges(Payload):
     us_compliance: str | None = Field(None, max_length=128)
     uk_compliance: str | None = Field(None, max_length=128)
     eu_compliance: str | None = Field(None, max_length=128)
+    hs_code: str | None = Field(None, max_length=32)
+    declared_name: str | None = Field(None, max_length=200)
+    declared_value: Decimal | None = Field(None, ge=0, max_digits=12, decimal_places=2)
+    origin_country: str | None = Field(None, max_length=32)
+    carton_qty: int | None = Field(None, gt=0)
+    carton_length_cm: Decimal | None = Field(None, gt=0, max_digits=8, decimal_places=2)
+    carton_width_cm: Decimal | None = Field(None, gt=0, max_digits=8, decimal_places=2)
+    carton_height_cm: Decimal | None = Field(None, gt=0, max_digits=8, decimal_places=2)
+    carton_weight_kg: Decimal | None = Field(None, gt=0, max_digits=8, decimal_places=3)
     specs: Specs | Json[Specs] | None = Field(
         None, validation_alias=AliasChoices("specs", "specs_json")
     )
@@ -132,7 +141,7 @@ def _save(scope: CatalogScope, action: str, row, duplicate: str | None = None):
         scope.db.commit()
     except IntegrityError as exc:
         scope.db.rollback()
-        if duplicate and "unique" in str(exc.orig).lower():
+        if duplicate and any(k in str(exc.orig).lower() for k in ("unique", "duplicate entry", "1062")):
             raise HTTPException(400, duplicate) from exc
         raise
 
@@ -255,6 +264,8 @@ def precheck(sku_id_or_code: str, scope: Scope):
 @router.post("/skus/{sku_id_or_code}/archive")
 def archive(sku_id_or_code: str, scope: Editor):
     sku = _sku(scope, sku_id_or_code)
+    # Serialize the dependency check with purchase creation and receipt for this SKU.
+    scope.db.refresh(sku, with_for_update=True)
     check = archive_precheck(scope.db, scope.user, sku)
     if not check["can_archive"]:
         raise HTTPException(400, check)
@@ -267,16 +278,64 @@ def archive(sku_id_or_code: str, scope: Editor):
 def list_stores(scope: Scope):
     rows = scope.db.execute(select(Store, Platform).join(Platform).where(Store.id.in_(scope.stores)))
     return {"demo": True, "items": [
-        {"id": st.id, "store_code": st.store_code, "store_name": st.store_name,
+        {"id": st.id, "platform_id": st.platform_id, "store_code": st.store_code, "store_name": st.store_name,
          "platform_name": plat.name, "marketplace": st.marketplace, "currency": st.currency,
          "auth_status": st.auth_status, "status": st.status} for st, plat in rows
     ]}
+
+
+class StoreChanges(Payload):
+    store_name: str | None = Field(None, min_length=1, max_length=120)
+    marketplace: str | None = Field(None, min_length=2, max_length=16)
+    currency: Currency | None = None
+    auth_status: str | None = Field(None, min_length=1, max_length=32)
+    status: Literal["active", "disabled"] | None = None
+
+
+class NewStore(StoreChanges):
+    platform_id: str = "plat-amz"
+    store_code: str = Field(min_length=1, max_length=64)
+    store_name: str = Field(min_length=1, max_length=120)
+    marketplace: str = Field(min_length=2, max_length=16)
+    currency: Currency
+
+
+@router.post("/stores")
+def create_store(body: NewStore, scope: Scope):
+    scope.user.require_roles(["admin"])
+    if not scope.db.get(Platform, body.platform_id):
+        raise HTTPException(400, "平台不存在")
+    row = Store(id=f"store-{uuid4().hex[:10]}", **body.model_dump())
+    scope.db.add(row)
+    _save(scope, "store_create", row, "同平台店铺编码重复")
+    plat = scope.db.get(Platform, row.platform_id)
+    return {"demo": True, "id": row.id, "platform_id": row.platform_id, "store_code": row.store_code,
+            "store_name": row.store_name, "platform_name": plat.name if plat else "", "marketplace": row.marketplace,
+            "currency": row.currency, "auth_status": row.auth_status, "status": row.status}
+
+
+@router.patch("/stores/{store_id}")
+def update_store(store_id: str, body: StoreChanges, scope: Scope):
+    scope.user.require_roles(["admin"])
+    row = scope.db.get(Store, store_id)
+    if not row:
+        raise HTTPException(404, "店铺不存在")
+    for field, value in body.model_dump(exclude_unset=True).items():
+        if value is None:
+            raise HTTPException(400, f"{field} 不能为空")
+        setattr(row, field, value)
+    _save(scope, "store_update", row)
+    plat = scope.db.get(Platform, row.platform_id)
+    return {"demo": True, "id": row.id, "platform_id": row.platform_id, "store_code": row.store_code,
+            "store_name": row.store_name, "platform_name": plat.name if plat else "", "marketplace": row.marketplace,
+            "currency": row.currency, "auth_status": row.auth_status, "status": row.status}
 
 
 class ListingChanges(Payload):
     store_id: str | None = None
     asin: str | None = Field(None, min_length=1, max_length=32)
     msku: str | None = Field(None, min_length=1, max_length=64)
+    fnsku: str | None = Field(None, max_length=32)
     title: str | None = Field(None, min_length=1, max_length=300)
     bullet_points: str | None = None
     keywords: str | None = None
@@ -338,7 +397,7 @@ def edit_listing(listing_id: str, body: ListingChanges, scope: ListingEditor):
     if body.listing_status == "active" and scope.db.get(SKU, row.sku_id).status == "archived":
         raise HTTPException(400, "已归档 SKU 不可上架")
     for field, value in body.model_dump(exclude_unset=True, exclude={"store_id"}).items():
-        if value is None and field not in {"bullet_points", "keywords"}:
+        if value is None and field not in {"bullet_points", "keywords", "fnsku"}:
             raise HTTPException(400, f"{field} 不能为空")
         setattr(row, field, value)
     major, _, minor = (row.version_label or "v1.0").rpartition(".")

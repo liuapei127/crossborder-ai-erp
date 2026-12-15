@@ -8,7 +8,6 @@ import pytest
 from sqlalchemy import func, select
 
 from app.main import app
-from app.seed import reset_and_seed
 from app.core.database import SessionLocal
 from app.core.security import get_current_user
 from app.domains.procurement import service
@@ -23,8 +22,7 @@ BASE = "/api/procurement"
 
 
 @pytest.fixture(autouse=True)
-def fresh_db(monkeypatch):
-    reset_and_seed()
+def fresh_db(monkeypatch, fresh_demo_db):
     monkeypatch.setattr(replenishment_graph, "invoke_qwen_text",
         lambda *args, **kwargs: (kwargs["fallback_text"], "deterministic-fallback"))
     yield
@@ -70,6 +68,177 @@ def run_draft(rec=None, **params):
 
 def get_rec(rec_id):
     return next(r for r in request("GET", f"{BASE}/replenishment/recommendations")["items"] if r["id"] == rec_id)
+
+
+def test_po_approval_requires_explicit_boolean_and_valid_price():
+    rec = generated_rec()
+    draft_id = run_draft(rec)["draft_ref"]["draft_id"]
+    path = f"/api/ai/drafts/{draft_id}/approve"
+    for data in ({}, {"approved": None}, {"approved": "true"}, {"approved": 1},
+                 {"approved": True, "unit_cost": 0.001}):
+        request("POST", path, data, user="u-buyer", expected=422)
+    with SessionLocal() as db:
+        assert db.get(AIActionDraft, draft_id).status == "pending_approval"
+        assert not db.scalar(select(PurchaseOrder).where(PurchaseOrder.source_draft_id == draft_id))
+        assert not db.scalar(select(AuditLog).where(AuditLog.resource_id == draft_id,
+                                                   AuditLog.action == "ai.draft_approve_and_execute"))
+    assert get_rec(rec["id"])["status"] == "draft_created"
+    approved = request("POST", path, {"approved": True, "unit_cost": 0.01}, user="u-buyer")
+    with SessionLocal() as db:
+        assert db.get(PurchaseOrder, approved["executed_po_id"]).items[0].unit_cost == Decimal("0.01")
+
+
+@pytest.mark.parametrize("decision", [True, False])
+def test_manual_po_cannot_take_over_ai_recommendation(decision):
+    rec = generated_rec()
+    draft_id = run_draft(rec)["draft_ref"]["draft_id"]
+    payload = dict(supplier_id="sup-sz-home", sku_id="sku-a100", ordered_qty=1,
+                   unit_cost=3, source_recommendation_id=rec["id"])
+    request("POST", f"{BASE}/replenishment/recommendations/{rec['id']}/to-po", {}, expected=400)
+    request("POST", f"{BASE}/purchase-orders", payload, user="u-buyer", expected=400)
+    current = get_rec(rec["id"])
+    assert current["status"] == "draft_created" and current["linked_draft_id"] == draft_id
+    assert not current["linked_po_id"]
+    result = request("POST", f"/api/ai/drafts/{draft_id}/approve", {"approved": decision})
+    assert result["status"] == ("executed" if decision else "rejected")
+    current = get_rec(rec["id"])
+    assert current["status"] == ("converted_to_po" if decision else "open")
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count(PurchaseOrder.id)).where(
+            PurchaseOrder.source_recommendation_id == rec["id"])) == int(decision)
+
+
+def test_manual_conversion_during_ai_explanation_keeps_the_original_po(monkeypatch):
+    rec = generated_rec()
+    converted = []
+
+    def manual_order(*args, **kwargs):
+        # A second session converts this suggestion while the model explains the plan.
+        with SessionLocal() as db:
+            user = get_current_user(x_demo_user="u-buyer", db=db)
+            po = service.create_purchase_order(db, user=user, supplier_id="sup-sz-home",
+                warehouse_id="wh-sz-cn", sku_id="sku-a100", ordered_qty=1, unit_cost=Decimal("3.00"),
+                source_recommendation_id=rec["id"])
+            db.commit()
+            converted.append(po.id)
+        return kwargs["fallback_text"], "local"
+
+    monkeypatch.setattr(replenishment_graph, "invoke_qwen_text", manual_order)
+    request("POST", "/api/ai/scenarios/smart_replenishment",
+            dict(sku_code="SKU-A100", recommendation_id=rec["id"]), expected=400)
+    after = get_rec(rec["id"])
+    assert converted == [after["linked_po_id"]]
+    assert after["status"] == "converted_to_po" and not after["linked_draft_id"]
+    with SessionLocal() as db:
+        assert not db.scalar(select(AIActionDraft).where(AIActionDraft.action_type == "create_purchase_order"))
+
+
+def test_sku_deactivated_during_ai_explanation_leaves_no_claim_or_draft(monkeypatch):
+    rec = generated_rec()
+
+    def deactivate(*args, **kwargs):
+        with SessionLocal() as db:
+            db.get(SKU, "sku-a100").status = "archived"
+            db.commit()
+        return kwargs["fallback_text"], "local"
+
+    monkeypatch.setattr(replenishment_graph, "invoke_qwen_text", deactivate)
+    request("POST", "/api/ai/scenarios/smart_replenishment",
+            dict(sku_code="SKU-A100", recommendation_id=rec["id"]), expected=400)
+    with SessionLocal() as db:
+        assert db.get(SKU, "sku-a100").status == "archived"
+        current = db.get(ReplenishmentRecommendation, rec["id"])
+        assert current.status == "open" and current.linked_draft_id is None
+        assert not db.scalar(select(AIActionDraft).where(AIActionDraft.action_type == "create_purchase_order"))
+
+
+def test_legacy_orphaned_recommendation_can_only_reject_without_reopening():
+    rec = generated_rec()
+    draft = run_draft(rec)["draft_ref"]["draft_id"]
+    manual = new_po()
+    with SessionLocal() as db:
+        old = db.get(ReplenishmentRecommendation, rec["id"])
+        old.status, old.linked_po_id = "converted_to_po", manual["id"]
+        db.get(PurchaseOrder, manual["id"]).source_recommendation_id = rec["id"]
+        db.commit()
+    path = f"/api/ai/drafts/{draft}/approve"
+    request("POST", path, {"approved": True}, expected=400)
+    assert request("POST", path, {"approved": False})["status"] == "rejected"
+    after = get_rec(rec["id"])
+    assert after["status"] == "converted_to_po" and after["linked_po_id"] == manual["id"]
+    with SessionLocal() as db:
+        assert not db.scalar(select(PurchaseOrder).where(PurchaseOrder.source_draft_id == draft))
+
+
+@pytest.mark.parametrize("sku_status", ["archived", "pending_cost"])
+def test_inactive_sku_blocked_on_new_edited_submitted_and_received_po(sku_status):
+    draft = new_po()
+    submitted = new_po(auto_submit=True)
+    rec = generated_rec()
+    with SessionLocal() as db:
+        db.get(SKU, "sku-a100").status = sku_status
+        db.commit()
+    line = dict(sku_id="sku-a100", ordered_qty=1, unit_cost=3)
+    payload = dict(supplier_id="sup-sz-home", items=[line], auto_submit=True)
+    request("POST", f"{BASE}/purchase-orders", payload, user="u-buyer", expected=400)
+    request("PUT", f"{BASE}/purchase-orders/{draft['id']}", {"items": [line]}, expected=400)
+    request("POST", f"{BASE}/replenishment/recommendations/{rec['id']}/to-po", {}, expected=400)
+    transition(draft["id"], "submit", expected=400)
+    request("POST", "/api/ai/scenarios/smart_replenishment", {"sku_code": "SKU-A100"}, expected=400)
+    transition(submitted["id"], "approve", user="boss", expected=400)
+    transition("po-2026-001", "receive", dict(po_item_id="poi-001", passed_qty=1,
+               request_key="inactive-receipt"), user="u-buyer", expected=400)
+    with SessionLocal() as db:
+        assert db.get(PurchaseOrder, draft["id"]).status == "draft"
+        assert db.get(PurchaseOrder, submitted["id"]).status == "submitted"
+        assert not db.scalar(select(PurchaseReceipt).where(PurchaseReceipt.request_key == "inactive-receipt"))
+        assert db.get(ReplenishmentRecommendation, rec["id"]).status == "open"
+    # Historical documents remain readable and can be withdrawn.
+    assert transition(draft["id"], "cancel", {"reason": "停售"})["status"] == "cancelled"
+
+
+def test_ai_draft_checks_current_sku_before_creating_po_and_allows_rejection():
+    rec = generated_rec()
+    draft = run_draft(rec)["draft_ref"]["draft_id"]
+    with SessionLocal() as db:
+        db.get(SKU, "sku-a100").status = "archived"
+        db.commit()
+    path = f"/api/ai/drafts/{draft}/approve"
+    request("POST", path, {"approved": True}, expected=400)
+    with SessionLocal() as db:
+        assert db.get(AIActionDraft, draft).status == "pending_approval"
+        assert not db.scalar(select(PurchaseOrder).where(PurchaseOrder.source_draft_id == draft))
+    assert request("POST", path, {"approved": False})["status"] == "rejected"
+
+
+def test_purchase_cost_precision_all_entry_points_and_persisted_zero():
+    root = f"{BASE}/purchase-orders"
+    line = dict(sku_id="sku-a100", ordered_qty=2, unit_cost=0.001)
+    request("POST", root, dict(supplier_id="sup-sz-home", **line), expected=422)
+    for bad in [0.001, 1.005, "10000000000.00"]:
+        request("POST", root, dict(supplier_id="sup-sz-home", items=[dict(line, unit_cost=bad)]), expected=422)
+    rec = generated_rec()
+    request("POST", f"{BASE}/replenishment/recommendations/{rec['id']}/to-po", {"unit_cost": 0.001}, expected=422)
+    po = new_po(unit_cost=0.01)
+    request("PUT", f"{root}/{po['id']}", {"items": [line]}, expected=422)
+    transition("po-2026-001", "changes", dict(po_item_id="poi-001", new_unit_cost=0.001,
+               reason="调整报价"), expected=422)
+    transition(po["id"], "submit")
+    with SessionLocal() as db:
+        item = db.get(PurchaseOrder, po["id"]).items[0]
+        assert item.unit_cost == Decimal("0.01")
+        item.unit_cost = Decimal("0.00")  # Simulate an existing rounded-down price.
+        db.get(PurchaseOrder, "po-2026-001").items[0].unit_cost = Decimal("0.00")
+        db.commit()
+    transition(po["id"], "approve", user="boss", expected=400)
+    transition("po-2026-001", "receive", dict(po_item_id="poi-001", passed_qty=1,
+               request_key="zero-price-receipt"), user="u-buyer", expected=400)
+    with SessionLocal() as db:
+        assert not db.scalar(select(PurchaseReceipt).where(PurchaseReceipt.request_key == "zero-price-receipt"))
+        user = get_current_user(x_demo_user="u-admin", db=db)
+        with pytest.raises(ValueError):
+            service.create_purchase_order(db, user=user, supplier_id="sup-sz-home",
+                                          warehouse_id="wh-sz-cn", **line)
 
 
 def test_scan_sort_currency_groups_and_seed_formula():
@@ -416,7 +585,7 @@ def test_receipt_scope_roles_and_request_key_cannot_be_reused_for_other_po():
     transition(po["id"], "receive", payload, user="u-warehouse", expected=403)
     transition("po-2026-001", "receive", dict(po_item_id="poi-001", passed_qty=1, request_key="operator-receipt"), user="u-us-ops", expected=403)
     transition(po["id"], "receive", payload)
-    transition("po-2026-001", "receive", dict(po_item_id="poi-001", passed_qty=1, request_key="scope-receipt"), expected=400)
+    transition("po-2026-001", "receive", dict(po_item_id="poi-001", passed_qty=1, request_key="scope-receipt"), expected=409)
     request("GET", f"{BASE}/purchase-orders/{po['id']}", user="u-warehouse", expected=403)
 
 
@@ -470,7 +639,7 @@ def test_missing_legacy_values_are_business_errors_and_coverage_boundaries_work(
                                           sku_id="sku-a100", ordered_qty=1, unit_cost=Decimal(0))
 
 
-def test_missing_sales_supplier_and_stale_data_are_explicit(monkeypatch):
+def test_missing_sales_supplier_and_stale_data_are_explicit(monkeypatch, fresh_demo_db):
     with SessionLocal() as db:
         for order in db.scalars(select(SalesOrder)).all():
             order.status = "cancelled"
@@ -481,7 +650,7 @@ def test_missing_sales_supplier_and_stale_data_are_explicit(monkeypatch):
     assert any("缺失销售历史" in s for s in p["data_limitations"])
     assert any("缺失默认供应商" in s for s in p["data_limitations"])
     # Reset only within this test after the missing-data assertions; no changes to seed data.
-    reset_and_seed()
+    fresh_demo_db()
 
     class LaterDate(date):
         @classmethod
@@ -502,3 +671,36 @@ def test_expired_ai_draft_is_not_executed():
     with SessionLocal() as db:
         assert db.get(AIActionDraft, draft_id).status == "expired"
         assert db.scalar(select(func.count()).select_from(PurchaseOrder)) == 3
+
+
+def test_zero_recommendation_manual_stock_requires_a_retained_reason():
+    base = f"{BASE}/replenishment/recommendations"
+    rows = request("POST", base + "/generate", {"only_needed": False})["items"]
+    rec = next(r for r in rows if not r["recommended_qty"])
+    path = f"{base}/{rec['id']}/to-po"
+    request("POST", path, dict(ordered_qty=1, note="   "), expected=400)
+    request("POST", BASE + "/purchase-orders", dict(supplier_id=rec["supplier_id"], sku_id=rec["sku_id"],
+            currency=rec["currency"], ordered_qty=2, unit_cost=5, source_recommendation_id=rec["id"]), expected=400)
+    assert get_rec(rec["id"])["status"] == "open"
+    po = request("POST", path, dict(ordered_qty=2, note="促销备货"))
+    assert po["status"] == "draft" and po["note"] == "促销备货"
+    request("PUT", f"{BASE}/purchase-orders/{po['id']}", {"note": " "}, expected=400)
+
+
+def test_receipt_replay_compares_quantities_freight_and_note():
+    payload = dict(po_item_id="poi-001", passed_qty=2, freight_fee=1.23, note="首批", request_key="strict-replay")
+    first = transition("po-2026-001", "receive", payload)
+    before = balance_and_txns()
+    for change in [dict(passed_qty=5), dict(passed_qty=1, damaged_qty=1), dict(freight_fee=0), dict(note="第二批")]:
+        transition("po-2026-001", "receive", {**payload, **change}, expected=409)
+    assert balance_and_txns() == before
+    same = transition("po-2026-001", "receive", dict(payload, passed_qty=0, received_qty=2))
+    assert same["idempotent_replay"] and same["receipt_no"] == first["receipt_no"]
+
+def test_manual_stock_from_scan_is_marked_and_requires_reason():
+    payload = dict(manual_stock=True, supplier_id="sup-sz-home", sku_id="sku-a100", ordered_qty=4, unit_cost=1)
+    request("POST", BASE + "/purchase-orders", payload, expected=400)
+    po = new_po(**payload, note="展会备货")
+    assert po["manual_stock"] and po["note"] == "展会备货"
+    request("PUT", f"{BASE}/purchase-orders/{po['id']}", {"note": ""}, expected=400)
+    assert transition(po["id"], "submit")["status"] == "submitted"

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 import json
 import math
+from typing import Annotated
 import uuid
 
+from pydantic import Field, TypeAdapter, ValidationError
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
@@ -14,10 +16,22 @@ from app.core.security import UserContext
 from app.domains.inventory.service import post_inbound
 from app.domains.system.router import create_handoff_todo
 from app.models.entities import (
-    AIActionDraft, AuditLog, HandoffTodo, InventoryBalance, InventoryTransaction, PurchaseOrder,
-    PurchaseOrderItem, PurchaseReceipt, PurchaseReceiptItem, ReplenishmentRecommendation,
-    SKU, SalesOrder, SalesOrderItem, Supplier, Warehouse, utcnow,
+    AIActionDraft, AuditLog, HandoffTodo, InventoryBalance, InventoryBatch, InventoryTransaction,
+    PurchaseOrder, PurchaseOrderChange, PurchaseOrderItem, PurchaseReceipt, PurchaseReceiptItem,
+    ReplenishmentRecommendation, SKU, SalesOrder, SalesOrderItem, Supplier, Warehouse, utcnow,
 )
+
+
+# Match PurchaseOrderItem.unit_cost (NUMERIC(12, 2)) at both HTTP and service boundaries.
+PurchaseUnitCost = Annotated[Decimal, Field(gt=0, max_digits=12, decimal_places=2, allow_inf_nan=False)]
+_unit_cost = TypeAdapter(PurchaseUnitCost)
+
+
+def validate_unit_cost(value) -> Decimal:
+    try:
+        return _unit_cost.validate_python(value)
+    except ValidationError as exc:
+        raise ValueError("采购单价必须大于 0，整数最多 10 位，小数最多 2 位") from exc
 
 
 def _id(prefix):
@@ -206,8 +220,8 @@ def scan_replenishment_suggestions(db, user, target_cover_days=30, sales_window_
         estimated_amount_by_currency={k: float(v) for k, v in amounts.items()}))
 
 
-def require_recommendation_access(db, user, rec_id):
-    rec = db.get(ReplenishmentRecommendation, rec_id)
+def require_recommendation_access(db, user, rec_id, *, for_update=False):
+    rec = db.get(ReplenishmentRecommendation, rec_id, with_for_update=for_update, populate_existing=for_update)
     if not rec:
         raise ValueError(f"补货建议不存在: {rec_id}")
     if rec.target_warehouse_id:
@@ -263,7 +277,7 @@ def generate_replenishment_recommendations(db, user, target_cover_days=30, sales
         rec = db.scalar(select(ReplenishmentRecommendation).where(
             ReplenishmentRecommendation.sku_id == plan["sku_id"],
             ReplenishmentRecommendation.target_warehouse_id == warehouse_id,
-            ReplenishmentRecommendation.status == "open"))
+            ReplenishmentRecommendation.status == "open").with_for_update())
         if only_needed and not plan["recommended_qty"] and not rec:
             continue
         if rec:
@@ -287,7 +301,7 @@ def generate_replenishment_recommendations(db, user, target_cover_days=30, sales
 
 def dismiss_replenishment_recommendation(db, user, rec_id, reason):
     user.require_roles(["admin", "buyer", "operator"])
-    rec = require_recommendation_access(db, user, rec_id)
+    rec = require_recommendation_access(db, user, rec_id, for_update=True)
     if rec.status != "open":
         raise ValueError("仅 open 建议单允许忽略")
     if not reason.strip():
@@ -299,9 +313,10 @@ def dismiss_replenishment_recommendation(db, user, rec_id, reason):
     return recommendation_dict(db, rec)
 
 
-def _po(db, user, po_id):
+def _po(db, user, po_id, *, for_update=True):
     # 交接箱按业务单号跳转，原有主键路径仍可用。
-    po = db.get(PurchaseOrder, po_id) or db.scalar(select(PurchaseOrder).where(PurchaseOrder.po_no == po_id))
+    stmt = select(PurchaseOrder).where((PurchaseOrder.id == po_id) | (PurchaseOrder.po_no == po_id))
+    po = db.scalar(stmt.with_for_update() if for_update else stmt)
     if not po:
         raise ValueError(f"采购单不存在: {po_id}")
     user.require_warehouse_access(po.warehouse_id)
@@ -318,23 +333,46 @@ def _validate_master(db, user, supplier_id, warehouse_id):
     return supplier
 
 
+def require_purchasable_sku(db: Session, sku_id: str | None, currency: str, *, lock=True) -> SKU:
+    if not sku_id:
+        raise ValueError("采购明细必须选择 SKU")
+    sku = db.get(SKU, sku_id, with_for_update={"read": True} if lock else None, populate_existing=lock)
+    if not sku:
+        raise ValueError(f"SKU 不存在: {sku_id}")
+    if sku.status != "active":
+        raise ValueError(f"SKU {sku.sku_code} 未启用、已归档或待补成本，不允许采购或收货")
+    if sku.currency != currency:
+        raise ValueError(f"SKU {sku.sku_code} 币种 {sku.currency} 与 PO 币种 {currency} 不一致，请按币种拆单")
+    return sku
+
+
+def _requires_stock_reason(db, po):
+    if po.source_recommendation_id:
+        rec = db.get(ReplenishmentRecommendation, po.source_recommendation_id)
+        if rec and not rec.recommended_qty:
+            return True
+    return db.scalar(select(AuditLog.id).where(
+        AuditLog.action == "procurement.manual_stock", AuditLog.resource_id == po.po_no)) is not None
+
+
+def _validate_existing_items(db, po):
+    if not po.items:
+        raise ValueError("采购明细不能为空")
+    for item in po.items:
+        require_purchasable_sku(db, item.sku_id, po.currency)
+        validate_unit_cost(item.unit_cost)
+
+
 def _make_items(db, items, currency):
     if not items:
         raise ValueError("采购明细不能为空")
     result = []
     for row in items:
-        sku = db.get(SKU, row.get("sku_id"))
-        if not sku:
-            raise ValueError(f"SKU 不存在: {row.get('sku_id')}")
+        sku = require_purchasable_sku(db, row.get("sku_id"), currency)
         qty = row.get("ordered_qty")
-        try:
-            cost = Decimal(str(row.get("unit_cost", 0)))
-        except (InvalidOperation, TypeError, ValueError) as exc:
-            raise ValueError("采购单价必须是有效数值且大于 0") from exc
-        if not isinstance(qty, int) or isinstance(qty, bool) or qty <= 0 or not cost.is_finite() or cost <= 0:
-            raise ValueError("采购数量与单价必须大于 0，数量须为整数")
-        if sku.currency != currency:
-            raise ValueError(f"SKU {sku.sku_code} 币种 {sku.currency} 与 PO 币种 {currency} 不一致，请按币种拆单")
+        cost = validate_unit_cost(row.get("unit_cost"))
+        if not isinstance(qty, int) or isinstance(qty, bool) or qty <= 0:
+            raise ValueError("采购数量必须为正整数")
         result.append(PurchaseOrderItem(id=_id("poi"), sku_id=sku.id,
             ordered_qty=qty, received_qty=0, unit_cost=cost))
     return result
@@ -364,7 +402,7 @@ def create_purchase_order(db: Session, *, user: UserContext, supplier_id: str, w
         items: list[dict] | None = None, currency: str = "USD", status: str = "draft",
         auto_submit: bool = False, source_draft_id: str | None = None,
         source_recommendation_id: str | None = None, note: str | None = None,
-        expected_date: date | None = None) -> PurchaseOrder:
+        expected_date: date | None = None, manual_stock: bool = False) -> PurchaseOrder:
     if source_draft_id and status == "approved":
         user.require_roles(["admin", "buyer", "approver"])
     else:
@@ -376,10 +414,20 @@ def create_purchase_order(db: Session, *, user: UserContext, supplier_id: str, w
     if status == "approved" and not source_draft_id:
         user.require_roles(["admin"])
     rows = items if items is not None else [dict(sku_id=sku_id, ordered_qty=ordered_qty, unit_cost=unit_cost)]
+    rec = None
+    if source_recommendation_id:
+        rec = require_recommendation_access(db, user, source_recommendation_id, for_update=True)
+        expected = "draft_created" if source_draft_id else "open"
+        if rec.status != expected or rec.linked_draft_id != source_draft_id or rec.linked_po_id:
+            raise ValueError("补货建议已被占用或状态已变化，请刷新后再操作")
+    manual_stock = bool(manual_stock or (rec and not rec.recommended_qty))
+    if manual_stock:
+        if source_draft_id or not (note or "").strip():
+            raise ValueError("零建议量仅允许人工备货，须填写备货原因")
+        note = note.strip()
     po_items = _make_items(db, rows, currency)
-    rec = require_recommendation_access(db, user, source_recommendation_id) if source_recommendation_id else None
-    if rec and (rec.status not in ("open", "draft_created") or not any(i.sku_id == rec.sku_id for i in po_items)):
-        raise ValueError("建议单状态或 SKU 不允许转换采购单")
+    if rec and not any(i.sku_id == rec.sku_id for i in po_items):
+        raise ValueError("采购明细必须包含补货建议的 SKU")
     today = date.today()
     final_status = "submitted" if auto_submit and status == "draft" else status
     po = PurchaseOrder(id=_id("po"), po_no=f"PO-{today:%Y%m%d}-{uuid.uuid4().hex[:8].upper()}",
@@ -395,9 +443,12 @@ def create_purchase_order(db: Session, *, user: UserContext, supplier_id: str, w
     if rec:
         rec.status, rec.linked_po_id = "converted_to_po", po.id
         rec.updated_at = utcnow()
-        _audit(db, user, "recommendation_convert", "replenishment_recommendation", rec.id, {"po_id": po.id})
+        _audit(db, user, "recommendation_convert", "replenishment_recommendation", rec.id, {"po_id": po.id, "reason": note})
+    if manual_stock:
+        _audit(db, user, "manual_stock", "purchase_order", po.po_no, {"reason": note})
     _audit(db, user, "create_po", "purchase_order", po.po_no, dict(status=final_status, items=rows,
-        source_draft_id=source_draft_id, source_recommendation_id=source_recommendation_id))
+        source_draft_id=source_draft_id, source_recommendation_id=source_recommendation_id,
+        manual_stock=manual_stock))
     db.flush()
     return po
 
@@ -410,6 +461,14 @@ def update_purchase_order(db, user, po_id, **changes):
         raise ValueError("仅 draft / rejected 采购单允许编辑")
     _validate_master(db, user, changes.get("supplier_id", po.supplier_id), changes.get("warehouse_id", po.warehouse_id))
     new_items = _make_items(db, changes["items"], po.currency) if "items" in changes else None
+    if new_items is None:
+        _validate_existing_items(db, po)
+    elif po.source_recommendation_id:
+        rec = db.get(ReplenishmentRecommendation, po.source_recommendation_id)
+        if not rec or not any(i.sku_id == rec.sku_id for i in new_items):
+            raise ValueError("采购明细必须保留补货建议的 SKU")
+    if not (changes.get("note", po.note) or "").strip() and _requires_stock_reason(db, po):
+        raise ValueError("人工备货原因不可清空")
     before = purchase_order_dict(db, po)
     for key in ("supplier_id", "warehouse_id", "expected_date", "note"):
         if key in changes:
@@ -431,6 +490,10 @@ def _transition(db, user, po_id, allowed, target, roles, note, require_reason=Fa
         raise ValueError(f"采购单状态 {po.status} 不允许流转至 {target}")
     if require_reason and not note.strip():
         raise ValueError("原因必填")
+    if target in ("submitted", "approved"):
+        if not (po.note or "").strip() and _requires_stock_reason(db, po):
+            raise ValueError("请先填写人工备货原因")
+        _validate_existing_items(db, po)
     before, po.status = po.status, target
     if target == "approved":
         po.approved_by, po.approved_at = user.user_id, utcnow()
@@ -462,8 +525,64 @@ def close_remaining_purchase_order(db, user, po_id, reason):
     return _transition(db, user, po_id, ("approved", "partially_received"), "closed", ["admin", "buyer"], reason, True)
 
 
+def apply_purchase_order_change(
+    db: Session, *, user: UserContext, po_id: str, reason: str,
+    expected_date: date | None = None, note: str | None = None,
+    po_item_id: str | None = None, new_ordered_qty: int | None = None, new_unit_cost: Decimal | None = None,
+) -> dict:
+    user.require_roles(["admin", "buyer"])
+    user.require_action("purchase")
+    if not reason.strip():
+        raise ValueError("变更原因必填")
+    po = _po(db, user, po_id)
+    if po.status not in ("approved", "partially_received"):
+        raise ValueError(f"仅 approved / partially_received 采购单允许记录变更（当前为 {po.status}）")
+    before = purchase_order_dict(db, po)
+    changed = False
+    if expected_date is not None:
+        po.expected_date = expected_date
+        changed = True
+    if note is not None:
+        po.note = note
+        changed = True
+    if po_item_id or new_ordered_qty is not None or new_unit_cost is not None:
+        if not po_item_id:
+            raise ValueError("调整数量或单价时必须指定 po_item_id")
+        item = next((i for i in po.items if i.id == po_item_id), None)
+        if not item:
+            raise ValueError(f"采购单明细不存在: {po_item_id}")
+        if new_ordered_qty is not None:
+            if new_ordered_qty < item.received_qty or new_ordered_qty <= 0:
+                raise ValueError(f"调整后数量必须大于 0 且不少于已收数量 {item.received_qty}")
+            item.ordered_qty = new_ordered_qty
+            changed = True
+        if new_unit_cost is not None:
+            item.unit_cost = validate_unit_cost(new_unit_cost)
+            changed = True
+        require_purchasable_sku(db, item.sku_id, po.currency)
+        validate_unit_cost(item.unit_cost)
+    if not changed:
+        raise ValueError("请至少提供一项变更内容")
+    if all(i.received_qty >= i.ordered_qty for i in po.items):
+        po.status = "received"
+    db.flush()
+    after = purchase_order_dict(db, po)
+    change = PurchaseOrderChange(
+        id=_id("poc"), change_no=f"POC-{date.today():%Y%m%d}-{uuid.uuid4().hex[:8].upper()}",
+        po_id=po.id, changed_by=user.user_id, reason=reason.strip(),
+        before_json=json.dumps(before, ensure_ascii=False, default=str),
+        after_json=json.dumps(after, ensure_ascii=False, default=str),
+    )
+    db.add(change)
+    _audit(db, user, "po_change", "purchase_order", po.po_no,
+           {"change_no": change.change_no, "reason": reason.strip()})
+    db.flush()
+    return {"change_no": change.change_no, "reason": change.reason, "po": after}
+
+
 def purchase_order_dict(db, po):
     result = {c.name: getattr(po, c.name) for c in po.__table__.columns}
+    result["manual_stock"] = _requires_stock_reason(db, po)
     result["supplier_name"] = db.get(Supplier, po.supplier_id).name
     result["warehouse_name"] = db.get(Warehouse, po.warehouse_id).name
     result["total_amount"] = float(sum((i.unit_cost * i.ordered_qty for i in po.items), Decimal(0)))
@@ -475,7 +594,7 @@ def purchase_order_dict(db, po):
 
 
 def purchase_order_detail(db, user, po_id):
-    po = _po(db, user, po_id)
+    po = _po(db, user, po_id, for_update=False)
     result = purchase_order_dict(db, po)
     receipts = db.scalars(select(PurchaseReceipt).where(PurchaseReceipt.po_id == po.id)
                          .order_by(PurchaseReceipt.received_at)).all()
@@ -501,6 +620,13 @@ def purchase_order_detail(db, user, po_id):
     result["source_recommendation"] = recommendation_dict(db, rec) if rec else restricted_source
     result["source_draft"] = dict(id=draft.id, title=draft.title, status=draft.status,
         payload=json.loads(draft.payload_json)) if draft else None
+    changes = db.scalars(select(PurchaseOrderChange).where(PurchaseOrderChange.po_id == po.id)
+                         .order_by(PurchaseOrderChange.created_at)).all()
+    result["changes"] = [{
+        "id": ch.id, "change_no": ch.change_no, "changed_by": ch.changed_by,
+        "reason": ch.reason, "before": json.loads(ch.before_json), "after": json.loads(ch.after_json),
+        "created_at": ch.created_at,
+    } for ch in changes]
     related = [po.id, po.po_no] + [r.id for r in receipts]
     if rec:
         related.append(rec.id)
@@ -515,28 +641,19 @@ def purchase_order_detail(db, user, po_id):
     return result
 
 
+class ReceiptConflict(ValueError):
+    """An idempotency key already identifies a different receipt."""
+
+
 def receive_purchase_order(db: Session, *, user: UserContext, po_id: str, po_item_id: str,
         request_key: str, received_qty: int | None = None, qc_status: str | None = None,
-        passed_qty: int = 0, damaged_qty: int = 0, hold_qty: int = 0, note: str = "") -> dict:
+        passed_qty: int = 0, damaged_qty: int = 0, hold_qty: int = 0,
+        freight_fee: Decimal = Decimal("0.00"), note: str = "") -> dict:
     user.require_roles(["admin", "buyer", "warehouse"])
     user.require_action("purchase" if user.role == "buyer" else "stock")
     po = _po(db, user, po_id)
     if len(request_key.strip()) < 4:
         raise ValueError("request_key 至少 4 个字符")
-    existing = db.scalar(select(PurchaseReceipt).where(PurchaseReceipt.request_key == request_key))
-    if existing:
-        existing_item = db.scalar(select(PurchaseReceiptItem).where(PurchaseReceiptItem.receipt_id == existing.id))
-        if existing.po_id != po.id or existing_item.po_item_id != po_item_id:
-            raise ValueError("request_key 已用于其他收货单或明细")
-        item = db.get(PurchaseOrderItem, existing_item.po_item_id)
-        balance = db.scalar(select(InventoryBalance).where(InventoryBalance.sku_id == item.sku_id,
-                                                           InventoryBalance.warehouse_id == po.warehouse_id))
-        return _receipt_result(po, item, existing, existing_item, balance, True)
-    if po.status not in ("approved", "partially_received"):
-        raise ValueError(f"当前采购单状态为 {po.status}，不允许收货过账")
-    item = next((i for i in po.items if i.id == po_item_id), None)
-    if not item:
-        raise ValueError(f"采购单明细不存在: {po_item_id}")
     buckets = {"passed": passed_qty, "damaged": damaged_qty, "hold": hold_qty}
     if any(not isinstance(q, int) or q < 0 for q in buckets.values()):
         raise ValueError("质检数量必须是非负整数")
@@ -547,6 +664,33 @@ def receive_purchase_order(db: Session, *, user: UserContext, po_id: str, po_ite
     total = sum(buckets.values())
     if total <= 0:
         raise ValueError("收货数量合计必须大于 0")
+    freight_dec = Decimal(str(freight_fee or 0)).quantize(Decimal("0.01"))
+    existing = db.scalar(select(PurchaseReceipt).where(PurchaseReceipt.request_key == request_key))
+    if existing:
+        existing_item = db.scalar(select(PurchaseReceiptItem).where(PurchaseReceiptItem.receipt_id == existing.id))
+        if existing.po_id != po.id or not existing_item or existing_item.po_item_id != po_item_id:
+            raise ReceiptConflict("request_key 已用于其他收货单或明细")
+        previous_fee = db.scalar(select(InventoryBatch.freight_allocated).where(
+            InventoryBatch.receipt_id == existing.id)) or Decimal(0)
+        # Opening receipts have no historical stock transactions or original request memo.
+        has_history = bool(json.loads(existing_item.inventory_txn_nos or "[]"))
+        if (any(getattr(existing_item, f"{key}_qty") != qty for key, qty in buckets.items())
+                or previous_fee != freight_dec
+                or ((has_history or note) and (existing.note or "") != note)):
+            raise ReceiptConflict("同一收货编号的质检数量、运费或备注已变化，请核对原单")
+        item = db.get(PurchaseOrderItem, existing_item.po_item_id)
+        balance = db.scalar(select(InventoryBalance).where(InventoryBalance.sku_id == item.sku_id,
+                                                           InventoryBalance.warehouse_id == po.warehouse_id))
+        return _receipt_result(po, item, existing, existing_item, balance, True)
+    if freight_dec and not buckets["passed"]:
+        raise ValueError("无良品入库时不能分摊运费")
+    if po.status not in ("approved", "partially_received"):
+        raise ValueError(f"当前采购单状态为 {po.status}，不允许收货过账")
+    item = next((i for i in po.items if i.id == po_item_id), None)
+    if not item:
+        raise ValueError(f"采购单明细不存在: {po_item_id}")
+    require_purchasable_sku(db, item.sku_id, po.currency)
+    validate_unit_cost(item.unit_cost)
     remaining = item.ordered_qty - item.received_qty
     if total > remaining:
         raise ValueError(f"严禁超量收货：请求 {total}，剩余未收 {remaining}")
@@ -572,6 +716,19 @@ def receive_purchase_order(db: Session, *, user: UserContext, po_id: str, po_ite
         hold_qty=buckets["hold"], qc_status=active[0] if len(active) == 1 else "split",
         inventory_txn_nos=json.dumps(txn_nos))
     db.add(receipt_item)
+    batch = None
+    if buckets["passed"] > 0:
+        eff_cost = ((item.unit_cost * buckets["passed"] + freight_dec) / Decimal(buckets["passed"])).quantize(
+            Decimal("0.0001")
+        )
+        batch = InventoryBatch(
+            id=_id("lot"), batch_no=f"LOT-{date.today():%Y%m%d}-{uuid.uuid4().hex[:8].upper()}",
+            sku_id=item.sku_id, warehouse_id=po.warehouse_id, po_id=po.id, receipt_id=receipt.id,
+            qty_received=buckets["passed"], qty_remaining=buckets["passed"],
+            unit_cost=item.unit_cost, freight_allocated=freight_dec,
+            effective_unit_cost=eff_cost, received_date=date.today(),
+        )
+        db.add(batch)
     if po.status == "received":
         db.execute(update(HandoffTodo).where(
             HandoffTodo.ref_type == "purchase_order", HandoffTodo.ref_id == po.po_no,
@@ -586,10 +743,10 @@ def receive_purchase_order(db: Session, *, user: UserContext, po_id: str, po_ite
     _audit(db, user, "receive_po", "purchase_order", po.po_no,
         dict(receipt_no=receipt.receipt_no, po_item_id=item.id, buckets=buckets, inventory_txn_nos=txn_nos, note=note))
     db.flush()
-    return _receipt_result(po, item, receipt, receipt_item, balance, False)
+    return _receipt_result(po, item, receipt, receipt_item, balance, False, batch)
 
 
-def _receipt_result(po, item, receipt, receipt_item, balance, replay):
+def _receipt_result(po, item, receipt, receipt_item, balance, replay, batch=None):
     txn_nos = json.loads(receipt_item.inventory_txn_nos or "[]")
     return dict(idempotent_replay=replay, receipt_no=receipt.receipt_no, po_no=po.po_no,
         po_status=po.status, item_ordered_qty=item.ordered_qty, item_received_qty=item.received_qty,
@@ -597,4 +754,6 @@ def _receipt_result(po, item, receipt, receipt_item, balance, replay):
         inventory_txn_nos=txn_nos, passed_qty=receipt_item.passed_qty, damaged_qty=receipt_item.damaged_qty,
         hold_qty=receipt_item.hold_qty, warehouse_available=balance.available if balance else None,
         warehouse_damaged=balance.damaged if balance else None,
-        warehouse_inspection_hold=balance.inspection_hold if balance else None)
+        warehouse_inspection_hold=balance.inspection_hold if balance else None,
+        batch_no=batch.batch_no if batch else None,
+        effective_unit_cost=float(batch.effective_unit_cost) if batch else None)

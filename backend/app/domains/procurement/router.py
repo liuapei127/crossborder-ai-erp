@@ -2,11 +2,15 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import date
+from decimal import Decimal
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+
+from app.core.audit import write_audit_log
 
 from app.core.database import get_db
 from app.core.security import UserContext, get_current_user
@@ -23,6 +27,9 @@ def api_errors(db):
     except PermissionError as exc:
         db.rollback()
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except service.ReceiptConflict as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -31,7 +38,7 @@ def api_errors(db):
 class POItemRequest(BaseModel):
     sku_id: str
     ordered_qty: int = Field(gt=0)
-    unit_cost: float = Field(gt=0, allow_inf_nan=False)
+    unit_cost: service.PurchaseUnitCost
 
 
 class CreatePORequest(BaseModel):
@@ -39,13 +46,14 @@ class CreatePORequest(BaseModel):
     warehouse_id: str = "wh-sz-cn"
     sku_id: str | None = None
     ordered_qty: int | None = Field(default=None, gt=0)
-    unit_cost: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    unit_cost: service.PurchaseUnitCost | None = None
     items: list[POItemRequest] | None = None
     currency: str = "USD"
     expected_date: date | None = None
     note: str | None = None
     auto_submit: bool = False
     source_recommendation_id: str | None = None
+    manual_stock: bool = False
 
 
 class UpdatePORequest(BaseModel):
@@ -63,6 +71,7 @@ class ReceivePORequest(BaseModel):
     hold_qty: int = Field(default=0, ge=0)
     received_qty: int | None = Field(default=None, gt=0)
     qc_status: str | None = Field(default=None, pattern="^(passed|hold|damaged)$")
+    freight_fee: Decimal = Field(default=Decimal("0.00"), ge=0, max_digits=12, decimal_places=2)
     request_key: str = Field(min_length=4)
     note: str = ""
 
@@ -87,8 +96,17 @@ class RecommendationPORequest(BaseModel):
     ordered_qty: int | None = Field(default=None, gt=0)
     supplier_id: str | None = None
     warehouse_id: str | None = None
-    unit_cost: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    unit_cost: service.PurchaseUnitCost | None = None
     note: str | None = None
+
+
+class POChangeRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=255)
+    expected_date: date | None = None
+    note: str | None = None
+    po_item_id: str | None = None
+    new_ordered_qty: int | None = Field(default=None, gt=0)
+    new_unit_cost: service.PurchaseUnitCost | None = None
 
 
 def _columns(row):
@@ -105,6 +123,59 @@ def _meta_sku(sku: SKU, can_view_cost: bool) -> dict:
 @router.get("/suppliers")
 def list_suppliers(db: Session = Depends(get_db), _user: UserContext = Depends(get_current_user)):
     return {"demo": True, "items": [_columns(s) for s in db.scalars(select(Supplier)).all()]}
+
+
+class SupplierCreate(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=150)
+    contact_name: str = Field(default="联系人", min_length=1, max_length=80)
+    lead_time_days: int = Field(default=14, ge=1, le=180)
+    currency: str = Field(default="USD", pattern=r"^[A-Z]{3}$")
+    status: str = Field(default="active", pattern=r"^(active|disabled)$")
+
+
+class SupplierUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=150)
+    contact_name: str | None = Field(default=None, min_length=1, max_length=80)
+    lead_time_days: int | None = Field(default=None, ge=1, le=180)
+    currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
+    status: str | None = Field(default=None, pattern=r"^(active|disabled)$")
+
+
+@router.post("/suppliers")
+def create_supplier(payload: SupplierCreate, db: Session = Depends(get_db), user: UserContext = Depends(get_current_user)):
+    with api_errors(db):
+        user.require_roles(["admin", "buyer"])
+        user.require_action("purchase")
+        code = payload.code.strip().upper()
+        if db.scalar(select(Supplier.id).where(Supplier.code == code)):
+            raise ValueError("供应商编码已存在")
+        row = Supplier(id=f"sup-{uuid.uuid4().hex[:10]}", code=code, name=payload.name.strip(),
+                       contact_name=payload.contact_name.strip(), lead_time_days=payload.lead_time_days,
+                       currency=payload.currency, status=payload.status)
+        db.add(row)
+        write_audit_log(db, user_id=user.user_id, action="procurement.supplier_create",
+                        resource_type="supplier", resource_id=row.id, detail=row.code)
+        db.commit()
+        return {"demo": True, **_columns(row)}
+
+
+@router.patch("/suppliers/{supplier_id}")
+def update_supplier(supplier_id: str, payload: SupplierUpdate, db: Session = Depends(get_db), user: UserContext = Depends(get_current_user)):
+    with api_errors(db):
+        user.require_roles(["admin", "buyer"])
+        user.require_action("purchase")
+        row = db.get(Supplier, supplier_id)
+        if not row:
+            raise HTTPException(404, "供应商不存在")
+        for field, value in payload.model_dump(exclude_unset=True).items():
+            if value is None:
+                raise ValueError(f"{field} 不能为空")
+            setattr(row, field, value.strip() if isinstance(value, str) else value)
+        write_audit_log(db, user_id=user.user_id, action="procurement.supplier_update",
+                        resource_type="supplier", resource_id=row.id, detail=row.code)
+        db.commit()
+        return {"demo": True, **_columns(row)}
 
 
 @router.get("/meta")
@@ -159,7 +230,7 @@ def recommendation_to_po(rec_id: str, payload: RecommendationPORequest,
         db: Session = Depends(get_db), user: UserContext = Depends(get_current_user)):
     with api_errors(db):
         user.require_roles(["admin", "buyer"])
-        rec = service.require_recommendation_access(db, user, rec_id)
+        rec = service.require_recommendation_access(db, user, rec_id, for_update=True)
         if rec.status != "open":
             raise ValueError("仅 open 建议单可转为人工 PO")
         plan = service.compute_replenishment_plan(db, db.get(SKU, rec.sku_id).sku_code,
@@ -246,3 +317,11 @@ def api_receive_po(po_id: str, payload: ReceivePORequest, db: Session = Depends(
         result = service.receive_purchase_order(db, user=user, po_id=po_id, **payload.model_dump())
         db.commit()
         return result
+
+
+@router.post("/purchase-orders/{po_id}/changes")
+def api_change_po(po_id: str, payload: POChangeRequest, db: Session = Depends(get_db), user: UserContext = Depends(get_current_user)):
+    with api_errors(db):
+        result = service.apply_purchase_order_change(db, user=user, po_id=po_id, **payload.model_dump())
+        db.commit()
+        return {"demo": True, **result}

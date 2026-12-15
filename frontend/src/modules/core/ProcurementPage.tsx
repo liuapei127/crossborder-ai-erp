@@ -1,5 +1,5 @@
 import { useWorkspace } from "@/components/ui/WorkspaceContext";
-import { Head } from "@/components/ui/Workspace";
+import { DataState, Head } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CheckCircle2 } from "lucide-react";
 import { apiFetch, getCurrentDemoUser, runAIScenario, type AIScenarioResponse, type AIActionDraft,
@@ -36,6 +36,7 @@ function ProcurementWorkspace({ highlightRef }: { highlightRef?: string | null }
   const [recommendations, setRecommendations] = useState<ReplenishmentRecommendationItem[]>([]);
   const [orders, setOrders] = useState<PurchaseOrder[]>([]), [drafts, setDrafts] = useState<AIActionDraft[]>([]);
   const [role, setRole] = useState("");
+  const [ready, setReady] = useState(false);
   const [loading, setLoading] = useState(true), [busy, setBusy] = useState(false), [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ text: string; poId?: string } | null>(null);
   const [aiResult, setAiResult] = useState<AIScenarioResponse | null>(null), [aiBusy, setAiBusy] = useState(false), [aiError, setAiError] = useState<string | null>(null);
@@ -59,7 +60,8 @@ function ProcurementWorkspace({ highlightRef }: { highlightRef?: string | null }
     if (loadId.current !== current) return;
     const [m, s, r, p, d, u] = results;
     if (m.status === "fulfilled") setMeta(m.value);
-    if (s.status === "fulfilled") setScan(s.value); else setScan(null);
+    if (s.status === "fulfilled") setScan(s.value);
+    if (m.status === "fulfilled" || s.status === "fulfilled" || p.status === "fulfilled") setReady(true);
     if (r.status === "fulfilled") setRecommendations(r.value.items);
     if (p.status === "fulfilled") setOrders(p.value.items);
     if (d.status === "fulfilled") {
@@ -123,6 +125,7 @@ function ProcurementWorkspace({ highlightRef }: { highlightRef?: string | null }
   const {go,user}=useWorkspace();
   const [sku,pick]=useState(highlightRef||"SKU-A100");
   const current=scan?.items.find(x=>x.sku_code===sku)??scan?.items[0];
+  if (!ready) return <DataState title="采购供应链" loading={loading} error={error} retry={refresh}/>;
   return <div className="v214 procurement">
     <Head title="采购供应链 & 智能补货" sub="从补货依据到送货批次、入库与付款 · 本地演示"
       info="按海外可售天数和采购交期比较。试算另扣除有效在途与未收订单，并计入头程天数。"

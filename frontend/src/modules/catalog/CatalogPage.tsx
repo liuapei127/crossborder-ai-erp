@@ -1,7 +1,8 @@
+import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { Competitors } from "./Competitors";
 import { useWorkspace } from "@/components/ui/WorkspaceContext";
-import { Head, actor, Metrics } from "@/components/ui/Workspace";
-import { useCallback, useEffect, useState } from "react";
+import { Head, actor, Metrics, DataState } from "@/components/ui/Workspace";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Archive,
   Calculator,
@@ -61,10 +62,25 @@ export function CatalogPage({
   const [quotes, setQuotes] = useState<any[]>([]);
   const [reviews, setReviews] = useState<any[]>([]);
 
-  const [selectedSkuCode, setSelectedSkuCode] = useState<string>("SKU-A100");
+  const [filter, setFilter] = useState("");
+  const [selection, setSelection] = useState("");
+  const [ready, setReady] = useState(false);
+  const [agentSku, setAgentSku] = useState("");
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const masterRow = useRef<HTMLTableRowElement>(null);
+  const jumpTo = useRef<string | null>(null);
+  const loadVersion = useRef(0);
+  const pricingVersion = useRef(0);
+  const archiveVersion = useRef(0);
+  const search = filter.trim().toLowerCase();
+  const matches = skus.filter(s =>
+    [s.sku_code, s.title, s.barcode, s.category, s.brand].join(" ").toLowerCase().includes(search));
+  const eligible = tab === "master" ? matches : skus;
+  const current = eligible.find(s => s.sku_code === selection) ?? eligible[0];
+  const selectedSkuCode: string = current?.sku_code ?? "";
   const [aiResult, setAiResult] = useState<AIScenarioResponse | null>(null);
   const [loadingAi, setLoadingAi] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -121,7 +137,7 @@ export function CatalogPage({
   });
 
   const [pricingForm, setPricingForm] = useState({
-    sku_code: "SKU-A100",
+    sku_code: "",
     target_price: "29.99",
     est_acos_pct: "25",
     platform_fee_pct: "15",
@@ -132,7 +148,9 @@ export function CatalogPage({
   const [archiveCheck, setArchiveCheck] = useState<any | null>(null);
 
   const loadAll = useCallback(async () => {
+    const version = ++loadVersion.current;
     setLoading(true);
+    setLoadError(null);
     setErr(null);
     try {
       const basePromises: Promise<any>[] = [
@@ -148,28 +166,21 @@ export function CatalogPage({
         );
       }
       const [sRes, lRes, stRes, revRes, qRes, supRes] = await Promise.all(basePromises);
-      const skuItems = sRes.items || [];
-      setSkus(skuItems);
+      if (version !== loadVersion.current) return;
+      setSkus(sRes.items || []);
       setListings(lRes.items || []);
       setStores(stRes.items || []);
       setReviews(revRes?.items || []);
       setQuotes(qRes?.items || []);
       setSuppliers(supRes?.items || []);
 
-      if (skuItems.length > 0 && !skuItems.some((x: any) => x.sku_code === selectedSkuCode)) {
-        setSelectedSkuCode(skuItems[0].sku_code);
-        setPricingForm((prev) => ({
-          ...prev,
-          sku_code: skuItems[0].sku_code,
-          target_price: String(skuItems[0].sale_price ?? 29.99),
-        }));
-      }
+      setReady(true);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      if (version === loadVersion.current) setLoadError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (version === loadVersion.current) setLoading(false);
     }
-  }, [canViewCost, selectedSkuCode]);
+  }, [canViewCost]);
 
   useEffect(() => {
     setTab(isAdsRole ? "listings" : "master");
@@ -177,8 +188,8 @@ export function CatalogPage({
     setPricingRes(null);
     setArchiveCheck(null);
     void loadAll();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [userVersion, isAdsRole]);
+    return () => { loadVersion.current++; };
+  }, [userVersion, isAdsRole, loadAll]);
 
   useEffect(() => {
     if (!deepLink || deepLink.module !== "catalog") return;
@@ -186,14 +197,17 @@ export function CatalogPage({
     else if (deepLink.refId?.startsWith("REV-")) {
       setTab("reviews");
     } else if (deepLink.refId?.startsWith("SKU-")) {
-      setSelectedSkuCode(deepLink.refId);
+      jumpTo.current = deepLink.refId;
+      setSelection(deepLink.refId);
+      setFilter(deepLink.refId);
       setTab("master");
     }
   }, [deepLink]);
 
   async function runAgent(key: "product_enrichment" | "listing_optimization", codeOverride?: string) {
     const code = codeOverride || selectedSkuCode;
-    if (!code) return;
+    if (!code || loadingAi || !skus.some(s => s.sku_code === code)) return;
+    setAgentSku(code);
     setLoadingAi(true);
     setErr(null);
     try {
@@ -207,6 +221,7 @@ export function CatalogPage({
   }
 
   function openListingDrawer(lst: any) {
+    chooseSku(skus.find(s => s.id === lst.sku_id));
     setDrawerListing(lst);
     setEditListingForm({
       title: lst.title || "",
@@ -237,7 +252,10 @@ export function CatalogPage({
         body: JSON.stringify(payload),
       });
       setNewSkuOpen(false);
-      setSelectedSkuCode(created.sku_code);
+      setFilter(created.sku_code);
+      setSelection(created.sku_code);
+      jumpTo.current = created.sku_code;
+      setTab("master");
       setNotice(
         created.status === "pending_cost"
           ? `已提交建档草稿 ${created.sku_code}（待核价），系统已自动向管理员发送补齐成本交接项。`
@@ -347,6 +365,8 @@ export function CatalogPage({
   }
 
   async function runPricingCalc() {
+    if (!current || pricingForm.sku_code !== selectedSkuCode) return;
+    const version = ++pricingVersion.current;
     setErr(null);
     try {
       const res = await apiFetch<any>("/api/catalog/pricing-calc", {
@@ -360,19 +380,21 @@ export function CatalogPage({
           head_haul_cost: Number(pricingForm.head_haul_cost),
         }),
       });
-      setPricingRes(res);
+      if (version === pricingVersion.current) setPricingRes(res);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      if (version === pricingVersion.current) setErr(e instanceof Error ? e.message : String(e));
     }
   }
 
   async function checkArchive(skuCode: string) {
+    if (!skuCode) return;
+    const version = ++archiveVersion.current;
     setErr(null);
     try {
-      const res = await apiFetch<any>(`/api/catalog/skus/${skuCode}/archive-precheck`);
-      setArchiveCheck(res);
+      const res = await apiFetch<any>(`/api/catalog/skus/${encodeURIComponent(skuCode)}/archive-precheck`);
+      if (version === archiveVersion.current) setArchiveCheck(res);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      if (version === archiveVersion.current) setErr(e instanceof Error ? e.message : String(e));
     }
   }
 
@@ -410,21 +432,40 @@ export function CatalogPage({
       ];
 
   const {go}=useWorkspace();
-  const [filter,setFilter]=useState("");
   const [quoteOpen,setQuoteOpen]=useState(false);
-  const current=skus.find(s=>s.sku_code===selectedSkuCode);
-  function chooseSku(s:any){
-    setSelectedSkuCode(s.sku_code);
-    setPricingForm(p=>({...p,sku_code:s.sku_code,target_price:String(s.sale_price??"")}));
-    setPricingRes(null);setArchiveCheck(null);
+  function chooseSku(s: any) {
+    if (!s) return;
+    if (tab !== "master") setFilter("");
+    setSelection(s.sku_code);
   }
-  useEffect(()=>{
-    if(tab!=="archive"||!selectedSkuCode)return;
-    let cancelled=false;
-    apiFetch<any>("/api/catalog/skus/"+encodeURIComponent(selectedSkuCode)+"/archive-precheck")
-      .then(res=>{if(!cancelled)setArchiveCheck(res)}).catch(e=>{if(!cancelled)setErr(String(e))});
-    return ()=>{cancelled=true};
-  },[tab,selectedSkuCode]);
+  // Keep the visible row, tools, and pricing form on the same authorized SKU.
+  useEffect(() => {
+    if (current) {
+      setSelection(current.sku_code);
+      setPricingForm(p => p.sku_code === current.sku_code ? p : {
+        ...p, sku_code: current.sku_code, target_price: String(current.sale_price ?? ""),
+      });
+    }
+    pricingVersion.current++;
+    archiveVersion.current++;
+    setPricingRes(null);
+    setArchiveCheck(null);
+    setAiResult(null);
+  }, [selectedSkuCode]);
+  useEffect(() => {
+    if (tab !== "master" || !ready || loading || !jumpTo.current || !masterRow.current) return;
+    if (jumpTo.current !== selectedSkuCode) return;
+    const frame = requestAnimationFrame(() => {
+      masterRow.current?.scrollIntoView({block: "center", inline: "nearest"});
+      jumpTo.current = null;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [deepLink, ready, loading, tab, selectedSkuCode]);
+  useEffect(() => {
+    if (tab === "archive" && selectedSkuCode) void checkArchive(selectedSkuCode);
+    return () => { archiveVersion.current++; };
+  }, [tab, selectedSkuCode]);
+
   const pending=listings.filter(x=>["draft","pending","pending_approval"].includes(x.listing_status));
   const quality=(x:any)=>Math.round(100*[x.title,x.brand,x.category,x.sku_code,x.sale_price,x.specs?.material,x.specs?.weight_g,x.specs?.box_cm?.length===3].filter(Boolean).length/8);
   const createSku=()=>{
@@ -432,10 +473,11 @@ export function CatalogPage({
     setSourceText("");
     setNewSkuOpen(true);
   };
+  if (!ready) return <DataState title="商品中心" loading={loading} error={loadError} retry={loadAll}/>;
   return (
     <div className="v214 catalog">
       <Head title="商品中心 & 多站点 Listing"
-        sub={<>商品建档、Agent 01 资料抽取、多站点独立 Listing、报价版本、促销试算与归档治理 · 演示数据 · {actor(profile)}</>}
+        sub={<>演示数据 · {actor(profile)}{loading && <span role="status"> · 正在更新…</span>}</>}
         info={<>
               <p>1. 内部 SKU (`skus.sku_code`) 为全站唯一业务主粒度；Amazon ASIN / MSKU 经 `listings` 表独立映射与版本迭代。</p>
               <p>2. 非成本授权岗位（运营、广告）自动隐藏采购底价与供应商报价页签，仅展示授权站点商品。</p>
@@ -457,12 +499,12 @@ export function CatalogPage({
             ])}
           />
           <Button size="sm" variant="outline" onClick={() => void runAgent("listing_optimization")} disabled={loadingAi || !selectedSkuCode}>
-            Agent 03 · Listing 优化 ({selectedSkuCode})
+            优化 Listing（{selectedSkuCode || "请选择商品"}）
           </Button>
 
           <Button size="sm" onClick={() => void runAgent("product_enrichment")} disabled={loadingAi || !selectedSkuCode}>
             <Sparkles className="h-3.5 w-3.5" />
-            Agent 01 · 资料生成 ({selectedSkuCode})
+            生成资料（{selectedSkuCode || "请选择商品"}）
           </Button>
               <Button size="sm" variant="outline" onClick={() => void loadAll()} disabled={loading}>
                 <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -470,8 +512,9 @@ export function CatalogPage({
               </Button>
         </>}>
         {!isAdsRole && <button onClick={()=>setTab("pricing")}>定价与贡献利润测算</button>}
-        {canEditSku && !isAdsRole && <button className="bi-primary" onClick={createSku}>添加产品（建档查重）</button>}
+        {canEditSku && !isAdsRole && <button className="bi-primary" aria-label="添加产品（建档查重）" onClick={createSku}>＋ 添加产品</button>}
       </Head>
+      {loadError && <div role="alert" className="data-error">更新失败，仍显示上次结果。{loadError}<button onClick={() => void loadAll()}>重试</button></div>}
       <Metrics plain items={[
         {label:"授权 SKU 数",value:skus.length+" 个",sub:"含已归档 "+skus.filter(x=>x.status==="archived").length+" 个 · "+stores.map(x=>x.marketplace||x.currency).sort().reverse().join(" / "),data:skus.map(x=>Number(x.status==="active"))},
         {label:"属性完整度均分",value:skus.length?Math.round(skus.reduce((n,x)=>n+quality(x),0)/skus.length)+"%":"—",sub:"未知尺寸/净重保持空值不编造",data:skus.map(quality),hint:"按标题、品牌、类目、编码、售价、材质、净重和包装尺寸核对"},
@@ -479,7 +522,7 @@ export function CatalogPage({
         {label:"待审 Listing 草稿",value:pending.length+" 条",sub:"审核通过后更新对应站点版本",data:skus.map(x=>pending.filter(y=>y.sku_id===x.id).length)}
       ]}/>
 
-      {(aiResult || loadingAi) && (
+      {agentSku === selectedSkuCode && (aiResult || loadingAi) && (
         <AIPanel title={`商品与 Listing AI 诊断（目标：${selectedSkuCode}）`} result={aiResult} loading={loadingAi} error={null} />
       )}
 
@@ -501,31 +544,35 @@ export function CatalogPage({
 
       {tab === "master" && (
         <Card>
-          <CardHeader>
-            内部 Product / SKU 主档（点击行切换 Agent 01 上下文）
-            <p className="text-xs">选中任意 SKU 即可由 Agent 01 读取供应商原文与缺失属性。</p>
+          <CardHeader className="catalog-toolbar">
+            <div><span>商品主档</span><span className="current-sku" aria-live="polite">
+              {current ? "当前商品 · " + selectedSkuCode : "未选中商品"}
+            </span></div>
+            <div className="catalog-query">
+              <input aria-label="搜索商品" placeholder="搜索 SKU / 商品名 / 条码 / 类目" value={filter}
+                onChange={e => { jumpTo.current = null; setFilter(e.target.value); }} />
+              {filter && <button type="button" onClick={() => setFilter("")}>清除筛选</button>}
+            </div>
           </CardHeader>
-          <div className="v-row">
-            <input style={{width:268}} aria-label="搜索商品" placeholder="搜索 SKU / 商品名 / 条码 / 类目" value={filter} onChange={e=>setFilter(e.target.value)} />
-            {canEditSku && !isAdsRole && <Button onClick={createSku}>添加产品（支持 Agent 01 文本抽取）</Button>}
-          </div>
           <CardContent className="overflow-x-auto p-0">
-            <table className="sku-table text-left text-xs">
+            <ResponsiveTable className="sku-table text-left text-xs">
               <thead className="bg-slate-50 text-[#64748B]">
                 <tr>
-                  <th>SKU / 条码</th><th>商品名称 / 品牌类目</th><th>站点 / 币种</th>
+                  <th>SKU / 条码</th><th>商品名称 / 类目</th><th>站点 / 币种</th>
                   <th className="text-right">{canViewCost?"成本 / ":""}售价</th>
                   <th>属性完整度</th><th>多站点 Listing</th><th>状态</th><th>操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {skus.filter(x=>[x.sku_code,x.title,x.barcode,x.category,x.brand].join(" ").toLowerCase().includes(filter.trim().toLowerCase())).map((s) => {
+                {matches.map((s) => {
                   const selected = s.sku_code === selectedSkuCode;
                   const mapped = listingsBySku[s.id] || [];
                   return (
                     <tr
                       key={s.id}
-                      onClick={() => setSelectedSkuCode(s.sku_code)}
+                      ref={selected ? masterRow : undefined}
+                      aria-selected={selected}
+                      onClick={() => chooseSku(s)}
                       className={`cursor-pointer transition ${
                         selected ? "border-l-[3px] border-l-indigo-600 bg-indigo-50/60" : "hover:bg-slate-50/70"
                       }`}
@@ -535,7 +582,8 @@ export function CatalogPage({
                         <small className="block text-slate-500">{s.barcode||"暂无条码"}</small>
                       </td>
                       <td className="px-4 py-3">
-                        <div className="font-medium text-[#171826]">{s.title}</div>
+                        <button className="sku-name" type="button" onClick={e => {e.stopPropagation(); chooseSku(s)}}
+                          aria-label={"选择 " + s.sku_code} aria-pressed={selected}>{s.title}</button>
                         <div className="mt-0.5 text-[11px] text-[#64748B]">
                           {s.brand} · {s.category}
                         </div>
@@ -587,6 +635,7 @@ export function CatalogPage({
                             size="sm"
                             variant="outline"
                             onClick={() => {
+                              chooseSku(s);
                               setEditingSku(s);
                               setSkuPatchForm({
                                 title: s.title,
@@ -606,7 +655,10 @@ export function CatalogPage({
                   );
                 })}
               </tbody>
-            </table>
+            </ResponsiveTable>
+            {!matches.length && <div className="list-empty" role="status">
+              {search ? "没有匹配的商品，请更换关键词或清除筛选。" : "当前权限范围内暂无商品。"}
+            </div>}
           </CardContent>
         </Card>
       )}
@@ -616,6 +668,7 @@ export function CatalogPage({
           <div className="d-head"><div><h3>{selectedSkuCode} · 属性校订与完整度</h3><p>商品原文　{current?.title} · 未提供的规格保留为空，认证范围按岗位授权展示。</p></div>
             <Button variant="outline" onClick={()=>void runAgent("product_enrichment")} disabled={loadingAi}>运行 Agent 01 对话</Button>
             {canEditSku&&current&&<Button onClick={()=>{const s=current;
+                              chooseSku(s);
                               setEditingSku(s);
                               setSkuPatchForm({
                                 title: s.title,
@@ -625,10 +678,10 @@ export function CatalogPage({
                                 moq: String(s.moq ?? 100),
                               });
             }}>校订属性</Button>}</div>
-          {current&&<><table><thead><tr><th>属性项</th><th>当前主档值</th><th>数据来源</th><th>完整度</th></tr></thead><tbody>
+          {current&&<><ResponsiveTable><thead><tr><th>属性项</th><th>当前主档值</th><th>数据来源</th><th>完整度</th></tr></thead><tbody>
             {[["内部 SKU",current.sku_code],["商品名称",current.title],["品牌",current.brand],["类目",current.category],["外箱尺寸 (cm)",current.specs?.box_cm?.join(" × ")],["毛重 (g)",current.specs?.weight_g],["主材质",current.specs?.material],...Object.entries(current.visible_compliance||{})].map(([key,value])=>
               <tr key={key}><td>{key}</td><td>{String(value??"—")}</td><td>商品主档</td><td><Badge tone={value?"emerald":"amber"}>{value?"已填":"待补充"}</Badge></td></tr>)}
-          </tbody></table><div className="d-note mt-3">当前属性完整度 {quality(current)}% · 以名称、品牌、类目、编码、售价、材质、毛重和箱规八项为准。</div></>}
+          </tbody></ResponsiveTable><div className="d-note mt-3">当前属性完整度 {quality(current)}% · 以名称、品牌、类目、编码、售价、材质、毛重和箱规八项为准。</div></>}
         </Card>
       )}
 
@@ -661,7 +714,7 @@ export function CatalogPage({
             )}
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
-            <table className="w-full min-w-[780px] text-left text-xs">
+            <ResponsiveTable className="w-full min-w-[780px] text-left text-xs">
               <thead className="bg-slate-50 text-[#64748B]">
                 <tr>
                   <th className="px-4 py-2.5">店铺 / 站点</th>
@@ -704,7 +757,7 @@ export function CatalogPage({
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ResponsiveTable>
           </CardContent>
         </Card>
       )}
@@ -791,7 +844,7 @@ export function CatalogPage({
               {canPurchase&&<Button onClick={()=>{setQuoteForm({...quoteForm,sku_id:current?.id||""});setQuoteOpen(true)}}>新增报价版本</Button>}
             </CardHeader>
             <CardContent className="overflow-x-auto p-0">
-              <table className="w-full min-w-[660px] text-left text-xs">
+              <ResponsiveTable className="w-full min-w-[660px] text-left text-xs">
                 <thead className="bg-slate-50 text-[#64748B]">
                   <tr>
                     <th className="px-4 py-2.5">SKU / 版本</th>
@@ -834,7 +887,7 @@ export function CatalogPage({
                     </tr>
                   ))}
                 </tbody>
-              </table>
+              </ResponsiveTable>
             </CardContent>
           </Card>
         </>
@@ -911,7 +964,7 @@ export function CatalogPage({
                   />
                 </label>
               </div>
-              <Button onClick={() => void runPricingCalc()} className="w-full">
+              <Button onClick={() => void runPricingCalc()} disabled={!current || pricingForm.sku_code !== selectedSkuCode} className="w-full">
                 <Calculator className="h-3.5 w-3.5" />
                 执行定价与合规测算
               </Button>
@@ -1001,8 +1054,9 @@ export function CatalogPage({
                   <Button
                     size="sm"
                     variant="outline"
+                    disabled={loadingAi || !skus.some(s => s.sku_code === r.sku_code)}
                     onClick={() => {
-                      setSelectedSkuCode(r.sku_code);
+                      chooseSku(skus.find(s => s.sku_code === r.sku_code));
                       void runAgent("listing_optimization", r.sku_code);
                     }}
                   >
@@ -1025,7 +1079,7 @@ export function CatalogPage({
               <div className="text-xs text-[#64748B]">已发生业务关联的单据严禁物理删除，仅在零阻塞时允许归档</div>
             </div>
             <div className="flex items-center gap-2">
-              <Button size="sm" variant="outline" onClick={() => void checkArchive(selectedSkuCode)}>
+              <Button size="sm" variant="outline" disabled={!selectedSkuCode} onClick={() => void checkArchive(selectedSkuCode)}>
                 <Layers className="h-3.5 w-3.5" />
                 预检 {selectedSkuCode}
               </Button>
@@ -1041,7 +1095,7 @@ export function CatalogPage({
             <div className="d-grid">{[["活动 Listing",listings.filter(l=>l.sku_id===current?.id).length],["商品完整度",current?quality(current)+"%":"—"],["依赖阻塞",archiveCheck?.blocker_count??"—"],["归档状态",archiveCheck?(archiveCheck.can_archive?"可归档":"已拦截"):"核对中"]].map(([k,v])=><div key={k}>{k}<strong>{v}</strong></div>)}</div>
             {!archiveCheck ? (
               <div className="py-8 text-center text-[#64748B]">
-                选择右上角目标 SKU 后点击「预检 {selectedSkuCode}」，核查全仓现存、在途、未结 PO 与在售 Listing 依赖
+                选择上方目标 SKU 后点击「预检 {selectedSkuCode}」，核查全仓现存、在途、未结 PO 与在售 Listing 依赖
               </div>
             ) : (
               <div className="space-y-3">
@@ -1144,17 +1198,24 @@ export function CatalogPage({
           onClose={() => setNewSkuOpen(false)}
         >
           <div className="grid gap-3 text-xs sm:grid-cols-2">
-            <div className="sm:col-span-2 d-note">L1 知识问答　 /　 L2 数据分析　 /　 L3 决策辅助　 /　 L4 受控执行</div>
-            <label className="sm:col-span-2"><span>供应商资料原文（本地字段提取）</span>
-              <textarea value={sourceText} onChange={e=>setSourceText(e.target.value)} placeholder="SKU：A600　商品名称：折叠置物架　品牌：DemoBrand"/></label>
-            <div className="sm:col-span-2 flex gap-2 flex-wrap">
-              <Button variant="outline" onClick={()=>{
-                const sku=sourceText.match(/(?:SKU[：: -]*)?([A-Z]\d{3,})/i)?.[1]??(!sourceText?"A600":"");
-                const title=sourceText.match(/(?:商品名称|品名)[：:]\s*([^，,；;　\n]+)/)?.[1];
-                setSkuForm({...skuForm,sku_code:sku?"SKU-"+sku.toUpperCase():skuForm.sku_code,title:title||(!sourceText?"折叠置物架":skuForm.title)});
-              }}>✦ 模拟抽取预填 A600</Button>
-              <Button variant="outline" onClick={()=>setSkuForm({...skuForm,sku_code:"SKU-A100"})}>填入已存在 A100 测试查重</Button>
-            </div>
+            <details className="sm:col-span-2 sku-extract">
+              <summary>粘贴供应商资料自动填写</summary>
+              <label><span>供应商资料原文</span>
+                <textarea value={sourceText} onChange={e=>setSourceText(e.target.value)} placeholder="SKU：A600　商品名称：折叠置物架　品牌：DemoBrand"/></label>
+              <Button variant="outline" disabled={!sourceText.trim()} onClick={()=>{
+                const sku = sourceText.match(/(?:SKU[：: -]*)?\b([A-Z]\d{3,})\b/i)?.[1];
+                const title = sourceText.match(/(?:商品名称|品名)[：:]\s*([^，,；;　\n]+)/)?.[1];
+                const brand = sourceText.match(/品牌[：:]\s*([^，,；;　\n]+)/)?.[1];
+                setSkuForm(prev => ({...prev, sku_code:sku ? "SKU-"+sku.toUpperCase() : prev.sku_code,
+                  title:title?.trim()||prev.title, brand:brand?.trim()||prev.brand}));
+              }}>提取并填写</Button>
+              <details className="mt-2"><summary>演示样例与查重测试</summary>
+                <div className="flex flex-wrap gap-2">
+                  <Button variant="ghost" onClick={()=>setSourceText("SKU：A600　商品名称：折叠置物架　品牌：DemoBrand")}>填入示例资料</Button>
+                  <Button variant="ghost" onClick={()=>setSkuForm({...skuForm,sku_code:"SKU-A100"})}>填入 A100 测试查重</Button>
+                </div>
+              </details>
+            </details>
             {skus.some(s=>s.sku_code===skuForm.sku_code.trim().toUpperCase())&&<p className="sm:col-span-2 text-rose-700" role="alert">当前授权范围已有该 SKU，请核对编码。</p>}
             <label className="space-y-1">
               <span className="font-medium text-slate-700">内部 SKU 编码 *</span>

@@ -11,7 +11,7 @@ from app.core.database import SessionLocal
 from app.core.security import get_current_user
 from app.main import app
 from app.models.entities import AuditLog, HandoffTodo, InventoryBalance, PurchaseOrder, SKU
-from app.seed import FBA_UK, UK, US, reset_and_seed
+from app.seed import FBA_UK, UK, US
 
 client = TestClient(app)
 DRAFT = {"sku_code": "SKU-A600", "title": "旅行杯", "sale_price": 20,
@@ -22,9 +22,7 @@ LISTING = {"sku_id": "sku-a300", "store_id": US, "msku": "US-A300-NEW",
            "asin": "DEMO-300", "title": "Reflective Leash"}
 
 
-@pytest.fixture(autouse=True)
-def fresh_db():
-    reset_and_seed()
+pytestmark = pytest.mark.usefixtures("fresh_demo_db")
 
 
 def api(method, path, user="admin", data=None, expected=200):

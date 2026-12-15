@@ -1,3 +1,4 @@
+import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { useEffect, useState } from "react";
 import { FileClock, ArrowRight, PackageCheck } from "lucide-react";
 import { apiFetch, type PurchaseOrderDetail } from "@/lib/api";
@@ -26,7 +27,7 @@ export function TraceDrawer({ poId, onClose }: { poId: string; onClose: () => vo
           {data.source_draft && <p className="break-all">来源 AI 草稿：{data.source_draft.title.replace(/\bPO\b/g, "采购单")} · {data.source_draft.id}</p>}
           {data.closed_reason && <p className="text-amber-800">短装结案原因：{data.closed_reason}</p>}</div>
       </div>
-      <section><h3 className="mb-3 text-sm font-semibold">采购明细与收货进度</h3><div className="overflow-x-auto rounded-xl border border-slate-200"><table className="w-full text-left"><thead className="bg-slate-50"><tr>{["SKU", "订购 / 已收 / 剩余", "单价"].map(t => <th key={t} className={thClass}>{t}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{data.items.map(i => <tr key={i.id}><td className={`${tdClass} font-semibold`}>{i.sku_code}</td><td className={tdClass}>{i.ordered_qty} / {i.received_qty} / {i.remaining_qty}<Progress ordered={i.ordered_qty} received={i.received_qty} /></td><td className={tdClass}>{money(i.unit_cost, data.currency)}</td></tr>)}</tbody></table></div></section>
+      <section><h3 className="mb-3 text-sm font-semibold">采购明细与收货进度</h3><div className="overflow-x-auto rounded-xl border border-slate-200"><ResponsiveTable className="w-full text-left"><thead className="bg-slate-50"><tr>{["SKU", "订购 / 已收 / 剩余", "单价"].map(t => <th key={t} className={thClass}>{t}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{data.items.map(i => <tr key={i.id}><td className={`${tdClass} font-semibold`}>{i.sku_code}</td><td className={tdClass}>{i.ordered_qty} / {i.received_qty} / {i.remaining_qty}<Progress ordered={i.ordered_qty} received={i.received_qty} /></td><td className={tdClass}>{money(i.unit_cost, data.currency)}</td></tr>)}</tbody></ResponsiveTable></div></section>
       <section><h3 className="mb-3 flex items-center gap-2 text-sm font-semibold"><PackageCheck className="h-4 w-4 text-emerald-600" />历次收货记录 <Badge>{data.receipts.length}</Badge></h3>
         {!data.receipts.length && <p className="rounded-lg bg-slate-50 p-4 text-xs text-slate-500">尚未收货，审批完成后可进行质检入库。</p>}
         <div className="space-y-3">{data.receipts.map(r => <div key={r.id} className="rounded-xl border border-slate-200 p-4"><div className="flex flex-wrap justify-between gap-2"><b className="font-mono text-xs">{r.receipt_no}</b><span className="text-xs text-slate-500">{timestamp(r.received_at)} · {r.received_by}</span></div><p className="mt-2 text-xs text-slate-500">{r.note || "无收货备注"}</p>

@@ -25,7 +25,7 @@ def listing_item(row: Listing, sku: SKU, store: Store) -> dict:
     return {
         "id": row.id, "store_id": store.id, "store_code": store.store_code,
         "marketplace": store.marketplace, "sku_id": sku.id, "sku_code": sku.sku_code,
-        "asin": row.asin, "msku": row.msku, "title": row.title,
+        "asin": row.asin, "msku": row.msku, "fnsku": row.fnsku, "title": row.title,
         "bullet_points": row.bullet_points, "keywords": row.keywords,
         "version_label": row.version_label, "listing_status": row.listing_status,
         "compliance": compliance_of(sku, market_of(store)),
@@ -86,6 +86,14 @@ class CatalogScope:
             "currency": sku.currency if show_price else None,
             "safety_stock": sku.safety_stock, "moq": sku.moq,
             "default_supplier_id": sku.default_supplier_id, "status": sku.status,
+            "hs_code": sku.hs_code, "declared_name": sku.declared_name,
+            "declared_value": float(sku.declared_value) if sku.declared_value is not None else None,
+            "origin_country": sku.origin_country,
+            "carton_qty": sku.carton_qty,
+            "carton_length_cm": float(sku.carton_length_cm) if sku.carton_length_cm is not None else None,
+            "carton_width_cm": float(sku.carton_width_cm) if sku.carton_width_cm is not None else None,
+            "carton_height_cm": float(sku.carton_height_cm) if sku.carton_height_cm is not None else None,
+            "carton_weight_kg": float(sku.carton_weight_kg) if sku.carton_weight_kg is not None else None,
             "specs": json.loads(sku.specs_json or "{}"), "visible_compliance": compliance,
             **{f"{m.lower()}_compliance": compliance.get(m) for m in MARKETS},
         }

@@ -34,6 +34,6 @@ export function POStatusBadge({ status }: { status: POStatus }) {
 export function Progress({ received, ordered }: { received: number; ordered: number }) {
   return <div className="mt-1.5 h-1.5 w-full min-w-24 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-emerald-500 transition-all" style={{ width: `${Math.min(100, ordered ? received / ordered * 100 : 0)}%` }} /></div>;
 }
-export function Modal({ title, children, onClose, drawer = false }: { title: string; children: ReactNode; onClose: () => void; drawer?: boolean }) {
-  return <AccessibleModal title={title} onClose={onClose} drawer={drawer}>{children}</AccessibleModal>;
+export function Modal({ title, children, onClose, drawer = false, footer }: { title: string; children: ReactNode; onClose: () => void; drawer?: boolean; footer?: ReactNode }) {
+  return <AccessibleModal title={title} onClose={onClose} drawer={drawer} footer={footer}>{children}</AccessibleModal>;
 }

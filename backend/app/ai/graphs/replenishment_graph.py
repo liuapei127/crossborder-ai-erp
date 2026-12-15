@@ -36,7 +36,9 @@ from app.ai.schemas import (
 )
 from app.core.security import UserContext
 from app.core.audit import write_audit_log
-from app.domains.procurement.service import compute_replenishment_plan, require_recommendation_access
+from app.domains.procurement.service import (
+    compute_replenishment_plan, require_purchasable_sku, require_recommendation_access,
+)
 from app.models.entities import AIActionDraft, SKU
 
 
@@ -166,6 +168,7 @@ def run_agent_12(db: Session, user: UserContext, params: dict) -> AIScenarioResp
     if plan["recommended_qty"] > 0:
         user.require_roles(["admin", "buyer", "operator"])
         user.require_warehouse_access(warehouse_id or "wh-sz-cn")
+        require_purchasable_sku(db, plan["sku_id"], plan["currency"], lock=False)
 
     thread_id = f"repl-{sku_code.lower()}-{uuid.uuid4().hex[:8]}"
     config = {"configurable": {"thread_id": thread_id}}
@@ -221,9 +224,14 @@ def run_agent_12(db: Session, user: UserContext, params: dict) -> AIScenarioResp
             created_by=user.user_id,
             expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
         )
-        db.add(draft)
         if rec:
+            # Recheck after the model call so a manual conversion cannot lose its link.
+            rec = require_recommendation_access(db, user, rec.id, for_update=True)
+            if rec.status != "open" or rec.linked_draft_id or rec.linked_po_id:
+                raise ValueError("补货建议已被处理，请刷新后重新选择")
             rec.status, rec.linked_draft_id = "draft_created", draft.id
+        require_purchasable_sku(db, plan["sku_id"], plan["currency"])
+        db.add(draft)
         write_audit_log(db, user_id=user.user_id, action="procurement.ai_draft_created",
             resource_type="ai_action_draft", resource_id=draft.id,
             detail=json.dumps({"source_recommendation_id": rec.id if rec else None, "payload": payload}, ensure_ascii=False))

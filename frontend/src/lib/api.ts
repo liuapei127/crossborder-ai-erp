@@ -241,6 +241,11 @@ export function runAIScenario(scenarioKey: string, payload: Record<string, unkno
   });
 }
 
+// PurchaseOrderItem.unit_cost uses NUMERIC(12, 2) for manual and AI orders.
+export function validPurchaseUnitCost(value: string) {
+  return /^(?:\d{1,10}(?:\.\d{1,2})?|\.\d{1,2})$/.test(value) && Number(value) > 0;
+}
+
 export interface DraftOverrides {
   ordered_qty?: number;
   supplier_id?: string;
@@ -323,7 +328,7 @@ export interface PurchaseOrderItem {
 export interface PurchaseOrder {
   id: string; po_no: string; supplier_id: string; supplier_name: string; warehouse_id: string; warehouse_name: string;
   order_date: string; expected_date: string | null; currency: string; status: POStatus;
-  source_draft_id: string | null; source_recommendation_id: string | null;
+  source_draft_id: string | null; source_recommendation_id: string | null; manual_stock?: boolean;
   approved_by: string | null; approved_at: string | null; closed_reason: string | null;
   note: string | null; total_amount: number; receipt_count: number; items: PurchaseOrderItem[];
 }

@@ -6,7 +6,7 @@ from decimal import Decimal
 from sqlalchemy import (
     Boolean,
     Date,
-    DateTime,
+    DateTime as _BaseDateTime,
     ForeignKey,
     Integer,
     Numeric,
@@ -14,9 +14,14 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from sqlalchemy.dialects.mysql import DATETIME as _MySQLDateTime
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
+
+
+def DateTime(timezone: bool = False):
+    return _BaseDateTime(timezone=timezone).with_variant(_MySQLDateTime(fsp=6), "mysql")
 
 
 def utcnow() -> datetime:
@@ -82,6 +87,15 @@ class SKU(Base):
     uk_compliance: Mapped[str | None] = mapped_column(String(128))
     eu_compliance: Mapped[str | None] = mapped_column(String(128))
     specs_json: Mapped[str | None] = mapped_column(Text)
+    hs_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    declared_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    declared_value: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    origin_country: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    carton_qty: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    carton_length_cm: Mapped[Decimal | None] = mapped_column(Numeric(8, 2), nullable=True)
+    carton_width_cm: Mapped[Decimal | None] = mapped_column(Numeric(8, 2), nullable=True)
+    carton_height_cm: Mapped[Decimal | None] = mapped_column(Numeric(8, 2), nullable=True)
+    carton_weight_kg: Mapped[Decimal | None] = mapped_column(Numeric(8, 3), nullable=True)
     sku_code: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     product_id: Mapped[str] = mapped_column(ForeignKey("products.id"), index=True)
     title: Mapped[str] = mapped_column(String(200))
@@ -132,6 +146,7 @@ class Listing(Base):
     sku_id: Mapped[str] = mapped_column(ForeignKey("skus.id"), index=True)
     asin: Mapped[str] = mapped_column(String(32), index=True)
     msku: Mapped[str] = mapped_column(String(64))
+    fnsku: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     title: Mapped[str] = mapped_column(String(300))
     bullet_points: Mapped[str | None] = mapped_column(Text, nullable=True)
     listing_status: Mapped[str] = mapped_column(String(24), default="active")
@@ -343,7 +358,9 @@ class SalesOrder(Base):
     order_date: Mapped[date] = mapped_column(Date, index=True)
     currency: Mapped[str] = mapped_column(String(8), default="USD")
     status: Mapped[str] = mapped_column(String(32), default="paid")
-    # unpaid | paid | partially_shipped | shipped | cancelled | mapping_exception
+    # unpaid | paid | partially_shipped | shipped | delivered | cancelled | mapping_exception
+    fulfillment_channel: Mapped[str] = mapped_column(String(24), default="fba")  # fba | fbm
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     items: Mapped[list["SalesOrderItem"]] = relationship(back_populates="sales_order", cascade="all, delete-orphan")
@@ -430,8 +447,11 @@ class ReturnOrder(Base):
     reason_category: Mapped[str] = mapped_column(String(48), default="unclassified")
     # size_mismatch | quality_defect | packaging_damaged | not_as_described | buyer_remorse | unclassified
     customer_comment: Mapped[str] = mapped_column(Text)
+    return_carrier: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    return_tracking_no: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    reject_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="requested")
-    # requested | authorized | received | closed
+    # requested | authorized | received | rejected | closed
     requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -562,6 +582,7 @@ class FbaShipmentPlan(Base):
     status: Mapped[str] = mapped_column(String(24), default="draft")
     created_by: Mapped[str] = mapped_column(String(40))
     approved_by: Mapped[str | None] = mapped_column(String(40))
+    reject_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
     shipment_no: Mapped[str | None] = mapped_column(String(64))
     note: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -649,7 +670,7 @@ class AdAutomationRule(Base):
     condition_text: Mapped[str] = mapped_column(Text)
     action_type: Mapped[str] = mapped_column(String(48))
     params_json: Mapped[str] = mapped_column(Text)
-    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class AdCreativeAsset(Base):
@@ -852,3 +873,129 @@ class TrackingNode(RecordedChange, Base):
     eta: Mapped[date | None] = mapped_column(Date)
     exception: Mapped[str] = mapped_column(String(64))
     owner: Mapped[str] = mapped_column(String(64))
+
+
+class CashLedgerEntry(Base):
+    """资金流水/银行日记账：独立于店铺+SKU 经营损益表，记录实际现金收付。"""
+    __tablename__ = "cash_ledger_entries"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    entry_no: Mapped[str] = mapped_column(String(64), unique=True)
+    direction: Mapped[str] = mapped_column(String(16), index=True)  # inflow | outflow
+    category: Mapped[str] = mapped_column(String(32), index=True)
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    currency: Mapped[str] = mapped_column(String(8), index=True)
+    ref_type: Mapped[str] = mapped_column(String(32))
+    ref_id: Mapped[str] = mapped_column(String(64), index=True)
+    store_id: Mapped[str | None] = mapped_column(ForeignKey("stores.id"), index=True)
+    counterparty: Mapped[str] = mapped_column(String(120), default="")
+    payment_ref: Mapped[str | None] = mapped_column(String(80))
+    operator_id: Mapped[str] = mapped_column(String(40))
+    note: Mapped[str] = mapped_column(String(255), default="")
+    entry_date: Mapped[date] = mapped_column(Date, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PurchaseOrderChange(Base):
+    """已审批采购单的变更留痕（交期、数量、单价、备注调整）。"""
+    __tablename__ = "purchase_order_changes"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    change_no: Mapped[str] = mapped_column(String(64), unique=True)
+    po_id: Mapped[str] = mapped_column(ForeignKey("purchase_orders.id"), index=True)
+    changed_by: Mapped[str] = mapped_column(String(40))
+    reason: Mapped[str] = mapped_column(String(255))
+    before_json: Mapped[str] = mapped_column(Text)
+    after_json: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class FbaPackingBox(Base):
+    """FBA 发货计划装箱明细（箱数、重量、材积、贴标状态）。"""
+    __tablename__ = "fba_packing_boxes"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    plan_id: Mapped[str] = mapped_column(ForeignKey("fba_shipment_plans.id"), index=True)
+    box_no: Mapped[str] = mapped_column(String(48))
+    carton_count: Mapped[int] = mapped_column(Integer, default=1)
+    weight_kg: Mapped[Decimal] = mapped_column(Numeric(8, 2))
+    length_cm: Mapped[Decimal] = mapped_column(Numeric(8, 2))
+    width_cm: Mapped[Decimal] = mapped_column(Numeric(8, 2))
+    height_cm: Mapped[Decimal] = mapped_column(Numeric(8, 2))
+    fnsku_labeled: Mapped[bool] = mapped_column(Boolean, default=True)
+    note: Mapped[str] = mapped_column(String(255), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class InventoryBatch(Base):
+    """采购入库批次与实际含运费成本台账。"""
+    __tablename__ = "inventory_batches"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    batch_no: Mapped[str] = mapped_column(String(64), unique=True)
+    sku_id: Mapped[str] = mapped_column(ForeignKey("skus.id"), index=True)
+    warehouse_id: Mapped[str] = mapped_column(ForeignKey("warehouses.id"), index=True)
+    po_id: Mapped[str | None] = mapped_column(ForeignKey("purchase_orders.id"), nullable=True, index=True)
+    receipt_id: Mapped[str | None] = mapped_column(ForeignKey("purchase_receipts.id"), nullable=True)
+    qty_received: Mapped[int] = mapped_column(Integer)
+    qty_remaining: Mapped[int] = mapped_column(Integer)
+    unit_cost: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    freight_allocated: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"))
+    effective_unit_cost: Mapped[Decimal] = mapped_column(Numeric(12, 4))
+    received_date: Mapped[date] = mapped_column(Date)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class OrderRiskRule(Base):
+    """销售订单自动风控拦截规则。"""
+    __tablename__ = "order_risk_rules"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    rule_code: Mapped[str] = mapped_column(String(48), unique=True)
+    name: Mapped[str] = mapped_column(String(120))
+    max_amount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    blocked_keyword: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class CoordinationCase(Base):
+    """跨部门产品整改协同单（由产品经理 PM 发起、跟进并复核结案）。"""
+    __tablename__ = "coordination_cases"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    case_no: Mapped[str] = mapped_column(String(48), unique=True, index=True)
+    sku_code: Mapped[str] = mapped_column(String(64), index=True)
+    title: Mapped[str] = mapped_column(String(160))
+    source_agent: Mapped[str] = mapped_column(String(48), default="Agent 10")
+    owner_role: Mapped[str] = mapped_column(String(32), default="pm")
+    status: Mapped[str] = mapped_column(String(24), default="open")  # open | closed
+    created_by: Mapped[str] = mapped_column(String(40), default="u-pm")
+    closed_by: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    closed_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    tasks: Mapped[list["CoordinationTask"]] = relationship(
+        cascade="all, delete-orphan",
+        order_by="CoordinationTask.seq",
+    )
+
+
+class CoordinationTask(Base):
+    """跨部门产品整改协同子任务（由对应执行岗位各自登记回执，职责分离）。"""
+    __tablename__ = "coordination_tasks"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    case_id: Mapped[str] = mapped_column(ForeignKey("coordination_cases.id"), index=True)
+    seq: Mapped[int] = mapped_column(Integer)
+    title: Mapped[str] = mapped_column(String(160))
+    target_role: Mapped[str] = mapped_column(String(32), index=True)
+    assignee_name: Mapped[str] = mapped_column(String(64))
+    target_module: Mapped[str] = mapped_column(String(32))
+    target_tab: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    hint: Mapped[str] = mapped_column(String(200), default="")
+    status: Mapped[str] = mapped_column(String(24), default="pending")  # pending | done
+    receipt_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    completed_by: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

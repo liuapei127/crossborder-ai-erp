@@ -16,6 +16,7 @@ class Settings(BaseSettings):
         env_file=[str(REPO_ROOT / ".env"), str(BASE_DIR / ".env")],
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     app_name: str = "跨境电商 AI ERP（4 天 MVP · V1.3）"
@@ -23,8 +24,10 @@ class Settings(BaseSettings):
     demo_mode: bool = True
     secret_key: str = "dev-demo-secret"
 
-    # Database (SQLite by default; switch to PostgreSQL via DATABASE_URL)
-    database_url: str = f"sqlite:///{(BASE_DIR / 'data' / 'erp_demo.db').as_posix()}"
+    # Each MySQL database has its own login. Never derive a DSN by changing the schema.
+    database_url: str = Field(default=f"sqlite:///{(BASE_DIR / 'data' / 'erp_demo.db').as_posix()}", repr=False)
+    demo_database_url: str = Field(default="", repr=False)
+    database_target: Literal["configured", "demo"] = "configured"
 
     # Qwen (Alibaba Cloud DashScope OpenAI-compatible API)
     dashscope_api_key: str = ""
@@ -33,9 +36,9 @@ class Settings(BaseSettings):
     llm_fast_model: str = "qwen-turbo"
     embedding_model: str = "text-embedding-v3"
     llm_timeout_seconds: int = 30
+    llm_enable_thinking: bool = False
 
     # RAG settings (defaults to <repo_root>/docs containing 业务名词.md & 业务流程.md)
-    database_target: Literal["configured", "demo"] = "configured"
     rag_docs_dir: str = str(REPO_ROOT / "docs")
     knowledge_dir: Path = BASE_DIR / "data" / "knowledge"
     rag_chunk_size: int = 500
@@ -53,8 +56,10 @@ class Settings(BaseSettings):
             return "crossborder_erp_test"
         return "crossborder_erp_demo" if self.database_target == "demo" else "crossborder_erp"
 
+    # Optional Redis (short-term Copilot memory & AI rate limit; falls back to in-memory)
     redis_url: str = Field(default="", repr=False)
     redis_memory_ttl_seconds: int = 7200
+    ai_rate_limit_per_minute: int = 60
 
     # Optional Observability
     langfuse_public_key: str = ""

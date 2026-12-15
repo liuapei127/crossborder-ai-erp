@@ -2,18 +2,20 @@ from __future__ import annotations
 
 """
 公共演示数据初始化脚本（严格对齐资料包 09：模拟业务数据与演示场景包）。
-可独立运行：`uv run python -m app.seed`
-每次运行会清空并重建一套跨模块完全连贯的演示数据，确保 12 分钟领导演示可复现。
+命令行仅初始化空演示库。已有记录时拒绝覆盖。
 """
 
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import json
+from pathlib import Path
 
 from sqlalchemy import inspect, select
 from sqlalchemy.orm import Session
 
-from app.core.database import Base, SessionLocal, engine
+from app.core.config import BASE_DIR, settings
+from app.core.db_access import MYSQL_DEMO
+from app.core.database import Base, SessionLocal, init_db
 from app.core.security import ACTIONS, MODULES
 from app.models.entities import (
     AdAutomationRule,
@@ -78,11 +80,14 @@ def _seed_employees(db: Session):
         ("u-cs-amy", "cs_amy", "赵敏 · 销售与客服专员", "销售与客服", "sales_cs", "rma", both, all_warehouses,
          "rma,sales", "ops", "核对订单与退货证据，再交接仓库质检。"),
         ("u-buyer", "buyer_li", "李浩 · 采购与供应链", "采购与供应链", "buyer", "procurement", "*", all_warehouses,
-         "catalog,procurement,inventory", "purchase,download", "检查缺货预警，核价并提交采购单，跟进次品。"),
+         "catalog,procurement,inventory,logistics", "purchase,download", "检查缺货预警，核价并提交采购单，跟进次品。"),
         ("u-warehouse", "wh_wang", "王强 · 仓库与质检主管", "仓库与质检", "warehouse", "inventory", "*", SZ,
          "inventory,logistics", "stock,download", "清点深圳仓实收，区分良品、次品和待检品。"),
         ("u-finance", "fin_wu", "吴静 · 财务专员", "财务专员", "finance", "finance", "*", "*",
          "dashboard,finance,logistics,rma,ads", "refund,download", "分币种核对结算差异，核实退货后审批退款。"),
+        ("u-pm", "pm_chen", "林致远 · 产品经理(PM)", "产品经理(PM)", "pm", "catalog", "*", all_warehouses,
+         "dashboard,catalog,sales,ads,inventory,rma,ai_workbench", "listing,coordinate,download",
+         "负责单品全生命周期资料、Listing 与利润归因，发起并复核结案跨部门整改联动。"),
     ]
     for uid, username, display, job, role, home, stores, warehouses, modules, actions, hint in employees:
         db.add(RolePermission(role=role, title=job, home_module=home, allowed_modules=modules,
@@ -114,6 +119,7 @@ def _seed_todos(db: Session, now: datetime):
         ("finance", "warehouse", "logistics", None, "FRT-UK-1201", "英线头程账单 GBP 186.00 待入账", UK, None),
         ("finance", "ads_specialist", "ads", "billing", "AD-SET-US-01", "广告账单与结算扣款差异 USD 5.50 待对账", US, None),
         ("finance", "system", "finance", None, "SET-US-202612-W1", "美国站周结算单迟到 18h 待核对", US, None),
+        ("pm", "sales_cs", "ai_workbench", "agents", "COORD-A100", "A100 尺寸退货跨部门整改单待跟进验收", US, None),
     ]
     for i, (role, source, module, tab, ref, title, store, warehouse) in enumerate(rows, 1):
         db.add(HandoffTodo(id=f"todo-seed-{i:02d}", target_role=role, source_role=source, target_module=module,
@@ -177,7 +183,7 @@ def _seed_ads(db: Session, now: datetime):
         ("SMALL-SAMPLE", "小样本保护", "点击 < 10 时跳过降价和否词", "skip", {"clicks_lt": 10}),
     ]:
         db.add(AdAutomationRule(id=f"rule-{code.lower()}", rule_code=f"RULE-{code}", name=name,
-                                condition_text=condition, action_type=action, params_json=json.dumps(params)))
+                                condition_text=condition, action_type=action, params_json=json.dumps(params), enabled=True))
     for i, (sku, kind, title, views, ctr, cvr, state) in enumerate([
         ("a100", "SB", "桌面收纳组装视频", 12500, "1.82", "3.20", "approved"),
         ("a300", "SD", "反光牵引绳夜跑场景", 9800, "2.10", "8.50", "approved"),
@@ -263,10 +269,12 @@ def _seed_extensions(db: Session):
 
 
 def _seed_workspace(db):
+    from app.domains.system.coordination import seed_coordination
     from app.domains.system.goals import seed_goals
     from app.models.entities import CompetitorSnapshot, TrackingNode
 
     seed_goals(db)
+    seed_coordination(db)
     if db.get(Listing, "lst-100-us") and not db.get(CompetitorSnapshot, "COMP-US-100"):
         db.add(CompetitorSnapshot(
             id="COMP-US-100", sku_id="sku-a100", store_id=US, asin="B0COMP100US", currency="USD",
@@ -308,14 +316,82 @@ def upgrade_demo(db: Session):
         _seed_employees(db)
         if db.get(InventoryBalance, "inv-a100-cn") and db.get(SalesOrder, "so-0011"):
             _seed_extensions(db)
+    # 增量补齐产品经理 (PM) 岗位与跨部门协同权限，不覆盖已有业务数据与授权
+    admin_perm = db.get(RolePermission, "admin")
+    if admin_perm and "coordinate" not in (admin_perm.allowed_actions or ""):
+        admin_perm.allowed_actions = ",".join(ACTIONS)
+    if not db.get(RolePermission, "pm"):
+        db.add(RolePermission(
+            role="pm",
+            title="产品经理(PM)",
+            home_module="catalog",
+            allowed_modules="dashboard,catalog,sales,ads,inventory,rma,ai_workbench",
+            allowed_actions="listing,coordinate,download",
+            sop_hint="负责单品全生命周期资料、Listing 与利润归因，发起并复核结案跨部门整改联动。",
+        ))
+    if not db.get(User, "u-pm"):
+        db.add(User(
+            id="u-pm",
+            username="pm_chen",
+            display_name="林致远 · 产品经理(PM)",
+            job_title="产品经理(PM)",
+            role="pm",
+            home_module="catalog",
+            allowed_store_ids="*",
+            allowed_warehouse_ids=f"{SZ},{FBA_US},{FBA_UK}",
+        ))
+    if not db.get(HandoffTodo, "todo-seed-18") and db.get(Store, US):
+        db.add(HandoffTodo(
+            id="todo-seed-18",
+            target_role="pm",
+            source_role="sales_cs",
+            target_module="ai_workbench",
+            target_tab="agents",
+            ref_type="COORD",
+            ref_id="COORD-A100",
+            title="COORD-A100 A100 尺寸退货跨部门整改单待跟进验收",
+            store_id=US,
+            created_at=datetime(2026, 12, 11, 9, 18, tzinfo=timezone.utc),
+        ))
     _seed_workspace(db)
     db.commit()
 
 
-def reset_and_seed(db: Session | None = None) -> dict[str, int]:
-    Base.metadata.drop_all(bind=engine)
-    Base.metadata.create_all(bind=engine)
+def demo_reset_allowed(db: Session) -> bool:
+    if not settings.demo_mode or settings.app_env != "demo":
+        return False
+    connection = db.connection()
+    if connection.dialect.name == "mysql":
+        return (connection.engine.url.database == MYSQL_DEMO
+                and connection.exec_driver_sql("SELECT DATABASE()").scalar_one() == MYSQL_DEMO)
+    if connection.dialect.name == "sqlite":
+        # Only the default local sandbox, never the archived V2.14 source.
+        path = connection.engine.url.database
+        return bool(path) and Path(path).resolve() == BASE_DIR / "data" / "erp_demo.db"
+    return False
 
+
+def reset_and_seed(db: Session) -> dict[str, int]:
+    """Explicit admin action. Deletions and sample rows commit together."""
+    if not demo_reset_allowed(db):
+        raise PermissionError("当前数据库禁止重置演示数据")
+    for table in reversed(Base.metadata.sorted_tables):
+        db.execute(table.delete())
+    return seed_demo_data(db)
+
+
+def initialize_empty_demo(db: Session) -> dict[str, int]:
+    if not demo_reset_allowed(db):
+        raise PermissionError("仅允许初始化演示库")
+    init_db()
+    for table in Base.metadata.sorted_tables:
+        if db.execute(select(1).select_from(table).limit(1)).first():
+            raise ValueError("演示库已有数据，已取消初始化")
+    return seed_demo_data(db)
+
+
+def seed_demo_data(db: Session | None = None) -> dict[str, int]:
+    """Populate an empty schema without dropping or creating any tables."""
     own_session = db is None
     session = db or SessionLocal()
     try:
@@ -744,5 +820,9 @@ def reset_and_seed(db: Session | None = None) -> dict[str, int]:
 
 
 if __name__ == "__main__":
-    summary = reset_and_seed()
+    with SessionLocal() as session:
+        try:
+            summary = initialize_empty_demo(session)
+        except (PermissionError, ValueError) as exc:
+            raise SystemExit(str(exc)) from exc
     print(f"[SEED OK] Demo ERP database initialized: {summary}")

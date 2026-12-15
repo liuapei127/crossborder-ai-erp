@@ -8,6 +8,8 @@ from sqlalchemy import func, select
 
 from app.ai.gateway import router as ai_router
 from app.ai.rag.hybrid_rag import hybrid_rag
+from app.ai.rag.router import router as knowledge_router
+from app.ai.rag.library import total_chunks
 from app.core.config import settings
 from app.core.database import SessionLocal, init_db
 from app.domains.catalog.router import router as catalog_router
@@ -58,6 +60,7 @@ app.include_router(inventory_router)
 app.include_router(finance_router)
 app.include_router(procurement_router)
 app.include_router(ai_router)
+app.include_router(knowledge_router)
 
 
 @app.get("/api/health", tags=["系统基础"])
@@ -68,5 +71,6 @@ def health():
         "app_env": settings.app_env,
         "qwen_enabled": settings.qwen_enabled,
         "llm_model": settings.llm_model if settings.qwen_enabled else "deterministic-fallback",
-        "rag_chunks": hybrid_rag.ensure_indexed(),
+        "rag_chunks": total_chunks(),
+        "rag_backend": hybrid_rag.status(),
     }

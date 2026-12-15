@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable
 
 from fastapi import Depends, Header, HTTPException, status
@@ -30,6 +30,7 @@ class UserContext:
     allowed_modules: tuple[str, ...] = ()
     allowed_actions: tuple[str, ...] = ()
     sop_hint: str = ""
+    explicit_identity: bool = True
 
     @property
     def can_view_cost(self) -> bool:
@@ -105,10 +106,10 @@ def employee_context(user: User, permission: RolePermission | None) -> UserConte
 
 
 def get_current_user(
-    x_demo_user: str = Header(default="u-admin", alias="X-Demo-User"),
+    x_demo_user: str | None = Header(default=None, alias="X-Demo-User"),
     db: Session = Depends(get_db),
 ) -> UserContext:
-    user = find_employee(db, x_demo_user)
+    user = find_employee(db, "u-admin" if x_demo_user is None else x_demo_user)
     if not user or user.status != "active":
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "该员工账号已停用或无效，请联系系统管理员")
-    return employee_context(user, db.get(RolePermission, user.role))
+    return replace(employee_context(user, db.get(RolePermission, user.role)), explicit_identity=x_demo_user is not None)

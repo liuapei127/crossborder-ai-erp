@@ -2,24 +2,36 @@ from __future__ import annotations
 
 """
 Hybrid RAG 知识检索引擎（BM25 关键词检索 + 向量余弦检索 + RRF 倒排融合）：
-- 自动扫描上级目录中的《业务名词.md》与《业务流程.md》（及扩展知识文档），按标题/段落切片。
+- 只读取配置目录中的《业务名词.md》与《业务流程.md》，按标题/段落切片。
 - 检索阶段同时运行：
   1) BM25（针对中文字符+英文专有词分词，精准命中 SKU/ACOS/ROAS/FBA/RMA/request_key 等缩写）
-  2) 向量语义检索（配置 DASHSCOPE_API_KEY 时可切换 Qwen text-embedding-v3；离线默认用本地字符 n-gram TF-IDF 向量）
+  2) BGE + Milvus 语义检索；未启用或不可用时使用进程内 TF-IDF
   3) Reciprocal Rank Fusion (RRF) 融合排序，输出带来源文档与段落号的 Citation。
 - 无证据拒答机制：最高相关度低于阈值时返回 found=False，严禁大模型编造公司政策。
 """
 
+from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
+import logging
 import math
 import re
+from threading import Lock
+import time
 from typing import Any
 
 import numpy as np
 from rank_bm25 import BM25Okapi
 
 from app.core.config import settings
+from .chunking import sections
+from .milvus_store import MilvusIndex, encoder_fingerprint
+
+logger = logging.getLogger(__name__)
+
+# Conservative cutoffs for the local Chinese BGE model and the two ERP manuals.
+MIN_SEMANTIC_SCORE = 0.53
+POLICY_TOPICS = re.compile(r"差旅|报销|年假|考勤|请假|入职|晋升|休假|薪资|补贴|津贴")
 
 
 @dataclass
@@ -29,6 +41,8 @@ class DocChunk:
     heading: str
     content: str
     tokens: list[str]
+    vector_collection: str | None = None
+    parent_context: str = ""
 
 
 ZH_STOPWORDS = set("的是了在有和与或也都不人我你他她它们这那什么怎么如何多少可以请帮查下个对把被给去到从为以于之及等")
@@ -56,8 +70,64 @@ class HybridRAGEngine:
         self._bm25: BM25Okapi | None = None
         self._vocab: dict[str, int] = {}
         self._idf: np.ndarray | None = None
-        self._matrix: np.ndarray | None = None
+        self._matrix: list[dict[int, float]] | None = None
         self._loaded = False
+        self._index: MilvusIndex | None = None
+        self._lock = Lock()
+        self._retry_after = 0.0
+        self._unavailable = False
+        self._metrics_lock = Lock()
+        self._backends: Counter[str] = Counter()
+        self._hits = self._fallbacks = 0
+        self._latencies: deque[float] = deque(maxlen=1024)
+        self._terms: dict[str, tuple[int, str]] = {}
+
+    def _use_milvus(self) -> bool:
+        # Automated tests must never read the configured demo or production index.
+        return settings.rag_backend == "milvus" and settings.app_env != "test"
+
+    def status(self) -> str:
+        if not self._use_milvus():
+            return "local"
+        if self._retry_after or self._unavailable:
+            return "fallback"
+        return "milvus" if self._index else "pending"
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+            self._unavailable = False
+            self._retry_after = 0.0
+
+    def _close_locked(self) -> None:
+        if self._index:
+            index, self._index = self._index, None
+            try:
+                index.client.close()
+            except Exception as exc:
+                logger.warning("Milvus close failed (%s)", type(exc).__name__)
+
+    def _semantic_hits(self, query: str, limit: int, extra: list[DocChunk] | None = None) -> dict[int, float] | None:
+        if not self._use_milvus():
+            return None
+        with self._lock:
+            if time.monotonic() < self._retry_after:
+                return None
+            try:
+                revision = getattr(self._index, "encoder_revision", None)
+                if isinstance(revision, str) and revision != encoder_fingerprint():
+                    self._close_locked()
+                if self._index is None:
+                    self._index = MilvusIndex(self.chunks)
+                hits = self._index.search(query, limit, extra) if extra else self._index.search(query, limit)
+                self._unavailable = hits is None
+                self._retry_after = 0.0
+                return hits
+            except Exception as exc:
+                self._retry_after = time.monotonic() + 30
+                logger.warning("Milvus unavailable (%s), using TF-IDF for 30s", type(exc).__name__)
+                self._close_locked()
+                return None
 
     def _discover_markdown_files(self) -> list[Path]:
         from app.core.config import REPO_ROOT
@@ -73,16 +143,14 @@ class HybridRAGEngine:
 
     def _chunk_markdown(self, file_path: Path) -> list[DocChunk]:
         raw = file_path.read_text(encoding="utf-8", errors="ignore")
-        lines = raw.splitlines()
         chunks: list[DocChunk] = []
-        current_heading = file_path.stem
         buf: list[str] = []
         max_len = settings.rag_chunk_size
 
         def _flush():
             nonlocal buf
             text = "\n".join(buf).strip()
-            if len(text) >= 20:
+            if text:
                 cid = f"{file_path.name}#C{len(chunks) + 1:03d}"
                 chunks.append(
                     DocChunk(
@@ -90,21 +158,21 @@ class HybridRAGEngine:
                         source_file=file_path.name,
                         heading=current_heading,
                         content=text,
-                        tokens=_tokenize_mixed(f"{current_heading} {text}"),
+                        tokens=_tokenize_mixed(f"{file_path.stem} {parent} {current_heading} {text}"),
+                        parent_context=parent,
                     )
                 )
             buf = []
 
-        for line in lines:
-            if line.startswith("#"):
-                _flush()
-                current_heading = line.lstrip("#").strip() or current_heading
+        for current_heading, parent, lines in sections(file_path.stem, raw):
+            length = 0
+            for i, line in enumerate(lines):
                 buf.append(line)
-            else:
-                buf.append(line)
-                if sum(len(x) for x in buf) >= max_len:
+                length += len(line)
+                if length >= max_len and (i or not line.startswith("#")):
                     _flush()
-        _flush()
+                    length = 0
+            _flush()
         return chunks
 
     def ensure_indexed(self) -> int:
@@ -134,11 +202,20 @@ class HybridRAGEngine:
                     )
                 )
 
+        return self._prepare(all_chunks)
+
+    def _prepare(self, all_chunks: list[DocChunk]) -> int:
         self.chunks = all_chunks
+        for i, chunk in enumerate(self.chunks):
+            if chunk.source_file == "业务名词.md" and "英文缩写" in chunk.heading:
+                for line in chunk.content.splitlines():
+                    match = re.match(r"^\|\s*([A-Z][A-Z\s-]{1,})\s*\|", line)
+                    if match:
+                        self._terms[match[1].strip().lower()] = (i, line)
         corpus = [c.tokens for c in self.chunks]
         self._bm25 = BM25Okapi(corpus)
 
-        # Build lightweight local TF-IDF dense/vector matrix for cosine similarity (zero C++ compile deps)
+        # Keep sparse rows so uploaded documents do not allocate a corpus × vocabulary array.
         df: dict[str, int] = {}
         for tokens in corpus:
             for tok in set(tokens):
@@ -148,34 +225,110 @@ class HybridRAGEngine:
         self._vocab = {tok: idx for idx, tok in enumerate(df.keys())}
         self._idf = np.array([math.log((n_docs + 1) / (df[tok] + 1)) + 1.0 for tok in self._vocab], dtype=np.float32)
 
-        mat = np.zeros((n_docs, len(self._vocab)), dtype=np.float32)
-        for row_idx, tokens in enumerate(corpus):
-            if not tokens:
-                continue
+        mat = []
+        for tokens in corpus:
             counts: dict[str, int] = {}
             for tok in tokens:
                 counts[tok] = counts.get(tok, 0) + 1
-            for tok, cnt in counts.items():
-                col = self._vocab[tok]
-                mat[row_idx, col] = (cnt / len(tokens)) * self._idf[col]
-            norm = float(np.linalg.norm(mat[row_idx]))
-            if norm > 0:
-                mat[row_idx] /= norm
+            row = {self._vocab[t]: cnt * float(self._idf[self._vocab[t]]) for t, cnt in counts.items()}
+            norm = math.sqrt(sum(v * v for v in row.values())) or 1.0
+            mat.append({i: value / norm for i, value in row.items()})
         self._matrix = mat
         self._loaded = True
         return len(self.chunks)
 
-    def search(self, query: str, top_k: int = 4) -> dict[str, Any]:
+    def metrics(self) -> dict[str, Any]:
+        """Lifetime counts and nearest-rank percentiles over the last 1024 requests."""
+        with self._metrics_lock:
+            samples = sorted(self._latencies) or [0.0]
+            return {
+                "count": self._backends.total(), "hit": self._hits,
+                "backend": dict(self._backends), "fallback": self._fallbacks,
+                "p50_ms": samples[math.ceil(len(samples) * .50) - 1],
+                "p95_ms": samples[math.ceil(len(samples) * .95) - 1],
+            }
+
+    def search(self, query: str, top_k: int = 4, *, extra: list[DocChunk] | None = None) -> dict[str, Any]:
+        started = time.perf_counter()
+        result = {}
+        try:
+            result = self._search(query, top_k, extra)
+            return result
+        finally:
+            backend = result.get("rag_backend", "error")
+            with self._metrics_lock:
+                self._backends[backend] += 1
+                self._hits += bool(result.get("found"))
+                self._fallbacks += backend == "fallback" or bool(result.get("partial_fallback"))
+                self._latencies.append((time.perf_counter() - started) * 1000)
+
+    def _search(self, query: str, top_k: int, extra: list[DocChunk] | None) -> dict[str, Any]:
         self.ensure_indexed()
+        top_k = max(0, min(int(top_k), 10))
+        if top_k == 0 or not _tokenize_mixed(query):
+            return {"found": False, "total_indexed_chunks": len(self.chunks), "hits": [], "retrieval_mode": "empty", "rag_backend": self.status()}
+        scoped = self
+        if extra:
+            # Build a request-local lexical corpus. No private document enters the global engine.
+            scoped = HybridRAGEngine()
+            scoped._prepare(self.chunks + extra)
+        semantic = self._semantic_hits(query, top_k * 4, extra) if extra else self._semantic_hits(query, top_k * 4)
+        result = scoped._rank(query, top_k, semantic)
+        if semantic is None and self._use_milvus():
+            result["rag_backend"] = "fallback"
+        return result
+
+    def _snippet(self, idx: int, query: str, limit: int = 420) -> str:
+        chunk = self.chunks[idx]
+        text = self._excerpt(chunk.content, query, limit)
+        key, sep, number = chunk.chunk_id.rpartition("#C")
+        if not sep or not number.isdecimal():
+            return text
+        for offset in (-1, 1):
+            if not 0 <= idx + offset < len(self.chunks):
+                continue
+            other = self.chunks[idx + offset]
+            if (other.chunk_id != f"{key}#C{int(number) + offset:03d}"
+                    or other.source_file != chunk.source_file or other.heading != chunk.heading
+                    or other.parent_context != chunk.parent_context):
+                continue
+            label = f"\n[{other.chunk_id}] "
+            room = min(120, limit - len(text) - len(label))
+            if room <= 0:
+                break
+            text += label + (other.content[-room:] if offset < 0 else other.content[:room])
+        return text
+
+    @staticmethod
+    def _excerpt(content: str, query: str, limit: int = 420) -> str:
+        if len(content) <= limit:
+            return content
+        terms = re.findall(r"[a-zA-Z][a-zA-Z0-9_-]{1,}|[一-鿿]{2,}", query)
+        positions = [content.lower().find(term.lower()) for term in terms]
+        positions = [pos for pos in positions if pos >= 0]
+        start = max(0, (min(positions) if positions else 0) - limit // 4)
+        end = min(len(content), start + limit)
+        if start > 0:
+            boundary = max(content.rfind(ch, 0, start) for ch in "。！？\n")
+            if boundary >= 0:
+                start = boundary + 1
+                end = min(len(content), start + limit)
+        if end < len(content):
+            boundary = max(content.rfind(ch, start, end) for ch in "。！？\n")
+            if boundary > start + limit // 2:
+                end = boundary + 1
+        return content[start:end].strip()
+
+    def _rank(self, query: str, top_k: int, semantic: dict[int, float] | None) -> dict[str, Any]:
         q_tokens = _tokenize_mixed(query)
         if not q_tokens or not self.chunks or self._bm25 is None or self._matrix is None or self._idf is None:
-            return {"found": False, "hits": [], "retrieval_mode": "hybrid_bm25_vector_rrf"}
+            return {"found": False, "hits": [], "retrieval_mode": "empty", "rag_backend": self.status()}
 
         # 1. BM25 scores
         bm25_scores = np.array(self._bm25.get_scores(q_tokens), dtype=np.float32)
         bm25_rank = np.argsort(-bm25_scores)
 
-        # 2. Vector cosine scores
+        # 2. Keep local cosine for the existing lexical relevance gate and offline fallback.
         q_vec = np.zeros(len(self._vocab), dtype=np.float32)
         for tok in q_tokens:
             if tok in self._vocab:
@@ -184,47 +337,86 @@ class HybridRAGEngine:
         q_norm = float(np.linalg.norm(q_vec))
         if q_norm > 0:
             q_vec /= q_norm
-            vec_scores = self._matrix @ q_vec
+            weights = [(i, float(q_vec[i])) for i in np.flatnonzero(q_vec)]
+            vec_scores = np.array([sum(row.get(i, 0) * w for i, w in weights) for row in self._matrix])
         else:
             vec_scores = np.zeros(len(self.chunks), dtype=np.float32)
+        local_scores = vec_scores
+        fallback_rows = getattr(semantic, "fallback_rows", set())
+        if semantic is not None:
+            vec_scores = np.zeros(len(self.chunks), dtype=np.float32)
+            for idx, score in semantic.items():
+                vec_scores[idx] = score
+            for idx in fallback_rows:
+                vec_scores[idx] = local_scores[idx]
         vec_rank = np.argsort(-vec_scores)
 
         # 3. Reciprocal Rank Fusion (RRF)
         rrf_k = 60.0
         rrf_scores = np.zeros(len(self.chunks), dtype=np.float32)
-        for rank_pos, doc_idx in enumerate(bm25_rank[: top_k * 4]):
+        candidate_limit = min(len(self.chunks), max(top_k * 8, 32))
+        for rank_pos, doc_idx in enumerate(bm25_rank[:candidate_limit]):
             if bm25_scores[doc_idx] > 0:
                 rrf_scores[doc_idx] += 1.0 / (rrf_k + rank_pos + 1)
-        for rank_pos, doc_idx in enumerate(vec_rank[: top_k * 4]):
+        for rank_pos, doc_idx in enumerate(vec_rank[:candidate_limit]):
             if vec_scores[doc_idx] > 0:
                 rrf_scores[doc_idx] += 1.0 / (rrf_k + rank_pos + 1)
 
-        top_indices = np.argsort(-rrf_scores)[:top_k]
+        term = re.fullmatch(r"\s*([a-zA-Z][a-zA-Z\s-]{1,})\s*(?:是什么|是什么意思|的定义)?[？?]?\s*", query)
+        exact = self._terms.get(term[1].strip().lower()) if term else None
+        top_indices = [exact[0]] if exact else np.argsort(-rrf_scores)[:candidate_limit]
+        # Do not infer a company policy from unrelated matches on department names.
+        policy_topics = set(POLICY_TOPICS.findall(query))
+        warehouse_question = re.search(r"(库房|仓库).*(卖|销售)(?!家)", query)
         q_set = set(q_tokens)
         hits = []
         for idx in top_indices:
             bm25_s = float(bm25_scores[idx])
             vec_s = float(vec_scores[idx])
             c = self.chunks[idx]
+            # Policy evidence may be carried by the section heading (for example,
+            # a short "年假制度" section), so inspect the complete chunk context.
+            chunk_context = f"{c.source_file}\n{c.parent_context}\n{c.heading}\n{c.content}"
+            topic_matches = {topic for topic in policy_topics if topic in chunk_context}
+            if policy_topics and not topic_matches:
+                continue
             overlap = len(q_set & set(c.tokens))
             overlap_ratio = overlap / max(1, len(q_set))
+            # Multi-topic questions may require one chunk per policy topic; allow
+            # each topic-bearing chunk through the lexical gate, then cap at top_k.
+            multi_policy = len(policy_topics) > 1 and bool(topic_matches)
             # Strict relevance gate to enforce A06 refusal when KB has no real evidence
-            if overlap == 0 or (vec_s < 0.16 and (bm25_s < 4.5 or overlap_ratio < 0.18)):
+            lexical = overlap > 0 and (
+                local_scores[idx] >= 0.16
+                or (bm25_s >= 4.5 and overlap_ratio >= 0.18)
+                or multi_policy
+            )
+            # Semantic candidates are already limited to the fused top window. Do
+            # not let an unrelated semantic winner suppress a qualifying candidate.
+            semantic_hit = semantic is not None and idx in semantic and idx not in fallback_rows and (
+                vec_s >= MIN_SEMANTIC_SCORE or
+                (vec_s >= 0.43 and warehouse_question and "可售库存" in chunk_context)
+            )
+            if not (exact or lexical or semantic_hit):
                 continue
             hits.append({
                 "chunk_id": c.chunk_id,
                 "source_file": c.source_file,
                 "heading": c.heading,
-                "snippet": c.content[:420],
+                "snippet": exact[1] if exact else self._snippet(int(idx), query),
                 "bm25_score": round(bm25_s, 3),
                 "vector_score": round(vec_s, 3),
                 "rrf_score": round(float(rrf_scores[idx]), 5),
             })
+            if len(hits) >= top_k:
+                break
 
         return {
             "found": len(hits) > 0,
             "total_indexed_chunks": len(self.chunks),
-            "retrieval_mode": "hybrid_bm25_vector_rrf",
+            "retrieval_mode": "glossary" if exact else "hybrid_bm25_vector_rrf",
+            "rag_backend": "milvus" if semantic is not None else ("fallback" if self._use_milvus() else "local"),
+            "partial_fallback": bool(fallback_rows),
             "hits": hits,
         }
 

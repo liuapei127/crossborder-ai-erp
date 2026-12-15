@@ -28,6 +28,7 @@ from app.ai.graphs import register_all_graphs
 from app.ai.graphs.copilot_graph import sku_in_scope
 from app.ai.graphs.replenishment_graph import resume_replenishment_graph
 from app.ai.rag.hybrid_rag import hybrid_rag
+from app.ai.rag.library import search_library
 from app.ai.registry import agent_registry, tool_registry
 from app.ai.schemas import AIScenarioResponse
 from app.core.audit import write_audit_log
@@ -195,11 +196,11 @@ def ai_copilot_chat(
 
 @router.get("/knowledge/search")
 def search_knowledge(
-    q: str = Query(min_length=1),
+    q: str = Query(min_length=1, max_length=1000),
     top_k: int = Query(default=4, ge=1, le=10),
     _user: UserContext = Depends(get_current_user),
 ):
-    result = hybrid_rag.search(q, top_k=top_k)
+    result = search_library(q, _user, top_k)
     return {"demo": True, "query": q, **result}
 
 

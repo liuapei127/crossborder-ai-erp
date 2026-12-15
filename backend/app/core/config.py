@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
+
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -32,9 +35,23 @@ class Settings(BaseSettings):
     llm_timeout_seconds: int = 30
 
     # RAG settings (defaults to <repo_root>/docs containing 业务名词.md & 业务流程.md)
+    database_target: Literal["configured", "demo"] = "configured"
     rag_docs_dir: str = str(REPO_ROOT / "docs")
+    knowledge_dir: Path = BASE_DIR / "data" / "knowledge"
     rag_chunk_size: int = 500
     rag_chunk_overlap: int = 80
+    rag_backend: Literal["local", "milvus"] = "local"
+    milvus_uri: str = "http://127.0.0.1:19530"
+    milvus_token: str = Field(default="", repr=False)
+    bge_model_path: str = "BAAI/bge-large-zh-v1.5"
+    # Bump when model weights/tokenizer are replaced at the same local path.
+    bge_model_revision: str = "bge-large-zh-v1.5-r1"
+
+    @property
+    def rag_database(self) -> str:
+        if self.app_env == "test":
+            return "crossborder_erp_test"
+        return "crossborder_erp_demo" if self.database_target == "demo" else "crossborder_erp"
 
     # Optional Observability
     langfuse_public_key: str = ""

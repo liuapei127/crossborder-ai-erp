@@ -78,6 +78,10 @@ uv run --extra milvus python -m app.index_knowledge
 - 单机存储目录为 `backend/data/knowledge/<环境库名>/`，可用 `KNOWLEDGE_DIR` 配置上级目录。备份时保留目录清单与各版本 JSON，系统保留提取的文字，不保存上传的二进制文件。Milvus 同名逻辑库的 `erp_managed_knowledge_v1` 只存版本键、切片键及向量，首次发布时自动建集合。MySQL 的 `audit_logs` 记录变更。仅执行 `app.index_knowledge` 不会更新上传资料。
 - 新增接口位于 `/api/ai/knowledge/documents`，GET 列表和详情，POST 表单上传，PATCH 变更权限、版本或归档状态。提交变更时携带列表中的 revision，版本冲突返回 409。使用 `uv run --extra dev --extra milvus pytest tests/test_knowledge_center.py tests/test_milvus_rag.py` 验收，前提为配置好专用 MySQL 测试库。
 
+#### 全局 Copilot 历史对话
+
+点击顶部「全局 Copilot」后，可通过「历史对话」查看当前账号在当前岗位下已完成的会话，点击任一会话可恢复多轮问答和「分析与依据」，并继续追问；「新对话」会开始新会话，但不会删除旧记录。历史记录从服务端 `ai_analyses` 读取，按用户和岗位隔离，不在浏览器本地持久化；受限上传资料的命中内容沿用既有 Trace 脱敏规则，不返回原文摘录。
+
 ### 4. 启动前端（React 19 + Vite + Tailwind）
 
 ```powershell

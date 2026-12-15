@@ -4,6 +4,8 @@ from __future__ import annotations
 【核心底座】统一 AI Gateway（严格对齐资料包 07：AI 服务架构与接口协议）：
 - POST /api/ai/scenarios/{scenario_key} : 执行任意注册的 12 个 Agent
 - POST /api/ai/chat                     : 全局 Copilot（Agent 10 LangGraph 路由图）
+- GET  /api/ai/chat/sessions            : 当前用户可恢复的 Copilot 历史会话
+- GET  /api/ai/chat/sessions/{id}       : 读取指定历史会话的轮次与引用
 - GET  /api/ai/knowledge/search         : Hybrid RAG（BM25 + 向量 RRF）检索接口
 - GET  /api/ai/drafts                   : 查看待审批/已审批 AI 操作草稿
 - POST /api/ai/drafts/{id}/approve      : 人工审批草稿，恢复 LangGraph HITL 线程并调用确定性业务 API 落库
@@ -23,6 +25,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import desc, select, update
 from sqlalchemy.orm import Session, scoped_session
 
+from app.ai import chat_history
 from app.ai.agents import register_all_agents_and_tools
 from app.ai.graphs import register_all_graphs
 from app.ai.graphs.copilot_graph import sku_in_scope
@@ -92,12 +95,17 @@ def _record_trace(
     # A past trace must not serve cached excerpts after the document is withdrawn.
     managed = any(e.source_type == "rag_document" and e.source_id.startswith("kb_") for e in response.evidence)
     summary = "知识库检索记录 · 请按当前权限重新查询" if managed else response.summary
+    stored_input = input_payload
+    if scenario == chat_history.CHAT_SCENARIO:
+        stored_input = {**input_payload, "_role": user.role}
+        if input_payload.get("session_id"):
+            stored_input["session_id"] = chat_history.clean_session_id(input_payload["session_id"])
     record = AIAnalysis(
         id=f"aia-{uuid.uuid4().hex[:10]}",
         trace_id=trace_id,
         user_id=user.user_id,
         scenario=scenario,
-        input_json=json.dumps(input_payload, ensure_ascii=False),
+        input_json=json.dumps(stored_input, ensure_ascii=False),
         summary=summary,
         response_json=(response.model_copy(update={"summary": summary, "evidence": []}).model_dump_json()
                        if managed else response.model_dump_json()),
@@ -218,6 +226,27 @@ def clear_copilot_session(
 ):
     clear_session_history(user.user_id, user.role, session_id)
     return {"demo": True, "cleared": True, "session_id": session_id}
+
+
+@router.get("/chat/sessions")
+def list_copilot_sessions(
+    limit: int = Query(default=30, ge=1, le=50),
+    db: Session = Depends(get_db),
+    user: UserContext = Depends(get_current_user),
+):
+    return {"demo": True, "items": chat_history.list_sessions(db, user, limit)}
+
+
+@router.get("/chat/sessions/{session_id}")
+def get_copilot_session(
+    session_id: str,
+    db: Session = Depends(get_db),
+    user: UserContext = Depends(get_current_user),
+):
+    detail = chat_history.get_session(db, user, session_id)
+    if detail is None:
+        raise HTTPException(404, "历史对话不存在或当前岗位不可见")
+    return {"demo": True, **detail}
 
 
 @router.get("/knowledge/search")

@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  ArrowDown, ArrowUpRight, BookOpen, ChevronDown, ChevronsUpDown, FileSearch, LoaderCircle,
-  MessageSquarePlus, PackageSearch, RotateCcw, Send, Sparkles, TrendingDown,
+  ArrowDown, ArrowLeft, ArrowUpRight, BookOpen, ChevronDown, ChevronsUpDown, FileSearch, History,
+  LoaderCircle, MessageSquarePlus, PackageSearch, RefreshCw, RotateCcw, Send, Sparkles, TrendingDown,
 } from "lucide-react";
 import { apiFetch, type AIScenarioResponse, type UserProfile } from "@/lib/api";
 import { AccessibleModal, Badge, Button } from "@/components/ui/primitives";
@@ -65,7 +65,27 @@ type Turn = {
   | { status: "failed"; error: string }
 );
 
+type SessionSummary = {
+  session_id: string;
+  title: string;
+  turn_count: number;
+  updated_at: string;
+};
+
+type SessionDetail = {
+  session_id: string;
+  turns: { trace_id: string; question: string; sent_at: string; result: AIScenarioResponse }[];
+};
+
 const clock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+const historyClock = new Intl.DateTimeFormat("zh-CN", {
+  month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
+});
+
+function historyTime(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : historyClock.format(date);
+}
 
 function newSessionId() {
   return "copilot-" + crypto.getRandomValues(new Uint32Array(4)).join("-");
@@ -228,6 +248,45 @@ function ChatLog({ turns, onRetry }: { turns: Turn[]; onRetry: () => void }) {
   );
 }
 
+function HistoryPanel({ sessions, loading, error, current, restoring, onBack, onRefresh, onOpen }: {
+  sessions: SessionSummary[];
+  loading: boolean;
+  error: string;
+  current: string;
+  restoring: string | null;
+  onBack: () => void;
+  onRefresh: () => void;
+  onOpen: (sessionId: string) => void;
+}) {
+  return <div className="cp-history-panel" role="region" aria-label="历史对话">
+    <div className="cp-history-bar">
+      <button type="button" className="cp-history-back" onClick={onBack}>
+        <ArrowLeft size={15} />返回对话
+      </button>
+      <h3>历史对话</h3>
+      <button type="button" className="cp-history-refresh" onClick={onRefresh} disabled={loading} aria-label="刷新历史对话">
+        <RefreshCw size={15} className={loading ? "animate-spin" : ""} />
+      </button>
+    </div>
+    {error && <p role="alert" className="cp-history-error">{error}</p>}
+    {loading && !sessions.length && <p role="status" className="cp-history-empty"><LoaderCircle className="animate-spin" size={16} />正在读取历史对话…</p>}
+    {!loading && !error && !sessions.length && <p className="cp-history-empty">暂无历史对话。完成一次提问后会保存在这里，且仅当前岗位可见。</p>}
+    {!!sessions.length && <div className="cp-history-list">
+      {sessions.map(session => <button key={session.session_id} type="button" className="cp-history-item"
+        aria-current={session.session_id === current ? "true" : undefined}
+        aria-label={`打开历史对话：${session.title}`}
+        disabled={!!restoring}
+        onClick={() => onOpen(session.session_id)}>
+        <span className="cp-history-title">{session.title}</span>
+        <span className="cp-history-meta">
+          {session.turn_count} 轮 · {historyTime(session.updated_at)}
+          {restoring === session.session_id && <LoaderCircle className="animate-spin" size={13} />}
+        </span>
+      </button>)}
+    </div>}
+  </div>;
+}
+
 export function CopilotDrawer({
   profile,
   open,
@@ -244,10 +303,31 @@ export function CopilotDrawer({
   const [question, setQuestion] = useState("");
   const [sessionId, setSessionId] = useState(newSessionId);
   const [turns, setTurns] = useState<Turn[]>([]);
-  const [cleanupFailed, setCleanupFailed] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const [restoring, setRestoring] = useState<string | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const request = useRef<AbortController | null>(null);
+  const historyRequest = useRef(0);
+  const identity = profile ? `${profile.user_id}:${profile.role}` : "";
+  const identityRef = useRef(identity);
   const loading = turns.at(-1)?.status === "pending";
+
+  const loadSessions = useCallback(async () => {
+    const sequence = ++historyRequest.current;
+    setHistoryLoading(true);
+    setHistoryError("");
+    try {
+      const result = await apiFetch<{ items: SessionSummary[] }>("/api/ai/chat/sessions?limit=30");
+      if (sequence === historyRequest.current) setSessions(result.items || []);
+    } catch (e) {
+      if (sequence === historyRequest.current) setHistoryError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (sequence === historyRequest.current) setHistoryLoading(false);
+    }
+  }, []);
 
   const ask = useCallback(async (text: string, retry = false) => {
     const query = text.trim();
@@ -295,6 +375,7 @@ export function CopilotDrawer({
 
   function send() {
     if (!question.trim() || request.current) return;
+    setShowHistory(false);
     void ask(question);
     setQuestion("");
   }
@@ -302,18 +383,76 @@ export function CopilotDrawer({
   function reset() {
     request.current?.abort();
     request.current = null;
+    historyRequest.current += 1;
     openedPrompt.current = initialPrompt ?? null;
     setSessionId(newSessionId());
-    setCleanupFailed(false);
     setTurns([]);
     setQuestion("");
+    setShowHistory(false);
+    setSessions([]);
+    setHistoryError("");
+    setRestoring(null);
     input.current?.focus({ preventScroll: true });
-    // The new session never reuses the old ID, even if server cleanup is unavailable.
-    if (hasServerMemory && turns.length) {
-      void apiFetch(`/api/ai/chat/session/${encodeURIComponent(sessionId)}`, { method: "DELETE" })
-        .catch(() => setCleanupFailed(true));
+  }
+
+  function toggleHistory() {
+    if (request.current) return;
+    if (showHistory) {
+      setShowHistory(false);
+      return;
+    }
+    setShowHistory(true);
+    void loadSessions();
+  }
+
+  async function openSession(id: string) {
+    if (request.current) return;
+    const sequence = ++historyRequest.current;
+    setRestoring(id);
+    setHistoryError("");
+    try {
+      const detail = await apiFetch<SessionDetail>(`/api/ai/chat/sessions/${encodeURIComponent(id)}`);
+      if (sequence !== historyRequest.current) return;
+      const restored = (detail.turns || []).filter(turn => turn.result && typeof turn.result.summary === "string")
+        .map(turn => {
+          const sentAt = new Date(turn.sent_at).getTime();
+          return {
+            question: turn.question,
+            sentAt: Number.isNaN(sentAt) ? Date.now() : sentAt,
+            status: "answered" as const,
+            result: turn.result,
+          };
+        });
+      setSessionId(detail.session_id || id);
+      setTurns(restored);
+      setQuestion("");
+      setShowHistory(false);
+    } catch (e) {
+      if (sequence === historyRequest.current) setHistoryError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (sequence === historyRequest.current) setRestoring(null);
     }
   }
+
+  useEffect(() => {
+    if (identityRef.current === identity) return;
+    identityRef.current = identity;
+    request.current?.abort();
+    request.current = null;
+    historyRequest.current += 1;
+    openedPrompt.current = null;
+    setSessionId(newSessionId());
+    setTurns([]);
+    setQuestion("");
+    setShowHistory(false);
+    setSessions([]);
+    setHistoryError("");
+    setRestoring(null);
+  }, [identity]);
+
+  useEffect(() => {
+    if (!open) setShowHistory(false);
+  }, [open]);
 
   if (!open) return null;
 
@@ -324,10 +463,16 @@ export function CopilotDrawer({
       subtitle={`演示数据 · 只读查询${turns.length ? ` · ${turns.length} 轮对话` : ""}`}
       onClose={onClose}
       headerActions={
-        <button className="cp-new" type="button" onClick={reset} disabled={!turns.length && !question}
-          title="清空本次对话并开始新会话" aria-label="新对话">
-          <MessageSquarePlus size={16} /><span>新对话</span>
-        </button>
+        <div className="cp-head-actions">
+          <button className="cp-new" type="button" onClick={toggleHistory} disabled={loading}
+            aria-pressed={showHistory} title="查看并恢复当前岗位的历史对话" aria-label="历史对话">
+            <History size={16} /><span>历史对话</span>
+          </button>
+          <button className="cp-new" type="button" onClick={reset} disabled={!turns.length && !question}
+            title="开始新会话，历史对话仍会保留" aria-label="新对话">
+            <MessageSquarePlus size={16} /><span>新对话</span>
+          </button>
+        </div>
       }
       footer={
         <div className="flex w-full min-w-0 items-end gap-2 sm:gap-3">
@@ -352,12 +497,11 @@ export function CopilotDrawer({
         </div>
       }
     >
-      {cleanupFailed && !turns.length && (
-        <p role="status" className="px-4 pt-3 text-center text-xs text-amber-800">
-          已开始独立对话，服务端暂未确认旧会话已清理。
-        </p>
-      )}
-      {turns.length
+      {showHistory
+        ? <HistoryPanel sessions={sessions} loading={historyLoading} error={historyError} current={sessionId}
+            restoring={restoring} onBack={() => setShowHistory(false)} onRefresh={() => void loadSessions()}
+            onOpen={(id) => void openSession(id)} />
+        : turns.length
         ? <ChatLog turns={turns} onRetry={() => void ask(turns.at(-1)!.question, true)} />
         : <Starters profile={profile} onAsk={ask} />}
     </AccessibleModal>

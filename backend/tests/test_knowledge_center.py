@@ -74,10 +74,15 @@ def test_lifecycle(client):
 
     assert "星图编号" in find(BUYER)
     assert "星图编号" not in find(FINANCE) + find({})
-    response = client.post("/api/ai/chat", headers=BUYER, json={"question": "海星核验流程是什么？"}).json()
+    response = client.post("/api/ai/chat", headers=BUYER,
+                           json={"question": "海星核验流程是什么？", "session_id": "kb-chat"}).json()
     assert "星图编号" in response["summary"]
     assert response["model_used"] == "local-document-extract"
     assert "星图编号" not in client.get("/api/ai/traces", headers=BUYER).text
+    history = client.get("/api/ai/chat/sessions/kb-chat", headers=BUYER)
+    assert history.status_code == 200
+    assert "星图编号" not in history.text
+    assert "知识库检索记录" in history.text
     with SessionLocal() as db:
         record = db.scalar(select(AIAnalysis).where(AIAnalysis.trace_id == response["trace_id"]))
         assert "星图编号" not in record.response_json

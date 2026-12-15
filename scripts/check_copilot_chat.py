@@ -1,7 +1,9 @@
-"""Exercise Copilot chat in the running demo. Model calls and session deletion are intercepted."""
+"""Exercise Copilot chat and history in the running demo. Model and history APIs are intercepted."""
 
 import argparse
+import re
 from pathlib import Path
+from urllib.parse import unquote
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -22,7 +24,8 @@ def answer(index, summary, success=True):
 
 
 def check(page, url, output, memory):
-    errors, requests, cleared, waiting = [], [], [], []
+    errors, requests, deleted, waiting = [], [], [], []
+    stored = {}
     page.on("pageerror", lambda error: errors.append(str(error)))
 
     def health(route):
@@ -49,11 +52,36 @@ def check(page, url, output, memory):
             reply += "\n\n|仓库|可用库存|\n|---|---|\n" + "|FBA-UK-BHX4|12 件|\n" * 18
         elif q == "权限测试":
             reply = "【演示数据】权限拒绝（403）"
-        route.fulfill(json=answer(n, reply, q != "权限测试"))
+        payload = answer(n, reply, q != "权限测试")
+        owner = route.request.headers.get("x-demo-user") or "u-admin"
+        session_id = body.get("session_id")
+        if session_id:
+            stored.setdefault((owner, session_id), []).append({
+                "trace_id": payload["trace_id"], "question": q, "sent_at": "2026-12-15T12:00:00+00:00",
+                "status": "success", "result": payload,
+            })
+        route.fulfill(json=payload)
 
-    def clear(route):
-        assert route.request.method == "DELETE"
-        cleared.append(route.request.url.split("/")[-1])
+    def history(route):
+        owner = route.request.headers.get("x-demo-user") or "u-admin"
+        items = [
+            {"session_id": sid, "title": turns[0]["question"], "turn_count": len(turns),
+             "updated_at": turns[-1]["sent_at"], "created_at": turns[0]["sent_at"]}
+            for (user, sid), turns in reversed(stored.items()) if user == owner
+        ]
+        route.fulfill(json={"demo": True, "items": items})
+
+    def history_detail(route):
+        owner = route.request.headers.get("x-demo-user") or "u-admin"
+        sid = unquote(route.request.url.split("?")[0].split("/")[-1])
+        turns = stored.get((owner, sid))
+        if not turns:
+            route.fulfill(status=404, json={"detail": "历史对话不存在或当前岗位不可见"})
+        else:
+            route.fulfill(json={"demo": True, "session_id": sid, "turn_count": len(turns), "turns": turns})
+
+    def forbid_delete(route):
+        deleted.append(route.request.url)
         route.fulfill(json={"cleared": True})
 
     def snap(name):
@@ -62,13 +90,16 @@ def check(page, url, output, memory):
 
     page.route("**/api/health", health)
     page.route("**/api/ai/chat", chat)
-    page.route("**/api/ai/chat/session/*", clear)
+    page.route(re.compile(r"/api/ai/chat/sessions(?:\?.*)?$"), history)
+    page.route(re.compile(r"/api/ai/chat/sessions/[^/?]+$"), history_detail)
+    page.route("**/api/ai/chat/session/*", forbid_delete)
     page.goto(url)
     trigger = page.get_by_role("button", name="全局 Copilot")
     trigger.click()
     dialog = page.locator(".copilot-dialog")
     prompt = dialog.get_by_role("textbox", name="向 Copilot 提问")
     send = dialog.get_by_role("button", name="提问", exact=True)
+    history_button = dialog.get_by_role("button", name="历史对话", exact=True)
     reset = dialog.get_by_role("button", name="新对话")
     log = dialog.get_by_role("log")
     turns = log.get_by_role("article")
@@ -128,6 +159,13 @@ def check(page, url, output, memory):
     submit("继续")
     expect(turns).to_have_count(8)
     assert all(body["session_id"] == session for body in requests)
+    history_button.click()
+    history_panel = dialog.get_by_role("region", name="历史对话")
+    history_item = history_panel.get_by_role("button", name=f"打开历史对话：{FIRST}")
+    expect(history_item).to_contain_text("8 轮")
+    history_item.click()
+    expect(log).to_be_visible()
+    expect(turns).to_have_count(8)
     expect(turns.first).to_contain_text(FIRST)
     old = turns.nth(6)
     old.get_by_role("button", name="展开全文").click()
@@ -162,7 +200,10 @@ def check(page, url, output, memory):
     expect(turns).to_have_count(1)
     expect(log).not_to_contain_text("迟到结果")
     assert "sku_code" not in requests[-1] and requests[-1]["session_id"] != session
-    assert cleared == ([session] if memory else [])
+    history_button.click()
+    expect(history_panel.get_by_role("button", name=f"打开历史对话：{FIRST}")).to_be_visible()
+    history_panel.get_by_role("button", name="返回对话").click()
+    expect(log).to_be_visible()
 
     page.set_viewport_size({"width": 390, "height": 740})
     submit("请核对以下订单号\n" + "ORDER-TEST-0123456789" * 32)
@@ -188,6 +229,7 @@ def check(page, url, output, memory):
     expect(prompt).to_have_value("")
     submit(NEXT)
     assert requests[-1]["session_id"] not in {requests[0]["session_id"], requests[-2]["session_id"]}
+    assert not deleted, deleted
     assert not errors, errors
     print("PASS", "session memory" if memory else "legacy SKU", len(requests), "requests")
 

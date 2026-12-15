@@ -5,19 +5,87 @@ from decimal import Decimal
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import select, update
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.audit import write_audit_log
 from app.core.security import UserContext
 from app.domains.system.router import create_handoff_todo
 from app.models.entities import (
-    FinancialTransaction, HandoffTodo, PaymentRequest, Refund, ReturnOrder, SalesOrder, SKU, utcnow,
+    CashLedgerEntry, FinancialTransaction, HandoffTodo, PaymentRequest, Refund, ReturnOrder,
+    SalesOrder, SKU, utcnow,
 )
 
 DEMO_DATE = date(2026, 12, 11)
-PAID = {"paid", "partially_shipped", "shipped"}
+PAID = {"paid", "partially_shipped", "shipped", "delivered"}
 ZERO = Decimal("0.00")
+REFUND_POLICIES = {
+    "POL-RO-01": "低货值破损免退回例外（单件 ≤ $25 且附破损实拍凭证）",
+    "POL-RO-02": "物流签收丢件核实例外（承运商书面确认丢件或超期未妥投）",
+    "POL-RO-03": "管理员/财务特批客诉止损例外（需附工单凭证与审批理由）",
+}
+
+
+class RefundEvidence(BaseModel):
+    """Store structured exception evidence in the existing TEXT column without a schema migration."""
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    policy_code: str
+    proof: str = Field(min_length=1, max_length=120)
+    reason: str = Field(min_length=1)
+
+    @field_validator("policy_code")
+    @classmethod
+    def known_policy(cls, code: str) -> str:
+        if code not in REFUND_POLICIES:
+            raise ValueError("仅退款政策无效")
+        return code
+
+
+class _StoredRefundEvidence(RefundEvidence):
+    # Keep the original application for audit. Clients may only supply RefundEvidence.
+    previous: dict | None = None
+
+
+def refund_details(refund: Refund, *, require_evidence=False) -> dict:
+    raw = refund.reason or ""
+    if refund.refund_type != "refund_only_exception":
+        return {"reason": refund.reason}
+    try:
+        # Previous forms joined the full policy label, proof and reason with middle dots.
+        if raw.startswith("POL-RO-"):
+            code, _, rest = raw.partition(" · ")
+            label, _, rest = rest.partition(" · ")
+            proof, _, reason = rest.partition(" · ")
+            if label != REFUND_POLICIES.get(code):
+                raise ValueError("仅退款政策无法识别")
+            evidence = RefundEvidence(policy_code=code, proof=proof, reason=reason)
+        else:
+            evidence = _StoredRefundEvidence.model_validate_json(raw)
+    except ValueError as exc:
+        if require_evidence:
+            raise HTTPException(400, "仅退款政策、凭证或理由不完整，不能批准或确认退款") from exc
+        return {"reason": raw, "evidence_complete": False}
+    return {**evidence.model_dump(exclude={"previous"}), "evidence_complete": True}
+
+
+def supplement_refund_evidence(db, user, refund: Refund, evidence: RefundEvidence):
+    if refund.refund_type != "refund_only_exception":
+        raise HTTPException(400, "只有例外仅退款可补证")
+    if refund_details(refund)["evidence_complete"]:
+        raise HTTPException(409, "退款资料已齐全，请刷新单据")
+    stored = _StoredRefundEvidence(**evidence.model_dump(), previous={
+        "reason": refund.reason, "approved_by": refund.approved_by, "status": refund.status,
+    })
+    refund.reason = stored.model_dump_json()
+    refund.status, refund.approved_by = "requested", None
+    # A pending and an approved refund already reserve the same amount.
+    open_task = db.scalar(select(HandoffTodo.id).where(
+        HandoffTodo.ref_id.in_((refund.id, refund.refund_no)), HandoffTodo.target_role == "finance",
+        HandoffTodo.status == "open",
+    ))
+    if not open_task:
+        handoff(db, user, refund, "finance", "rma", f"{refund.refund_no} 已补证，待重新审核")
 
 
 def new_id(prefix: str) -> str:
@@ -71,22 +139,39 @@ def close_todos(db, *refs, role=None):
 
 
 def fields(row):
-    return {c.name: getattr(row, c.name) for c in row.__table__.columns if c.name != "request_key"}
+    result = {c.name: getattr(row, c.name) for c in row.__table__.columns if c.name != "request_key"}
+    if isinstance(row, Refund):
+        result.update(refund_details(row))
+    return result
 
 
 def receipt(row, **extra):
     return {"demo": True, **fields(row), **extra}
 
 
-def commit(db, user, row, action, **extra):
+def commit(db, user, row, action, *, audit_detail=None, **extra):
     write_audit_log(db, user_id=user.user_id, action=action, resource_type=row.__tablename__,
-                    resource_id=row.id, detail=f"status={row.status}")
+                    resource_id=row.id, detail=audit_detail or f"status={row.status}")
     db.commit()
     return receipt(row, **extra)
 
 
+def require_shipped_exception(order, sku_id):
+    if order.status not in ("shipped", "partially_shipped", "delivered") or not any(
+            line.shipped_qty > 0 and line.sku_id == sku_id for line in order.items):
+        raise HTTPException(400, "例外仅退款要求所选商品已有发货记录，未发货请从销售订单申请取消退款")
+
+
+def cancellation_order(db, user, refund):
+    order = document(db, SalesOrder, refund.order_id, user, lock=True)
+    if (order.status != "cancel_pending" or any(i.shipped_qty for i in order.items)
+            or paid_amount(order) != refund.amount or order.currency != refund.currency):
+        raise HTTPException(409, "订单状态、发货量或金额已变更，不能继续取消退款")
+    return order
+
+
 def paid_amount(order):
-    if order.status not in PAID:
+    if order.status not in PAID and order.status != "cancel_pending":
         return ZERO
     return sum((line.unit_price * line.ordered_qty for line in order.items), ZERO)
 
@@ -99,6 +184,8 @@ def refundable_summary(db: Session, order: SalesOrder):
         if refund.currency != order.currency:
             raise HTTPException(400, "退款币种与原单不符，请先核对")
         amounts[refund.status] += refund.amount
+        if order.status == "cancelled" and refund.refund_type == "cancel_refund" and refund.status == "refunded":
+            paid = refund.amount
     refunded = amounts["refunded"]
     pending = amounts["requested"] + amounts["approved"]
     used = Counter()
@@ -188,3 +275,80 @@ def ledger(db: Session, user: UserContext):
         totals[payment.currency]["payments"] += payment.amount
     return {"demo": True, "totals_by_currency": totals, "transactions": recent,
             "paid_payment_requests": [fields(row) for row in paid]}
+
+
+def record_cash_entry(
+    db: Session,
+    *,
+    user: UserContext,
+    direction: str,
+    category: str,
+    amount: Decimal,
+    currency: str,
+    ref_type: str,
+    ref_id: str,
+    store_id: str | None = None,
+    counterparty: str = "",
+    payment_ref: str | None = None,
+    note: str = "",
+    entry_date: date | None = None,
+) -> CashLedgerEntry:
+    """记录资金流水/银行日记账（按业务单据+类别幂等），与毛利表严格分离。"""
+    existing = db.scalar(select(CashLedgerEntry).where(
+        CashLedgerEntry.ref_type == ref_type,
+        CashLedgerEntry.ref_id == ref_id,
+        CashLedgerEntry.category == category,
+    ))
+    if existing:
+        return existing
+    entry = CashLedgerEntry(
+        id=new_id("cl"),
+        entry_no=number("CL"),
+        direction=direction,
+        category=category,
+        amount=amount,
+        currency=currency,
+        ref_type=ref_type,
+        ref_id=ref_id,
+        store_id=store_id,
+        counterparty=counterparty[:120],
+        payment_ref=payment_ref,
+        operator_id=user.user_id,
+        note=(note or "")[:255],
+        entry_date=entry_date or DEMO_DATE,
+    )
+    db.add(entry)
+    return entry
+
+
+def cash_ledger(
+    db: Session,
+    user: UserContext,
+    *,
+    direction: str | None = None,
+    category: str | None = None,
+    currency: str | None = None,
+) -> dict:
+    stmt = select(CashLedgerEntry)
+    if user.role != "admin" and "*" not in user.allowed_store_ids:
+        stmt = stmt.where(or_(CashLedgerEntry.store_id.is_(None),
+                              CashLedgerEntry.store_id.in_(user.allowed_store_ids)))
+    if direction:
+        stmt = stmt.where(CashLedgerEntry.direction == direction)
+    if category:
+        stmt = stmt.where(CashLedgerEntry.category == category)
+    if currency:
+        stmt = stmt.where(CashLedgerEntry.currency == currency)
+    rows = list(db.scalars(stmt.order_by(CashLedgerEntry.entry_date.desc(), CashLedgerEntry.created_at.desc())))
+    totals: dict[str, dict[str, Decimal]] = defaultdict(
+        lambda: {"inflow": ZERO, "outflow": ZERO, "net_cash_flow": ZERO}
+    )
+    for row in rows:
+        totals[row.currency][row.direction] += row.amount
+        totals[row.currency]["net_cash_flow"] = totals[row.currency]["inflow"] - totals[row.currency]["outflow"]
+    return {
+        "demo": True,
+        "notice": "资金流水表仅核算实际现金收付（采购付款、平台回款、退款、运费、广告账单），与店铺+SKU 经营毛利表独立。",
+        "totals_by_currency": totals,
+        "items": [fields(row) for row in rows],
+    }

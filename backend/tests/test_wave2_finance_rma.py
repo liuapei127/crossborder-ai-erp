@@ -1,4 +1,5 @@
 """财务与售后逆向链路，使用独立演示库。"""
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from decimal import Decimal
@@ -13,17 +14,17 @@ from app.core.security import get_current_user
 from app.domains.finance_rma.router import compute_profit_breakdown
 from app.main import app
 from app.models.entities import (
-    AuditLog, FinancialTransaction, HandoffTodo, InventoryBalance, Refund, SalesOrder, SalesOrderItem, User,
+    AuditLog, CashLedgerEntry, FinancialTransaction, HandoffTodo, InventoryBalance, Refund,
+    SalesOrder, SalesOrderItem, User,
 )
-from app.seed import SZ, US, reset_and_seed
+from app.seed import SZ, US
 
 client = TestClient(app)
 ROOT = "/api/finance-rma/"
 
 
 @pytest.fixture(autouse=True)
-def fresh_db(monkeypatch):
-    reset_and_seed()
+def fresh_db(monkeypatch, fresh_demo_db):
     monkeypatch.setattr(tools, "invoke_qwen_text", lambda *a, **kw: (kw["fallback_text"], "demo"))
 
 
@@ -40,7 +41,8 @@ def summary(oid="so-0002", user="cs_amy", expected=200):
 
 def exception(amount=11.01, key="rf-one", **extra):
     return {"order_id": "so-0002", "amount": amount, "request_key": key,
-            "refund_type": "refund_only_exception", "reason": "延误赔付", **extra}
+            "refund_type": "refund_only_exception", "policy_code": "POL-RO-02",
+            "proof": "承运商回执-01", "reason": "延误赔付", **extra}
 
 
 def todos(ref, role):
@@ -111,6 +113,8 @@ def test_return_limits_warehouse_and_refund_guard():
     api("refunds", "cs_amy", {**payload, "order_id": "so-0007"}, 400)
     refund = api("refunds", "cs_amy", payload)
     assert refund["return_id"] == ret["id"]
+    api(f"refunds/{refund['id']}/evidence", "cs_amy",
+        dict(policy_code="POL-RO-03", proof="工单-10", reason="仅测试普通退货保护"), 400)
     assert todos(ret["return_no"], "finance")[0].status == "done"
     api("refunds", "cs_amy", exception(27.99), 400)
     api(f"refunds/{refund['id']}/decide", "fin_wu", {"approved": True})
@@ -131,6 +135,105 @@ def test_qc_damaged_isolated_replayed_once():
         assert after.available == before.available
         assert after.damaged == before.damaged + 1 and after.on_hand == before.on_hand + 1
     assert todos("RMA-20261211-005", "warehouse")[0].status == "done"
+
+
+def test_refund_exception_requires_separate_evidence_before_holding_funds():
+    before = summary()
+    valid = exception()
+    for field in ("policy_code", "proof", "reason"):
+        missing = {k: v for k, v in valid.items() if k != field}
+        api("refunds", "cs_amy", missing, 400)
+        api("refunds", "cs_amy", {**valid, field: "   "}, 400)
+    api("refunds", "cs_amy", exception(policy_code="POL-RO-99"), 400)
+    api("refunds", "cs_amy", exception(proof="X" * 121), 422)
+    assert summary()["pending_hold_amount"] == before["pending_hold_amount"]
+    with SessionLocal() as db:
+        assert not db.scalar(select(Refund).where(Refund.request_key == valid["request_key"]))
+        assert not db.scalar(select(AuditLog).where(AuditLog.action == "rma.refund.request"))
+    valid["proof"] = "  回执 · 物流单 123  "
+    rf = api("refunds", "cs_amy", valid)
+    assert rf["policy_code"] == "POL-RO-02" and rf["proof"] == valid["proof"].strip()
+    listed = next(row for row in api("refunds")["items"] if row["id"] == rf["id"])
+    assert listed["proof"] == rf["proof"] and listed["reason"] == valid["reason"]
+    assert api("refunds", "cs_amy", valid)["idempotent_replay"]
+    assert summary()["pending_hold_amount"] == before["pending_hold_amount"] + valid["amount"]
+
+
+def test_complete_legacy_evidence_still_allows_review_and_confirmation():
+    rf = api("refunds", "cs_amy", exception())
+    with SessionLocal() as db:
+        db.get(Refund, rf["id"]).reason = (
+            "POL-RO-02 · 物流签收丢件核实例外（承运商书面确认丢件或超期未妥投） · 承运商记录-2 · 核实丢件"
+        )
+        db.commit()
+    path = f"refunds/{rf['id']}/"
+    decision = api(path + "decide", "fin_wu", {"approved": True})
+    assert decision["proof"] == "承运商记录-2" and decision["evidence_complete"]
+    assert api(path + "confirm", post=True)["status"] == "refunded"
+
+
+def test_unsubstantiated_legacy_refund_cannot_be_approved_or_confirmed():
+    rf = api("refunds", "cs_amy", exception())
+    path = f"refunds/{rf['id']}/"
+    with SessionLocal() as db:
+        db.get(Refund, rf["id"]).reason = "历史记录只有原因"
+        db.commit()
+    api(path + "decide", "fin_wu", {"approved": True}, 400)
+    assert api(path + "decide", "fin_wu", {"approved": False})["status"] == "rejected"
+    rf = api("refunds", "cs_amy", exception(key="rf-approved"))
+    path = f"refunds/{rf['id']}/"
+    api(path + "decide", "fin_wu", {"approved": True})
+    with SessionLocal() as db:
+        db.get(Refund, rf["id"]).reason = "无凭证"
+        db.commit()
+    api(path + "confirm", "fin_wu", expected=400, post=True)
+    with SessionLocal() as db:
+        assert db.get(Refund, rf["id"]).status == "approved"
+        assert not db.scalar(select(FinancialTransaction).where(FinancialTransaction.ref_id == rf["id"]))
+        assert not db.scalar(select(CashLedgerEntry).where(CashLedgerEntry.ref_id == rf["refund_no"]))
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_legacy_refund_evidence_requires_new_review_without_changing_hold(approved):
+    rf = api("refunds", "cs_amy", exception())
+    path = f"refunds/{rf['id']}/"
+    evidence = dict(policy_code="POL-RO-02", proof="回执-004", reason="已与承运商核对丢件")
+    api(path + "evidence", "cs_amy", evidence, 409)  # Complete applications cannot be edited.
+    if approved:
+        rf = api(path + "decide", "fin_wu", {"approved": True})
+    with SessionLocal() as db:
+        db.get(Refund, rf["id"]).reason = "旧单仅填写理由"
+        if approved:  # Some older approvals no longer have an open finance task.
+            db.scalar(select(HandoffTodo).where(HandoffTodo.ref_id == rf["id"])).status = "done"
+        db.commit()
+    hold = summary()["pending_hold_amount"]
+
+    def can_supplement(actor):
+        rows = api("refunds", actor)["items"]
+        return next(r for r in rows if r["id"] == rf["id"])["can_supplement_evidence"]
+
+    assert can_supplement("cs_amy") and not can_supplement("us_ads")
+    api(path + "evidence", "wh_wang", evidence, 403)
+    api(path + "evidence", "cs_amy", {**evidence, "amount": 1}, 422)
+    api(path + "evidence", "cs_amy", {**evidence, "proof": "  "}, 422)
+    result = api(path + "evidence", "cs_amy", evidence)
+    assert result["evidence_complete"] and result["proof"] == evidence["proof"]
+    assert "previous" not in result
+    assert not can_supplement("cs_amy")
+    assert result["status"] == "requested" and result["approved_by"] is None
+    assert (result["id"], result["amount"]) == (rf["id"], rf["amount"])
+    assert summary()["pending_hold_amount"] == hold
+    api(path + "evidence", "cs_amy", evidence, 409)
+    api(path + "confirm", expected=400, post=True)
+    assert len([t for t in todos(rf["id"], "finance") if t.status == "open"]) == 1
+    with SessionLocal() as db:
+        previous = json.loads(db.get(Refund, rf["id"]).reason)["previous"]
+        assert previous == {"reason": "旧单仅填写理由", "approved_by": rf["approved_by"], "status": rf["status"]}
+        assert db.scalar(select(AuditLog).where(AuditLog.action == "rma.refund.evidence", AuditLog.resource_id == rf["id"]))
+    api(path + "decide", "fin_wu", {"approved": True})
+    assert api(path + "confirm", post=True)["status"] == "refunded"
+    api(path + "evidence", "cs_amy", evidence, 400)
+    assert not any(t.status == "open" for t in todos(rf["id"], "finance"))
 
 
 def test_refund_input_and_roles():
@@ -307,3 +410,106 @@ def test_demo_inbox_scopes_and_reply_drafts():
     assert saved["ai_reply_draft"] == "Checking delivery"
     api(path + "/resolve", "cs_amy", {})
     api(path + "/reply-draft", "cs_amy", {"text": "changed"}, 409)
+
+
+def test_cash_ledger_tracks_actual_cash_flows():
+    api("payment-requests/AP-PO-008/approve", "boss", {"approved": True})
+    api("payment-requests/AP-PO-008/pay", "fin_wu", {"payment_ref": "bank-cash-001"})
+    rf = api("refunds", "us_ops", exception(10.00, "cash-rf-001"))
+    api(f"refunds/{rf['id']}/decide", "boss", {"approved": True})
+    api(f"refunds/{rf['id']}/confirm", "fin_wu", post=True)
+    batches = api("settlements", "fin_wu")["items"]
+    us_batch = next(b for b in batches if b["store_id"] == US and b["status"] != "reconciled")
+    api(f"settlements/{us_batch['id']}/confirm", "fin_wu", post=True)
+    cash = api("cash-ledger", "fin_wu")
+    categories = {row["category"] for row in cash["items"]}
+    assert {"supplier_payment", "customer_refund", "settlement_receipt"}.issubset(categories)
+    usd = cash["totals_by_currency"]["USD"]
+    assert float(usd["outflow"]) == pytest.approx(306.0 + 10.0)
+    assert float(usd["inflow"]) == pytest.approx(float(us_batch["settled_amount"]))
+    assert float(usd["net_cash_flow"]) == pytest.approx(float(usd["inflow"]) - float(usd["outflow"]))
+    api("cash-ledger", "wh_wang", expected=403)
+
+
+def test_refund_replay_rejects_amount_sku_and_evidence_changes():
+    original = exception()
+    result = api("refunds", "cs_amy", original)
+    held = summary()["pending_hold_amount"]
+    for patch in (dict(amount=2), dict(currency="GBP"), dict(reason="新理由"), dict(proof="新回执"),
+                  dict(policy_code="POL-RO-01"), dict(sku_id="sku-other"), dict(order_item_id="bad-line")):
+        api("refunds", "cs_amy", {**original, **patch}, 409)
+    assert summary()["pending_hold_amount"] == held
+    assert api("refunds", "cs_amy", original)["id"] == result["id"]
+
+
+@pytest.mark.parametrize("approve", [True, False])
+def test_cancel_refund_blocks_shipping_until_rejection_or_full_cancellation(approve):
+    order = client.post("/api/sales-ads/orders/import", headers={"X-Demo-User": "us_ops"}, json=dict(
+        store_id=US, platform_order_no="CANCEL-001", msku="US-A100-BLK", qty=2, unit_price=10)).json()["order"]
+    oid = order["id"]
+    data = dict(order_id=oid, refund_type="cancel_refund", request_key="cancel-rf", reason="客户取消", amount=20)
+    api("refunds", "cs_amy", exception(order_id=oid), 400)
+    api("refunds", "cs_amy", dict(data, amount=10), 400)
+    api("refunds", "cs_amy", dict(data, reason=" "), 400)
+    assert summary(oid)["pending_hold_amount"] == 0
+    rf = api("refunds", "cs_amy", data)
+    assert api("refunds", "cs_amy", data)["idempotent_replay"]
+    api("refunds", "cs_amy", dict(data, request_key="second-cancel"), 400)
+    def ship():
+        return client.post(f"/api/sales-ads/orders/{oid}/ship", headers={"X-Demo-User":"us_ops"},
+            json=dict(order_item_id=order["items"][0]["id"], ship_qty=1, request_key="cancel-ship")).status_code
+    assert ship() == 400 and summary(oid)["pending_hold_amount"] == 20
+    path = f"refunds/{rf['id']}/"
+    api(path + "decide", "fin_wu", {"approved": approve})
+    if approve:
+        assert ship() == 400
+        api(path + "confirm", post=True)
+        assert api(path + "confirm", post=True)["idempotent_replay"]
+        assert ship() == 400 and summary(oid)["refunded_amount"] == 20
+        with SessionLocal() as db:
+            assert db.get(SalesOrder, oid).status == "cancelled"
+    else:
+        assert summary(oid)["pending_hold_amount"] == 0 and ship() == 200
+    api("refunds", "cs_amy", dict(data, request_key="after-ship"), 400)
+
+
+def test_cancel_and_ship_compete_for_same_order():
+    order = client.post("/api/sales-ads/orders/import", headers={"X-Demo-User": "us_ops"}, json=dict(
+        store_id=US, platform_order_no="CANCEL-RACE", msku="US-A100-BLK", qty=2, unit_price=10)).json()["order"]
+    oid = order["id"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        cancel = pool.submit(client.post, ROOT + "refunds", headers={"X-Demo-User": "cs_amy"}, json=dict(
+            order_id=oid, refund_type="cancel_refund", request_key="race-rf", reason="客户取消", amount=20))
+        ship = pool.submit(client.post, f"/api/sales-ads/orders/{oid}/ship", headers={"X-Demo-User": "us_ops"},
+                           json=dict(order_item_id=order["items"][0]["id"], ship_qty=1, request_key="race-ship"))
+    assert sorted([cancel.result().status_code, ship.result().status_code]) == [200, 400]
+    with SessionLocal() as db:
+        saved = db.get(SalesOrder, oid)
+        state = saved.status, saved.items[0].shipped_qty, summary(oid)["pending_hold_amount"]
+        assert state == (("cancel_pending", 0, 20) if cancel.result().is_success else ("partially_shipped", 1, 0))
+
+
+def test_cancel_refund_posts_each_sku_and_one_cash_entry():
+    oid = "so-cancel-two"
+    with SessionLocal() as db:
+        db.add(SalesOrder(id=oid, order_no="SO-CANCEL-TWO", platform_order_no="CANCEL-TWO", store_id=US,
+                          order_date=date(2026, 12, 11), status="paid", currency="USD", items=[
+                              SalesOrderItem(id="cancel-a", sku_id="sku-a100", ordered_qty=2, unit_price=Decimal("1.05")),
+                              SalesOrderItem(id="cancel-b", sku_id="sku-a200", ordered_qty=1, unit_price=Decimal("2.13"))]))
+        db.commit()
+    data = dict(order_id=oid, refund_type="cancel_refund", request_key="cancel-two", reason="取消整单", amount=4.23)
+    api("refunds", "cs_amy", dict(data, sku_id="sku-a100"), 400)
+    rf = api("refunds", "cs_amy", data)
+    path = f"refunds/{rf['id']}/"
+    api(path + "decide", "fin_wu", {"approved": True})
+    api(path + "confirm", post=True)
+    assert api(path + "confirm", post=True)["idempotent_replay"]
+    totals = summary(oid)
+    assert totals["paid_amount"] == totals["refunded_amount"] == 4.23
+    assert totals["remaining_refundable"] == totals["pending_hold_amount"] == 0
+    with SessionLocal() as db:
+        ledger = db.scalars(select(CashLedgerEntry).where(CashLedgerEntry.ref_id == rf["refund_no"])).all()
+        assert len(ledger) == 1 and ledger[0].amount == Decimal("4.23")
+        txns = db.scalars(select(FinancialTransaction).where(FinancialTransaction.ref_id == rf["id"]))
+        assert sorted((t.sku_id, t.amount) for t in txns) == [
+            ("sku-a100", Decimal("2.10")), ("sku-a200", Decimal("2.13"))]

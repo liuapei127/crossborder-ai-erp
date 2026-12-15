@@ -1,6 +1,7 @@
+import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { useRef } from "react";
 import { Inbox, ShieldAlert, Package, MessageSquareText } from "lucide-react";
-import { Head, ChartCard, Plot, Ring } from "@/components/ui/Workspace";
+import { DataState, Overview, Head, ChartCard, Plot, Ring } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
 import {
   AlertCircle,
@@ -34,6 +35,7 @@ import {
 import { AIPanel } from "@/components/ai/AIPanel";
 
 type RmaTab = "messages" | "feedback" | "templates" | "returns" | "refunds" | "tickets" | "reviews";
+type EvidenceTarget = { id: string; refund_no: string; amount: number; currency: string; reason?: string };
 
 const REASON_LABELS: Record<string, string> = {
   size_mismatch: "尺寸不符 (size_mismatch)",
@@ -64,13 +66,15 @@ export function RmaWorkspace({
   const [overview, setOverview] = useState<any | null>(null);
   const [returns, setReturns] = useState<any[]>([]);
   const [refunds, setRefunds] = useState<any[]>([]);
+  const [refundPolicies, setRefundPolicies] = useState<Record<string, string>>({});
   const [tickets, setTickets] = useState<any[]>([]);
   const [reviews, setReviews] = useState<any[]>([]);
   const [orders, setOrders] = useState<any[]>([]);
 
   const [aiResult, setAiResult] = useState<AIScenarioResponse | null>(null);
   const [loadingAi, setLoadingAi] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -85,7 +89,8 @@ export function RmaWorkspace({
   const [retSummary, setRetSummary] = useState<any | null>(null);
 
   // DESIGN.md Refund Modal State
-  const [refundModalOpen, setRefundModalOpen] = useState(false);
+  const [refundForm, setRefundForm] = useState<"new" | EvidenceTarget | null>(null);
+  const evidenceTarget = refundForm && refundForm !== "new" ? refundForm : null;
   const [rfOrderId, setRfOrderId] = useState("");
   const [rfSummary, setRfSummary] = useState<any | null>(null);
   const [rfType, setRfType] = useState<"return_refund" | "refund_only_exception">("refund_only_exception");
@@ -112,7 +117,7 @@ export function RmaWorkspace({
       const [ovRes, retRes, refRes, tktRes, revRes, ordRes] = await Promise.all([
         apiFetch<any>("/api/finance-rma/aftersales-overview"),
         apiFetch<{ items: any[] }>("/api/finance-rma/returns"),
-        apiFetch<{ items: any[] }>("/api/finance-rma/refunds"),
+        apiFetch<{ items: any[]; policies: Record<string, string> }>("/api/finance-rma/refunds"),
         apiFetch<{ items: any[] }>("/api/finance-rma/tickets"),
         apiFetch<{ items: any[] }>("/api/finance-rma/reviews"),
         canSales
@@ -122,6 +127,7 @@ export function RmaWorkspace({
       setOverview(ovRes);
       setReturns(retRes.items || []);
       setRefunds(refRes.items || []);
+      setRefundPolicies(refRes.policies ?? {});
       setTickets(tktRes.items || []);
       setReviews(revRes.items || []);
       const fallbackOrders = Array.from(
@@ -133,6 +139,7 @@ export function RmaWorkspace({
         ).values(),
       );
       setOrders(ordRes.items?.length ? ordRes.items : fallbackOrders);
+      setReady(true);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -167,13 +174,13 @@ export function RmaWorkspace({
       } else {
         setRfSummary(sum);
         setRfOrderId(orderId);
-        setRfSkuId(sum.items?.[0]?.sku_id || "");
+        setRfSkuId(sum.items?.find((i: any) => i.shipped_qty > 0)?.sku_id || "");
         const matchedRet = returns.find((r) => r.order_id === orderId && r.status === "received");
         setRfReturnId(matchedRet?.id || "");
         setRfAmount(String(Number(sum.remaining_refundable || 0).toFixed(2)));
         setRfReason("");
         setRfFieldErr(null);
-        setRfRequestKey(`rf-${sum.order_no}-${Date.now().toString().slice(-5)}`);
+        setRfRequestKey(`rf-${crypto.randomUUID()}`);
       }
     } catch (e) {
       if(forReturn)setErr(String(e));
@@ -247,42 +254,60 @@ export function RmaWorkspace({
     }
   }
 
+  function openEvidenceForm(refund: EvidenceTarget) {
+    refundRequest.current += 1;
+    setRfSummary(null);
+    setRfType("refund_only_exception");
+    setRfFieldErr(null);
+    setRfProof("");
+    setPolicy("");
+    setRfReason("");
+    setRefundForm(refund);
+  }
+
+  const evidenceMissing = rfType === "refund_only_exception" &&
+    (!refundPolicies[policy] || !rfProof.trim() || !rfReason.trim());
+
   async function handleSubmitRefund() {
-    if (!rfSummary || rfSubmitting) return;
+    if ((!evidenceTarget && !rfSummary) || rfSubmitting) return;
     const amt = Number(rfAmount);
-    const remaining = Number(rfSummary.remaining_refundable || 0);
-    if (!Number.isFinite(amt) || amt <= 0) {
+    const remaining = Number(rfSummary?.remaining_refundable || 0);
+    if (!evidenceTarget && (!Number.isFinite(amt) || amt <= 0)) {
       setRfFieldErr("请输入大于 0 的有效退款金额");
       return;
     }
-    if (amt > remaining + 1e-6) {
+    if (!evidenceTarget && amt > remaining + 1e-6) {
       setRfFieldErr(
         `超出可退余额 ${rfSummary.currency} ${(amt - remaining).toFixed(2)}，最多可退 ${rfSummary.currency} ${remaining.toFixed(2)}`,
       );
       return;
     }
-    if (rfType==="refund_only_exception" && (!rfReason.trim() || !rfProof.trim() || !policy)) {
+    if (evidenceMissing) {
       setRfFieldErr("请选择仅退款政策，并填写凭证和批准理由");
       return;
     }
     setRfSubmitting(true);
     setRfFieldErr(null);
     try {
-      const res = await apiFetch<any>("/api/finance-rma/refunds", {
+      const evidence = { policy_code: policy, proof: rfProof.trim(), reason: rfReason.trim() };
+      const endpoint = evidenceTarget ? `/api/finance-rma/refunds/${evidenceTarget.id}/evidence` : "/api/finance-rma/refunds";
+      const res = await apiFetch<{ refund_no: string }>(endpoint, {
         method: "POST",
-        body: JSON.stringify({
+        body: JSON.stringify(evidenceTarget ? evidence : {
           order_id: rfOrderId,
-          sku_id: rfSkuId,
+          ...(rfType === "refund_only_exception" ? { sku_id: rfSkuId } : {}),
           refund_type: rfType,
           return_id: rfType === "return_refund" ? rfReturnId || null : null,
           amount: amt,
           currency: rfSummary.currency,
-          reason: rfType==="refund_only_exception"?[policy,rfProof.trim(),rfReason.trim()].join(" · "):rfReason,
+          ...(rfType === "refund_only_exception" ? evidence : { reason: rfReason.trim() }),
           request_key: rfRequestKey.trim(),
         }),
       });
-      setRefundModalOpen(false);
-      setNotice(`退款审批单 ${res.refund_no} 已提交（在审占额已实时锁定，防止并发超额退款）`);
+      setRefundForm(null);
+      setNotice(evidenceTarget
+        ? `退款单 ${res.refund_no} 已补证，原金额不变，等待重新审批`
+        : `退款审批单 ${res.refund_no} 已提交（在审占额已实时锁定，防止并发超额退款）`);
       setTab("refunds");
       await loadAll();
     } catch (e) {
@@ -400,15 +425,17 @@ export function RmaWorkspace({
       await loadAll();
     }catch(e){setErr(e instanceof Error?e.message:String(e))}finally{setSaving(false)}
   }
+  if (!ready) return <DataState title="售后与客服中心" loading={loading} error={err} retry={loadAll}/>;
   return (
     <div className="v214 rma" aria-busy={loading} data-pane={tab}>
+      {loading && <div className="workspace-refresh" role="status">正在更新售后与客服中心…</div>}
       {(tab==="returns"||tab==="refunds")&&<div className="d-pad return-orders">
         <div className="d-head"><div><h3>订单退货 · RMA</h3><p>按包裹受理，仓库质检后由财务核准。展示最近两笔已发订单。</p></div></div>
-        <table><thead><tr><th>订单</th><th>退货进度</th><th>操作</th></tr></thead>
+        <ResponsiveTable><thead><tr><th>订单</th><th>退货进度</th><th>操作</th></tr></thead>
           <tbody>{shippedOrders.filter(o=>["partially_shipped","shipped","delivered"].includes(o.status)).slice(0,2).map(o=>
             <tr key={o.id}><td>{o.order_no}</td><td>{returns.filter(r=>r.order_id===o.id).length||"按批次核对可退数量"}</td>
               <td>{canApply&&<Button size="sm" variant="outline" onClick={()=>{setNewReturnOpen(true);void loadOrderRefundable(o.id,true)}}>申请退货</Button>}</td></tr>)}</tbody>
-        </table>
+        </ResponsiveTable>
       </div>}
       <Head title="售后与客服中心">
         <button className="bi-primary" onClick={()=>void runRmaAgent()} disabled={loadingAi}>✦ Agent 09 售后洞察</button>
@@ -419,8 +446,8 @@ export function RmaWorkspace({
                 variant="outline"
                 onClick={() => {
                   const defaultOrd = shippedOrders[0];
-                setRfType("refund_only_exception");
-                setRefundModalOpen(true);
+                  setRfType("refund_only_exception");
+                  setRefundForm("new");
                   if (defaultOrd) void loadOrderRefundable(defaultOrd.id, false);
                 else {setRfSummary(null);setRfFieldErr("暂无可申请退款的已发货订单")}
                 }}
@@ -477,7 +504,8 @@ export function RmaWorkspace({
 
       <SubTabs active={tab==="refunds"?"returns":tab} onChange={key=>{setQueue("");setTab(key)}} ariaLabel="售后与客服中心子页签"
         tabs={[{key:"tickets",label:"客服工单与邮件"},{key:"messages",label:"多语言消息中心"},{key:"returns",label:"RMA退货与仅退款"},{key:"reviews",label:"商品评论分析"},{key:"feedback",label:"Feedback管理"},{key:"templates",label:"邮件模板与统计"}]}/>
-      {(tab==="tickets"||tab==="reviews")&&<div className="vzPair" style={{marginBottom:18}}>
+      {(tab==="tickets"||tab==="reviews")&&<Overview title="退货、客诉与工单统计">
+        <div className="vzPair">
         <ChartCard title="退货与客诉原因" sub={"授权范围 · "+reasonTotal+" 条记录 · 每张单据按主因计一次"}>
           <Plot kind="bar" unit="%" labels={["记录占比"]} rows={reasons.map(([k,n],i)=>({name:REASON_LABELS[k]?.split(" (")[0].replace("买家无理由退回","改变主意")||k,v:[n*100/reasonTotal],color:[0,1,3,2,4][i%5],hint:(REASON_LABELS[k]||k)+" · "+n+" 条"}))}/>
           <details className="vzDetail"><summary>查看原因明细</summary>{reasons.map(([k,v])=><p key={k}>{REASON_LABELS[k]||k} · {v} 条</p>)}</details>
@@ -485,7 +513,8 @@ export function RmaWorkspace({
         <ChartCard title="工单与 RMA 状态" sub="授权范围 · 按当前状态计数">
           <Ring items={statusSlices} center={String(statusSlices.reduce((n,x)=>n+x.value,0))} caption="条记录"/>
         </ChartCard>
-      </div>}
+        </div>
+      </Overview>}
       {(tab==="returns"||tab==="refunds")&&<div className="d-grid mb-4">
         <button onClick={()=>setTab("returns")}><b>路径 A · 普通退货（RMA 闭环）</b>退货授权 → 仓库质检入库 → 财务审批并确认退款。零实收退货不能退款。</button>
         <button onClick={()=>setTab("refunds")}><b>路径 B · 仅退款（例外路径）</b>保留凭证与政策依据，按原单实收、已退金额和在审占额核算。</button>
@@ -524,7 +553,7 @@ export function RmaWorkspace({
             <Badge tone="sky">质检入库后方可申请普通退货退款</Badge>
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
-            <table className="w-full min-w-[820px] text-left text-xs">
+            <ResponsiveTable className="w-full min-w-[820px] text-left text-xs">
               <thead className="bg-slate-50 text-[#64748B]">
                 <tr>
                   <th className="px-4 py-2.5">退货单号</th>
@@ -585,7 +614,7 @@ export function RmaWorkspace({
                             size="sm"
                             variant="outline"
                             onClick={() => {
-                              setRefundModalOpen(true);
+                              setRefundForm("new");
                               setRfType("return_refund");
                               void loadOrderRefundable(r.order_id, false).then(() => setRfReturnId(r.id));
                             }}
@@ -598,7 +627,7 @@ export function RmaWorkspace({
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ResponsiveTable>
           </CardContent>
         </Card>
       )}
@@ -610,7 +639,7 @@ export function RmaWorkspace({
             <Badge tone="indigo">单次幂等写入资金流水</Badge>
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
-            <table className="w-full min-w-[780px] text-left text-xs">
+            <ResponsiveTable className="w-full min-w-[780px] text-left text-xs">
               <thead className="bg-slate-50 text-[#64748B]">
                 <tr>
                   <th className="px-4 py-2.5">退款单号 / 类型</th>
@@ -626,15 +655,22 @@ export function RmaWorkspace({
                   <tr key={rf.id} className="hover:bg-slate-50/70">
                     <td className="px-4 py-3">
                       <CopyCode text={rf.refund_no} />
-                      <div className="mt-0.5 text-[11px] text-[#64748B]">{rf.refund_type}</div>
+                      <div className="mt-0.5 text-[11px] text-[#64748B]">{rf.refund_type === "cancel_refund" ? "未发货整单取消退款" : rf.refund_type}</div>
                     </td>
                     <td className="px-4 py-3 font-mono">
-                      {rf.order_id} · <span className="font-semibold text-indigo-700">{rf.sku_code}</span>
+                      {rf.order_id} · <span className="font-semibold text-indigo-700">{rf.refund_type === "cancel_refund" ? "整单" : rf.sku_code}</span>
                     </td>
                     <td className="px-4 py-3 text-right font-bold text-rose-600 tabular-nums">
                       {fmtMoney(rf.amount, rf.currency)}
                     </td>
-                    <td className="px-4 py-3 text-[#64748B]">{rf.reason || "退货质检后退款"}</td>
+                    <td className="max-w-xs break-words px-4 py-3 text-[#64748B]">
+                      {rf.policy_code && <div className="font-semibold text-slate-800">{rf.policy_code} · {refundPolicies[rf.policy_code]}</div>}
+                      {rf.proof && <div>凭证 · {rf.proof}</div>}
+                      {rf.refund_type === "cancel_refund" && ["requested","approved"].includes(rf.status) && <div className="font-medium text-amber-800">已暂停发货，确认退款后取消订单</div>}
+                      {rf.reason || (rf.refund_type === "return_refund" ? "退货质检后退款" : "未填写理由")}
+                      {rf.evidence_complete === false && ["requested", "approved"].includes(rf.status) &&
+                        <div className="mt-1 font-medium text-amber-800">政策或凭证不完整，暂停退款</div>}
+                    </td>
                     <td className="px-4 py-3">
                       <Badge
                         tone={
@@ -652,9 +688,12 @@ export function RmaWorkspace({
                     </td>
                     <td className="px-4 py-3 text-right">
                       <div className="inline-flex items-center gap-1.5">
+                        {rf.can_supplement_evidence === true && (
+                          <Button size="sm" onClick={() => openEvidenceForm(rf)}>补充凭证</Button>
+                        )}
                         {rf.status === "requested" && canDecideRefund && (
                           <>
-                            <Button size="sm" onClick={() => void handleRefundDecision(rf.id, true)}>
+                            <Button size="sm" disabled={rf.evidence_complete === false} onClick={() => void handleRefundDecision(rf.id, true)}>
                               <ShieldCheck className="h-3.5 w-3.5" />
                               批准
                             </Button>
@@ -664,7 +703,7 @@ export function RmaWorkspace({
                           </>
                         )}
                         {rf.status === "approved" && canRefund && (
-                          <Button size="sm" onClick={() => void handleConfirmRefund(rf.id)}>
+                          <Button size="sm" disabled={rf.evidence_complete === false} onClick={() => void handleConfirmRefund(rf.id)}>
                             确认模拟退款
                           </Button>
                         )}
@@ -673,7 +712,7 @@ export function RmaWorkspace({
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ResponsiveTable>
           </CardContent>
         </Card>
       )}
@@ -682,8 +721,8 @@ export function RmaWorkspace({
       {tab==="feedback"&&<>
         <div className="d-note">独立口径声明　卖家店铺 Feedback 与商品评论分别记录。此处仅统计明确标识为店铺反馈的工单。</div>
         <div className="d-chips mt-4">{["","open","evidence_pending","resolved"].map(x=><button key={x} aria-pressed={queue===x} onClick={()=>setQueue(x)}>{names[x]||"全部分类"} ({feedback.filter(f=>!x||f.status===x).length})</button>)}</div>
-        <Card><CardHeader>卖家店铺 Feedback</CardHeader><table><thead><tr><th>反馈编号</th><th>授权店铺</th><th>反馈内容</th><th>处理状态</th><th>操作</th></tr></thead>
-          <tbody>{ticketsShown.map(t=><tr key={t.id}><td>{t.ticket_no}</td><td>{t.store_id}</td><td>{t.subject}</td><td>{names[t.status]||t.status}</td><td><button className="v-link" onClick={()=>select(t.id)}>查看反馈</button></td></tr>)}</tbody></table>
+        <Card><CardHeader>卖家店铺 Feedback</CardHeader><ResponsiveTable><thead><tr><th>反馈编号</th><th>授权店铺</th><th>反馈内容</th><th>处理状态</th><th>操作</th></tr></thead>
+          <tbody>{ticketsShown.map(t=><tr key={t.id}><td>{t.ticket_no}</td><td>{t.store_id}</td><td>{t.subject}</td><td>{names[t.status]||t.status}</td><td><button className="v-link" onClick={()=>select(t.id)}>查看反馈</button></td></tr>)}</tbody></ResponsiveTable>
           {!ticketsShown.length&&<p className="d-note mt-3">当前分类暂无店铺反馈。</p>}</Card>
       </>}
       {(["tickets","messages"].includes(tab)||tab==="feedback"&&!!active)&&<div className={tab==="tickets"?"grid gap-3 lg:grid-cols-[232px_minmax(0,1fr)]":"grid gap-3 lg:grid-cols-[320px_minmax(0,1fr)]"}>
@@ -750,7 +789,7 @@ export function RmaWorkspace({
         <div className="d-grid mt-4">{[["工单总量（会话去重）",tickets.length],["待处理",openTicketsCount],["待取证",tickets.filter(t=>t.status==="evidence_pending").length],["已办结",tickets.length-openTicketsCount]].map(([k,v])=><div key={k}>{k}<strong>{v}</strong></div>)}</div>
         <div className="grid gap-3 md:grid-cols-2 mb-4">
         <Card><CardHeader>积压问题类型分布</CardHeader>{statusSlices.map(r=><p key={r.label}>{r.label}　{r.value}</p>)}</Card>
-        <Card><CardHeader>会话防重核验明细</CardHeader><table><thead><tr><th>工单号</th><th>授权店铺</th><th>状态</th></tr></thead><tbody>{tickets.map(t=><tr key={t.id}><td>{t.ticket_no}</td><td>{t.store_id}</td><td>{names[t.status]||t.status}</td></tr>)}</tbody></table></Card></div><Card>
+        <Card><CardHeader>会话防重核验明细</CardHeader><ResponsiveTable><thead><tr><th>工单号</th><th>授权店铺</th><th>状态</th></tr></thead><tbody>{tickets.map(t=><tr key={t.id}><td>{t.ticket_no}</td><td>{t.store_id}</td><td>{names[t.status]||t.status}</td></tr>)}</tbody></ResponsiveTable></Card></div><Card>
         <CardHeader>邮件模板与统计 · 已办结 {tickets.length-openTicketsCount} / {tickets.length}</CardHeader>
         {Object.entries(templates).map(([lang,lines])=><div key={lang} className="border-t border-slate-200 py-3"><b>{lang}</b>
           {lines.map(t=><p className="my-2" key={t}>{t}　<button className="v-link" onClick={()=>{setDraft(t);setLanguage(lang);setTab("messages")}}>使用模板</button></p>)}
@@ -780,14 +819,22 @@ export function RmaWorkspace({
       )}
 
       {/* DESIGN.md Specification Refund Application Modal */}
-      {refundModalOpen && (
+      {refundForm && (
         <AccessibleModal
-          title={rfType==="refund_only_exception"?"申请仅退款（例外路径 · 独立于普通退货）":"普通退货退款 · 关联已收货 RMA"}
-          onClose={() => setRefundModalOpen(false)} size="refund"
-          footer={<><Button variant="outline" onClick={()=>setRefundModalOpen(false)}>取消</Button>
-            <Button disabled={!rfSummary||rfSubmitting||overDiff>1e-6} onClick={()=>void handleSubmitRefund()}>
-              {rfSubmitting?"提交中…":rfType==="refund_only_exception"?"提交仅退款例外审批":"提交退货退款审批"}</Button></>}>
+          title={evidenceTarget ? "补充仅退款凭证" : rfType==="refund_only_exception"?"申请仅退款（例外路径 · 独立于普通退货）":"普通退货退款 · 关联已收货 RMA"}
+          onClose={() => { if (!rfSubmitting) setRefundForm(null); }} size="refund"
+          footer={<><Button variant="outline" disabled={rfSubmitting} onClick={()=>setRefundForm(null)}>取消</Button>
+            <Button disabled={rfSubmitting || evidenceMissing || (!evidenceTarget && (!rfSummary || overDiff > 1e-6 || (rfType === "return_refund" ? !rfReturnId : !rfSkuId)))}
+              onClick={()=>void handleSubmitRefund()}>
+              {rfSubmitting ? "提交中…" : evidenceTarget ? "补证并重新送审" : rfType==="refund_only_exception"?"提交仅退款例外审批":"提交退货退款审批"}</Button></>}>
           <div className="d-refund">
+            {evidenceTarget ? (
+              <div className="d-note break-words">
+                <b>{evidenceTarget.refund_no} · {fmtMoney(evidenceTarget.amount, evidenceTarget.currency)}</b>
+                {evidenceTarget.reason && <p>原始记录　{evidenceTarget.reason}</p>}
+                <p>保留原单金额和在审占额。补证后须重新审批，原审批结果失效。</p>
+              </div>
+            ) : <>
             <div className="d-note"><b>路径声明　</b>{rfType==="refund_only_exception"?"本入口仅受理仅退款例外，不会放开普通零实收退货的拦截规则。提交后须经财务或管理员批准，方可确认模拟退款。":"普通退货退款必须关联已质检入库的退货单。"}实时核算剩余可退额度。</div>
             <label><span>退款类型（强制锁定）</span><input disabled value={rfType==="refund_only_exception"?"仅退款 · 例外路径（不退回实物）":"普通退货退款"}/></label>
             <label><span>关联已发订单（仅限已发货授权订单）</span>
@@ -804,17 +851,26 @@ export function RmaWorkspace({
               </select>
             </label>
 
+            {rfType === "refund_only_exception" && rfSummary && (
+              <label><span>退款商品</span>
+                <select value={rfSkuId} onChange={e => setRfSkuId(e.target.value)}>
+                  {rfSummary.items.filter((i: any) => i.shipped_qty > 0).map((i: any) =>
+                    <option key={i.order_item_id} value={i.sku_id}>{i.sku_code} · 已发 {i.shipped_qty} 件</option>)}
+                </select>
+              </label>)}
             {rfSummary && (
               <div className="d-balance"><div><b>{shippedOrders.find(o=>o.id===rfOrderId)?.store_code} · 剩余可退</b><strong>{fmtMoney(rfSummary.remaining_refundable,rfSummary.currency)}</strong></div>
                 <div><span>原收 {fmtMoney(rfSummary.paid_amount,rfSummary.currency)}</span><span>已退 {fmtMoney(rfSummary.refunded_amount,rfSummary.currency)}</span><span>在审占额 {fmtMoney(rfSummary.pending_hold_amount,rfSummary.currency)}</span></div>
               </div>)}
+            </>}
             {rfType==="refund_only_exception"&&<label><span>公司仅退款政策条款（必选）</span>
-              <select value={policy} onChange={e=>setPolicy(e.target.value)}>
-                <option value="">请选择适用的政策条款</option>
-                <option>POL-RO-01 · 低货值破损免退回例外（单件 ≤ $25 且附破损实拍凭证）</option>
-                <option>POL-RO-02 · 物流签收丢件核实例外（承运商书面确认丢件或超期未妥投）</option>
-                <option>POL-RO-03 · 管理员/财务特批客诉止损例外（需附工单凭证与审批理由）</option>
-              </select></label>}
+              <select required value={policy} onChange={e=>setPolicy(e.target.value)}>
+                <option value="">{Object.keys(refundPolicies).length ? "请选择适用的政策条款" : "未加载到退款政策，请刷新"}</option>
+                {Object.entries(refundPolicies).map(([code, label]) =>
+                  <option key={code} value={code}>{code} · {label}</option>)}
+              </select>
+              {refundPolicies[policy] && <small className="mt-1 block text-slate-600 sm:hidden">{refundPolicies[policy]}</small>}
+            </label>}
             {rfType === "return_refund" && (
               <label className="block space-y-1">
                 <span className="font-semibold text-slate-700">关联已质检入库退货单 *</span>
@@ -836,7 +892,7 @@ export function RmaWorkspace({
             )}
 
             <div className="d-fields">
-              <label className="space-y-1">
+              {!evidenceTarget && <label className="space-y-1">
                 <span className="font-semibold text-slate-700">
                   {rfType==="refund_only_exception"?"仅退款金额（已扣除普通退款、仅退款及在审占额）":"申请退款金额"}
                 </span>
@@ -850,8 +906,8 @@ export function RmaWorkspace({
                   }}
                   className={erpInputClass}
                 />
-              </label>
-              {rfType==="refund_only_exception"&&<label><span>凭证编号 / 附件（必填）</span><input value={rfProof} maxLength={120} onChange={e=>setRfProof(e.target.value)}/></label>}
+              </label>}
+              {rfType==="refund_only_exception"&&<label className={evidenceTarget ? "col-span-full" : ""}><span>凭证编号 / 附件引用（必填）</span><input value={rfProof} maxLength={120} onChange={e=>setRfProof(e.target.value)}/></label>}
             </div>
 
             {overDiff > 1e-6 && rfSummary && (

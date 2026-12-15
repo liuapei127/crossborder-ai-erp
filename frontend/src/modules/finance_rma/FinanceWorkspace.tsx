@@ -1,5 +1,6 @@
+import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { useWorkspace } from "@/components/ui/WorkspaceContext";
-import { Head, ChartCard, Metrics, Plot, Ring, Switch, Delta } from "@/components/ui/Workspace";
+import { DataState, Head, ChartCard, Metrics, Plot, Ring, Switch, Delta } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
 import {
   CheckCircle2,
@@ -59,7 +60,8 @@ export function FinanceWorkspace({
 
   const [aiResult, setAiResult] = useState<AIScenarioResponse | null>(null);
   const [loadingAi, setLoadingAi] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -115,6 +117,7 @@ export function FinanceWorkspace({
         ).values(),
       );
       setOrders(ordRes.items?.length ? ordRes.items : fallbackOrders);
+      setReady(true);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -291,8 +294,10 @@ export function FinanceWorkspace({
   const inflow=cash?.revenue??0,outflow=(cash?.refund??0)+(cash?.payments??0);
   const ranked=focus?[focus.revenue_delta,-focus.ad_spend_delta,-focus.refund_delta,focus.profit_delta]:[];
   const bridge=["收入变化","广告变化","退款变化","净变动"];
+  if (!ready) return <DataState title="财务中心" loading={loading} error={err} retry={loadAll}/>;
   return (
     <div className="v214 finance" data-pane={tab}>
+      {loading && <div className="workspace-refresh" role="status">正在更新财务中心…</div>}
       <Head title="财务中心" sub={tab==="profit"?"按站点原币核算 · 近 7 天快照与本轮资金流水分列":"多币种利润核算、平台结算对账、应收应付请款、资金流水、成本分摊与未来汇率锁定 · 本地演示 · "+(profile?.display_name||"")} info={<>
               <p>1. 贡献利润 = 销售净收入 - COGS - 平台费用 - 广告费用 - 退款（严禁等同于最终净利润）。</p>
               <p>2. 未计入项：头程物流费、FBA 长期仓储费、公司人工管理费、税费与汇兑损益。</p>
@@ -395,7 +400,7 @@ export function FinanceWorkspace({
               <span className="text-xs text-[#64748B]">{profit.notice}</span>
             </CardHeader>
             <CardContent className="overflow-x-auto p-0">
-              <table className="w-full min-w-[780px] text-left text-xs">
+              <ResponsiveTable className="w-full min-w-[780px] text-left text-xs">
                 <thead className="bg-slate-50 text-[#64748B]">
                   <tr>
                     <th className="px-4 py-2.5">SKU</th>
@@ -433,7 +438,7 @@ export function FinanceWorkspace({
                     </tr>
                   ))}
                 </tbody>
-              </table>
+              </ResponsiveTable>
             </CardContent>
           </Card>
         </div>
@@ -452,7 +457,7 @@ export function FinanceWorkspace({
             <span className="text-xs text-[#64748B]">{orderProfits.notice}</span>
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
-            <table className="w-full min-w-[760px] text-left text-xs">
+            <ResponsiveTable className="w-full min-w-[760px] text-left text-xs">
               <thead className="bg-slate-50 text-[#64748B]">
                 <tr>
                   <th className="px-4 py-2.5">订单号</th>
@@ -491,7 +496,7 @@ export function FinanceWorkspace({
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ResponsiveTable>
           </CardContent>
         </Card></>
       )}
@@ -503,7 +508,7 @@ export function FinanceWorkspace({
             <Badge tone="indigo">{canBook ? "可确认对账核销" : "管理层只读督办视图"}</Badge>
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
-            <table className="w-full min-w-[780px] text-left text-xs">
+            <ResponsiveTable className="w-full min-w-[780px] text-left text-xs">
               <thead className="bg-slate-50 text-[#64748B]">
                 <tr>
                   <th className="px-4 py-2.5">结算批次号 / 类型</th>
@@ -547,14 +552,14 @@ export function FinanceWorkspace({
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ResponsiveTable>
           </CardContent>
         </Card>
       )}
 
       {tab==="payments"&&<>
         <div className="d-chips">{["应收管理（平台回款）","应付管理（采购与争议挂起）","请款池（审批与实际付款分离）"].map((t,i)=><button key={t} aria-pressed={i===payPane} onClick={()=>setPayPane(i)}>{t} · {i===0?settlements.length:i===1?pendingPayCount:payments.length}</button>)}</div>
-        {payPane===0?<Card><CardHeader>应收管理 · 平台回款</CardHeader><table><thead><tr><th>批次</th><th>系统应收</th><th>实结</th><th>差异</th><th>操作</th></tr></thead><tbody>{settlements.map(s=><tr key={s.id}><td>{s.batch_no}</td><td>{fmtMoney(s.expected_amount,s.currency)}</td><td>{fmtMoney(s.settled_amount,s.currency)}</td><td>{fmtMoney(s.diff_amount,s.currency)}</td><td><button className="v-link" onClick={()=>setTab("settlements")}>平台对账</button></td></tr>)}</tbody></table></Card>:
+        {payPane===0?<Card><CardHeader>应收管理 · 平台回款</CardHeader><ResponsiveTable><thead><tr><th>批次</th><th>系统应收</th><th>实结</th><th>差异</th><th>操作</th></tr></thead><tbody>{settlements.map(s=><tr key={s.id}><td>{s.batch_no}</td><td>{fmtMoney(s.expected_amount,s.currency)}</td><td>{fmtMoney(s.settled_amount,s.currency)}</td><td>{fmtMoney(s.diff_amount,s.currency)}</td><td><button className="v-link" onClick={()=>setTab("settlements")}>平台对账</button></td></tr>)}</tbody></ResponsiveTable></Card>:
         <div className="d-note">应付独立核算　请款分币种列示，老板终审与财务实际付款分离。审批完成后，财务核对银行水单再入账。</div>}
       </>}
       {tab === "payments" && payPane!==0 && (
@@ -574,7 +579,7 @@ export function FinanceWorkspace({
             )}
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
-            <table className="w-full min-w-[780px] text-left text-xs">
+            <ResponsiveTable className="w-full min-w-[780px] text-left text-xs">
               <thead className="bg-slate-50 text-[#64748B]">
                 <tr>
                   <th className="px-4 py-2.5">请款单号 / 关联 PO</th>
@@ -647,7 +652,7 @@ export function FinanceWorkspace({
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ResponsiveTable>
           </CardContent>
         </Card>
       )}
@@ -688,7 +693,7 @@ export function FinanceWorkspace({
               <span className="text-sm font-semibold text-[#171826]">最近资金与财务过账流水</span>
             </CardHeader>
             <CardContent className="overflow-x-auto p-0">
-              <table className="w-full text-left text-xs">
+              <ResponsiveTable className="w-full text-left text-xs">
                 <thead className="bg-slate-50 text-[#64748B]">
                   <tr>
                     <th className="px-4 py-2.5">日期</th>
@@ -715,7 +720,7 @@ export function FinanceWorkspace({
                     </tr>
                   ))}
                 </tbody>
-              </table>
+              </ResponsiveTable>
             </CardContent>
           </Card>
         </div>
@@ -725,7 +730,7 @@ export function FinanceWorkspace({
         <div className="d-chips">{["成本中心分摊与规则版本","商业发票（模拟）"].map((t,i)=><button key={t} aria-pressed={invoicePane===i} onClick={()=>setInvoicePane(i)}>{t} · {i?invoices.items.length:sites.length}</button>)}</div>
         <div className="d-note">分摊守恒与版本隔离　以交易原币核对当前成本构成，后续汇率版本仅影响未来单据。演示发票不用于真实申报。</div>
         {invoicePane===0&&<Card><div className="d-head"><div><h3>待分摊与已分摊成本</h3><p>按账本汇总广告费及平台费，未将广告费重复计入单笔订单。</p></div></div>
-          <table><thead><tr><th>币种</th><th>广告费</th><th>平台费</th><th>合计</th></tr></thead><tbody>{Object.entries(ledger?.totals_by_currency||{}).map(([c,t]:[string,any])=><tr key={c}><td>{c}</td><td>{fmtMoney(t.ad_spend,c)}</td><td>{fmtMoney(t.platform_fee,c)}</td><td>{fmtMoney(t.ad_spend+t.platform_fee,c)}</td></tr>)}</tbody></table></Card>}
+          <ResponsiveTable><thead><tr><th>币种</th><th>广告费</th><th>平台费</th><th>合计</th></tr></thead><tbody>{Object.entries(ledger?.totals_by_currency||{}).map(([c,t]:[string,any])=><tr key={c}><td>{c}</td><td>{fmtMoney(t.ad_spend,c)}</td><td>{fmtMoney(t.platform_fee,c)}</td><td>{fmtMoney(t.ad_spend+t.platform_fee,c)}</td></tr>)}</tbody></ResponsiveTable></Card>}
       </>}
       {tab === "invoices" && invoicePane===1 && (
         <Card>
@@ -748,7 +753,7 @@ export function FinanceWorkspace({
             )}
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
-            <table className="w-full text-left text-xs">
+            <ResponsiveTable className="w-full text-left text-xs">
               <thead className="bg-slate-50 text-[#64748B]">
                 <tr>
                   <th className="px-4 py-2.5">发票编号</th>
@@ -792,7 +797,7 @@ export function FinanceWorkspace({
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ResponsiveTable>
           </CardContent>
         </Card>
       )}
@@ -813,7 +818,7 @@ export function FinanceWorkspace({
             )}
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
-            <table className="w-full text-left text-xs">
+            <ResponsiveTable className="w-full text-left text-xs">
               <thead className="bg-slate-50 text-[#64748B]">
                 <tr>
                   <th className="px-4 py-2.5">汇率版本号</th>
@@ -840,7 +845,7 @@ export function FinanceWorkspace({
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ResponsiveTable>
           </CardContent>
         </Card>
       )}

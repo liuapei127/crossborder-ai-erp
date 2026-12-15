@@ -8,7 +8,7 @@ from decimal import Decimal
 import json
 import re
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -18,7 +18,7 @@ from app.models.entities import (
     SKU, SalesOrder, SalesOrderItem, Store,
 )
 
-SOLD = ("paid", "partially_shipped", "shipped")
+SOLD = ("paid", "partially_shipped", "shipped", "delivered")
 DEMO_END = date(2026, 12, 10)
 WEEK = timedelta(days=7)
 
@@ -32,6 +32,21 @@ def store_ids(db: Session, user: UserContext, store_id=None):
 
 def frozen(order):
     return order.review_status == "frozen" or order.status == "frozen"
+
+
+def review_state(order: SalesOrder) -> str:
+    """冻结优先展示，解冻后仍能识别原来的待核实订单。仅明确审核通过才放行。"""
+    if frozen(order):
+        return "frozen"
+    return "reviewed" if order.review_status == "reviewed" else "pending_verify"
+
+
+# 与 review_state 同口径，在分页前筛选，也供销售异常诊断使用。
+REVIEW_STATE = case(
+    (or_(SalesOrder.status == "frozen", SalesOrder.review_status == "frozen"), "frozen"),
+    (SalesOrder.review_status == "reviewed", "reviewed"),
+    else_="pending_verify",
+)
 
 
 def pending_line(order):

@@ -1,0 +1,106 @@
+.v214.sales .order-list { padding:14px 16px 9px; overflow:visible }
+.order-filters, .order-query, .order-queues, .order-scope, .order-pages, .order-pages>div, .order-actions {
+  display:flex; align-items:center; gap:7px; flex-wrap:wrap; min-width:0;
+}
+.order-query { flex:1 1 300px; flex-wrap:nowrap }
+.order-query input { min-width:0; flex:1 }
+.v214.sales .order-filters select { flex:0 1 auto; width:auto; min-width:120px; max-width:200px }
+.v214.sales .order-list button, .v214.sales .order-table [data-badge] { white-space:nowrap; flex-shrink:0 }
+.v214.sales .order-list button[aria-label="刷新订单"] { padding-inline:9px }
+.v214.sales .order-filters>button { padding-inline:10px }
+.v214.sales .ops-overview { margin:10px 0 4px }
+.v214.sales .order-queues { gap:4px; padding:6px 0 10px }
+.order-queues button { padding:7px 11px; display:flex; gap:7px; align-items:center; border-radius:7px; font-size:13px; font-weight:500; color:#4a5b76 }
+.order-queues button:not([aria-pressed=true]):hover { background:#f1f4fb }
+.order-queues [aria-pressed=true] { background:#ebedff; color:#403ab9; font-weight:650 }
+.order-queues b { font-weight:650; font-size:14px }
+.order-scope { padding-block:6px; gap:8px 16px; color:#465585; font-size:13px; overflow-wrap:anywhere }
+.order-scope strong { font-weight:600 }
+.order-scope .v-link { text-decoration:underline; text-underline-offset:3px }
+.trend-scope { font-weight:550; font-size:13px; color:#405072 }
+.orders-scroll {
+  border:1px solid #e0e6f2; border-radius:9px; overflow:auto; scrollbar-width:thin;
+  max-height:max(225px,calc(100dvh - 378px)); scroll-margin-top:116px; scroll-padding-top:44px;
+}
+.orders-scroll:focus-visible { outline:2px solid #625cdd; outline-offset:2px }
+.v214.sales .order-table { border:0; border-radius:0; overflow:visible; min-width:840px; text-align:left; font-size:13px }
+.v214.sales .order-table th { position:sticky; top:0; z-index:3; background:#f0f4fb; box-shadow:0 1px #dce3f1 }
+.v214.sales .order-table :is(th,td) { padding:9px 10px }
+.v214.sales .order-table tr { background:#fff; scroll-margin-top:42px }
+.v214.sales .order-table tr[data-hit=true] td { background:#eff1ff }
+.v214.sales .order-table tr[data-hit=true] td:first-child { box-shadow:inset 3px 0 #5553d5 }
+.v214.sales .order-table :is(th,td):first-child { position:sticky; left:0; z-index:2; border-right:1px solid #e2e8f3; width:17% }
+.v214.sales .order-table th:first-child { z-index:4 }
+.v214.sales .order-id { background:inherit; white-space:nowrap }
+.order-id .order-details { display:none }
+.order-id button:first-child { font-size:13px; font-weight:650 }
+.order-id button:first-child>span { font-size:inherit }
+.order-platform { font-size:12px; color:#536682; margin-top:3px; font-variant-numeric:tabular-nums }
+.order-shop, .order-money, .order-lines { white-space:nowrap }
+.order-lines strong { color:#4541b7; font-weight:600 }
+.order-money { font-weight:650; color:#213251 }
+.order-risk { width:15%; min-width:100px }
+.order-actions { justify-content:flex-end; gap:5px }
+.order-more summary { font-size:12px; color:#43517a; cursor:pointer; padding:6px 3px; white-space:nowrap }
+.order-more:not([open])>div { display:none }
+.order-more>div { display:grid; gap:5px; margin-top:2px }
+.order-pages { color:#536580; justify-content:space-between; font-size:12px; margin-top:8px; min-height:26px }
+.order-pages>div { flex-wrap:nowrap }
+.v214.sales .order-pages select { min-height:32px; padding:3px 7px }
+.v214.sales .order-pages button { padding:4px 9px; min-height:32px }
+@media(max-width:1240px) {
+  .v214.sales .order-filters>select { max-width:170px; min-width:105px; padding-inline:6px }
+  .order-query { flex-basis:265px }
+  .v214.sales .order-table :is(th,td) { padding:8px 7px }
+}
+@media(max-width:1100px) {
+  .v214.sales .order-list { padding:10px 11px }
+  .order-query { flex-basis:100% }
+  .v214.sales .order-filters select { flex:1; max-width:none }
+  .v214.sales .order-table { font-size:12px; min-width:746px }
+  .v214.sales .order-table :is(th,td) { padding-inline:6px }
+  .order-actions { flex-direction:column; align-items:flex-end }
+  .order-more summary { padding-block:2px }
+}
+@media(max-width:760px) {
+  .v214.sales .order-filters select { flex:1 1 38%; font-size:12px; min-width:0; width:0 }
+  .v214.sales .order-filters>button { flex:1 1 38% }
+  .v214.sales .order-queues {
+    display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:3px;
+    position:sticky; top:var(--ae-bar-height, 96px); background:#fff; z-index:3;
+    border-bottom:1px solid #e0e5f4; margin-bottom:8px; padding-block:4px;
+  }
+  .v214.sales .order-table tbody tr { scroll-margin-top:calc(var(--ae-bar-height, 96px) + 95px) }
+  .v214.sales .order-table tbody tr button { scroll-margin-top:calc(var(--ae-bar-height, 96px) + 95px) }
+  .order-queues button { justify-content:center; font-size:12px; padding:8px 2px; gap:5px }
+  .order-queues b { font-size:13px }
+  .v214.sales .order-table { min-width:0; display:block; width:100%; background:none }
+  .orders-scroll { max-height:none; overflow:visible; border:0 }
+  .order-table thead { position:absolute; width:1px; height:1px; clip-path:inset(50%); overflow:hidden }
+  .order-table tbody { display:grid; gap:9px }
+  .v214.sales .order-table tbody tr {
+    display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:8px 6px;
+    padding:12px; border-radius:10px; border:1px solid #dce4f2; background:#fbfcff;
+  }
+  .v214.sales .order-table tbody tr[data-hit=true] { background:#eff1ff; border-color:#9598ec }
+  .v214.sales .order-table tbody tr td, .v214.sales .order-table tbody tr td:first-child {
+    position:static; width:auto; padding:0; min-width:0; border:0; box-shadow:none; background:none;
+    white-space:normal; text-align:left; font-size:13px;
+  }
+  .v214.sales .order-table tbody tr[data-hit=true] td:first-child { box-shadow:none }
+  .order-id { grid-area:1/1/2/2 }
+  .order-status { grid-area:1/2/2/3 }
+  .order-risk { grid-area:2/1/3/-1; display:flex; align-items:baseline; gap:7px }
+  .order-risk [data-badge] { flex-shrink:0 }
+  .order-id .order-details { display:block; padding-block:5px; min-height:32px; font-weight:600 }
+  .order-shop, .order-lines, .order-money, .order-tools { grid-column:1/-1 }
+  .order-table tr[data-expanded=false] :is(.order-shop,.order-lines,.order-money,.order-platform) { display:none }
+  .order-table .order-tools:has(.order-actions:empty) { display:none }
+  .order-shop, .order-lines>div { display:flex; align-items:baseline; gap:6px; flex-wrap:wrap }
+  .order-money::before { content:"订单总额"; margin-right:10px; color:#536682; font-weight:400 }
+  .order-actions { justify-content:flex-start; flex-direction:row; align-items:center; gap:10px }
+  .v214.sales .order-actions button { min-height:36px; padding-inline:12px }
+  .order-more summary { padding:8px }
+  .order-pages, .order-pages>div { justify-content:center }
+  .order-pages { gap:6px }
+}

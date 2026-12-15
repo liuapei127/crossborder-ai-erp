@@ -36,8 +36,8 @@ def get_sku_sales_metrics(db: Session, user: UserContext, sku_code: str | None =
     sales = (select(SalesOrder.store_id, SKU.sku_code, SalesOrder.order_date, SalesOrderItem.ordered_qty)
              .join(SalesOrderItem, SalesOrderItem.order_id == SalesOrder.id).join(SKU, SKU.id == SalesOrderItem.sku_id)
              .where(scope, SalesOrder.order_date.between(previous, end), SalesOrder.status.in_(svc.SOLD)))
-    exceptions = select(SalesOrder).where(scope, or_(SalesOrder.status.in_(("mapping_exception", "frozen")),
-                                                     SalesOrder.review_status.in_(("frozen", "pending_verify"))))
+    exceptions = select(SalesOrder).where(
+        scope, or_(SalesOrder.status == "mapping_exception", svc.REVIEW_STATE != "reviewed"))
     if sku_code:
         sales = sales.where(SKU.sku_code == sku_code)
         sku_ids = select(SKU.id).where(SKU.sku_code == sku_code)
@@ -48,7 +48,7 @@ def get_sku_sales_metrics(db: Session, user: UserContext, sku_code: str | None =
     items = [dict(store_id=sid, sku_code=code, recent_7d_qty=recent, prev_7d_qty=prev,
                   daily_avg_7d=svc.ratio(recent, 7), change_pct=svc.ratio(recent - prev, prev, 100))
              for (sid, code), (recent, prev) in sorted(agg.items())]
-    anomalies = [dict(store_id=o.store_id, order_no=o.order_no, status=o.status, review_status=o.review_status,
+    anomalies = [dict(store_id=o.store_id, order_no=o.order_no, status=o.status, review_status=svc.review_state(o),
                       msku_raw=svc.pending_line(o)[0], reason=o.frozen_reason) for o in db.scalars(exceptions)]
     return dict(date_range=f"{start} ~ {end}", items=items, anomalies=anomalies)
 
@@ -111,7 +111,7 @@ def run_agent_04(db: Session, user: UserContext, params: dict) -> AIScenarioResp
     return AIScenarioResponse(
         scenario="sales_anomaly", agent_id="Agent 04", owner="sales_ads", summary=summary, findings=findings,
         recommendations=[RecommendationItem(action="核实订单并补齐缺失的 MSKU 映射", priority="P1",
-                                            rationale="冻结或未配对订单不可发货")] if anomalies else [],
+                                            rationale="待核实、冻结或未配对的订单不可发货")] if anomalies else [],
         evidence=evidence, data_as_of=metrics["date_range"], confidence=0.84,
         limitations=["销量只计已付款、部分发货及已发货订单，异常清单包含全部待处理单据"],
         graph_trace=[GraphStepTrace(node="get_sku_sales_metrics", summary="核对销量和订单状态"),

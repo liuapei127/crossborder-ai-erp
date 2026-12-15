@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -19,11 +19,12 @@ from app.core.audit import write_audit_log
 from app.core.database import get_db
 from app.core.security import UserContext, get_current_user
 from app.domains.inventory.service import post_outbound
+from app.domains.finance_rma.service import record_cash_entry
 from app.domains.sales_ads import service as svc
 from app.domains.system.router import create_handoff_todo
 from app.models.entities import (
     AIActionDraft, AdAutomationRule, AdCampaign, AdCreativeAsset, AdDaypartingPolicy,
-    AdKeywordFact, HandoffTodo, Listing, OffsiteAdRecord, SKU, SalesOrder,
+    AdKeywordFact, AuditLog, HandoffTodo, Listing, OffsiteAdRecord, OrderRiskRule, SKU, SalesOrder,
     SalesOrderItem, SettlementBatch, Shipment, Store, utcnow,
 )
 
@@ -74,8 +75,8 @@ def get_store(db, user, store_id):
     return store
 
 
-def scoped_row(db, user, model, key):
-    obj = db.get(model, key)
+def scoped_row(db, user, model, key, *, for_update=False):
+    obj = db.get(model, key, with_for_update=for_update)
     if not obj:
         raise HTTPException(404, "记录不存在")
     user.require_store_access(obj.store_id)
@@ -97,6 +98,18 @@ class OrderImport(Input):
     qty: Qty
     unit_price: Money
     paid: bool = True
+    fulfillment_channel: Literal["fba", "fbm"] = "fba"
+    order_type: Literal["normal", "gift", "replacement"] = "normal"
+    reason: str = Field(default="", max_length=255)
+
+    @model_validator(mode="after")
+    def check_price(self):
+        if self.order_type == "normal":
+            if self.unit_price <= 0:
+                raise ValueError("普通订单单价必须大于零")
+        elif self.unit_price != 0 or not self.reason:
+            raise ValueError("赠品和补发单须为零价且注明原因")
+        return self
 
 
 class Pair(Input):
@@ -118,7 +131,26 @@ class ShipOrderRequest(Input):
     request_key: str = Field(min_length=4, max_length=80)
 
 
-def order_dict(db, o, sku_codes=None, store_codes=None):
+def special_orders(db, ids):
+    # A dedicated immutable registration event retains the type and original justification.
+    rows = db.execute(select(AuditLog.resource_id, AuditLog.action, AuditLog.detail).where(
+        AuditLog.resource_type == SalesOrder.__tablename__, AuditLog.resource_id.in_(ids),
+        AuditLog.action.in_(("sales.gift", "sales.replacement"))))
+    return {order_id: (action.split(".")[1], reason) for order_id, action, reason in rows}
+
+
+def validate_order_price(db, order, price):
+    if order.id in special_orders(db, [order.id]):
+        if price != 0:
+            raise HTTPException(400, "赠品或补发单不允许改为收费订单")
+    elif price <= 0:
+        raise HTTPException(400, "普通订单单价必须大于零，请核对订单来源")
+
+
+def order_dict(db, o, sku_codes=None, store_codes=None, registrations=None):
+    if registrations is None:
+        registrations = special_orders(db, [o.id])
+    kind, reason = registrations.get(o.id, ("normal", ""))
     msku, qty, price = svc.pending_line(o)
     lines = [{"id": i.id, "sku_id": i.sku_id,
               "sku_code": sku_codes[i.sku_id] if sku_codes is not None else db.get(SKU, i.sku_id).sku_code,
@@ -130,7 +162,9 @@ def order_dict(db, o, sku_codes=None, store_codes=None):
         "store_id": o.store_id,
         "store_code": store_codes[o.store_id] if store_codes is not None else db.get(Store, o.store_id).store_code,
         "order_date": o.order_date, "currency": o.currency, "status": o.status,
-        "review_status": o.review_status, "frozen_reason": o.frozen_reason,
+        "fulfillment_channel": o.fulfillment_channel, "delivered_at": o.delivered_at,
+        "review_status": svc.review_state(o), "frozen_reason": o.frozen_reason,
+        "order_type": kind, "reason": reason,
         "previous_status": o.previous_status, "msku_raw": msku, "items": lines,
         "total_amount": float(sum(i.unit_price * i.ordered_qty for i in o.items) if lines else qty * price),
     }
@@ -152,7 +186,7 @@ def list_sales_orders(db: DB, user: Actor, store_id: str | None = None,
     if status:
         stmt = stmt.where(SalesOrder.status == status)
     if review_status:
-        stmt = stmt.where(SalesOrder.review_status == review_status)
+        stmt = stmt.where(svc.REVIEW_STATE == review_status)
     stmt = stmt.options(selectinload(SalesOrder.items)).order_by(
         SalesOrder.order_date.desc(), SalesOrder.id.desc()).limit(limit)
     orders = db.scalars(stmt).all()
@@ -160,7 +194,8 @@ def list_sales_orders(db: DB, user: Actor, store_id: str | None = None,
     sku_codes = dict(db.execute(select(SKU.id, SKU.sku_code).where(SKU.id.in_(sku_ids))).all())
     store_codes = dict(db.execute(select(Store.id, Store.store_code).where(
         Store.id.in_({o.store_id for o in orders}))).all())
-    return {"demo": True, "items": [order_dict(db, o, sku_codes, store_codes) for o in orders]}
+    registrations = special_orders(db, [o.id for o in orders])
+    return {"demo": True, "items": [order_dict(db, o, sku_codes, store_codes, registrations) for o in orders]}
 
 
 def add_line(order, sku_id, qty, price):
@@ -186,16 +221,39 @@ def import_order(body: OrderImport, db: DB, user: Actor):
         raise HTTPException(400, "需提供 MSKU 或 SKU")
     order = SalesOrder(id=uid("so"), order_no=f"SO-{store.marketplace}-{uuid.uuid4().hex[:14].upper()}",
                        store_id=store.id, platform_order_no=body.platform_order_no,
-                       currency=store.currency, order_date=date.today(), status="paid" if body.paid else "unpaid")
+                       currency=store.currency, order_date=date.today(),
+                       fulfillment_channel=body.fulfillment_channel,
+                       status="paid" if body.paid or body.order_type != "normal" else "unpaid")
     if listing:
         order.msku_raw = listing.msku
         add_line(order, listing.sku_id, body.qty, body.unit_price)
+        order_total = Decimal(body.qty) * body.unit_price
+        for rule in db.scalars(select(OrderRiskRule).where(OrderRiskRule.enabled.is_(True))):
+            hit = None
+            if rule.max_amount is not None and order_total > rule.max_amount:
+                hit = f"金额 {order.currency} {order_total:.2f} 超过风控阈值 {rule.max_amount:.2f}"
+            elif rule.blocked_keyword and rule.blocked_keyword.lower() in (body.platform_order_no + " " + (order.msku_raw or "")).lower():
+                hit = f"命中风控关键词 {rule.blocked_keyword}"
+            if hit:
+                order.previous_status = order.status
+                order.status = "frozen"
+                order.review_status = "frozen"
+                order.frozen_reason = f"命中风控规则 {rule.rule_code}: {hit}"
+                create_handoff_todo(
+                    db, title=f"{order.order_no} 命中订单风控待复核", target_role="operator",
+                    target_module="sales", ref_type="sales_order", ref_id=order.order_no,
+                    source_role=user.role, source_user_id=user.user_id, store_id=order.store_id,
+                    detail=order.frozen_reason,
+                )
+                break
     else:
         order.status = "mapping_exception"
         # 字段上限 100 字符，固定前缀加数量、单价后仍可完整保留 64 字符 MSKU。
         order.msku_raw = f"v1:{body.qty}:{body.unit_price:.2f}:{body.msku}"
     db.add(order)
     audit(db, user, "sales.import", order, body.platform_order_no)
+    if body.order_type != "normal":
+        audit(db, user, f"sales.{body.order_type}", order, body.reason)
     try:
         db.commit()
     except IntegrityError:
@@ -209,16 +267,17 @@ def import_order(body: OrderImport, db: DB, user: Actor):
 
 def editable(db, user, order_id, *, allow_frozen=False):
     user.require_action("ops")
-    order = scoped_row(db, user, SalesOrder, order_id)
+    # 发货、审核和冻结在同一订单行上串行，避免用旧审核结果出库。
+    order = scoped_row(db, user, SalesOrder, order_id, for_update=True)
     if not allow_frozen and svc.frozen(order):
         raise HTTPException(400, "订单处于冻结状态，请先解冻")
     return order
 
 
-def save_order(db, user, order, action):
-    if action in ("review", "freeze", "unfreeze"):
+def save_order(db, user, order, action, *, detail=None):
+    if action in ("review", "freeze", "unfreeze") and order.review_status in ("reviewed", "frozen"):
         resolve(db, order.order_no, order.store_id)
-    audit(db, user, f"sales.{action}", order, f"{order.order_no} {order.frozen_reason or order.status}")
+    audit(db, user, f"sales.{action}", order, f"{order.order_no} {detail or order.frozen_reason or order.status}")
     db.commit()
     return {"demo": True, "order": order_dict(db, order)}
 
@@ -238,8 +297,10 @@ def pair_msku(order_id: str, body: Pair, db: DB, user: Actor):
             raise HTTPException(400, "缺少原始 MSKU")
         db.add(Listing(id=uid("lst"), store_id=order.store_id, msku=msku, sku_id=body.sku_id,
                        title=source.title, asin=source.asin))
-    add_line(order, body.sku_id, body.qty or qty, price if body.unit_price is None else body.unit_price)
-    order.status, order.msku_raw = "unpaid", msku
+    price = price if body.unit_price is None else body.unit_price
+    validate_order_price(db, order, price)
+    add_line(order, body.sku_id, body.qty or qty, price)
+    order.status, order.msku_raw = ("paid" if price == 0 else "unpaid"), msku
     return save_order(db, user, order, "pair_msku")
 
 
@@ -248,6 +309,8 @@ def mark_paid(order_id: str, db: DB, user: Actor):
     order = editable(db, user, order_id)
     if order.status != "unpaid" or not order.items:
         raise HTTPException(400, "仅已配对未付款订单可标记付款")
+    for item in order.items:
+        validate_order_price(db, order, item.unit_price)
     order.status = "paid"
     return save_order(db, user, order, "mark_paid")
 
@@ -264,6 +327,9 @@ def cancel(order_id: str, db: DB, user: Actor):
 @router.post("/orders/{order_id}/review")
 def review(order_id: str, db: DB, user: Actor):
     order = editable(db, user, order_id)
+    if (order.status not in ("unpaid", "paid", "partially_shipped")
+            or svc.review_state(order) != "pending_verify"):
+        raise HTTPException(400, "仅待核实且尚未完成履约的订单可核实，请刷新订单状态")
     order.review_status, order.frozen_reason = "reviewed", None
     return save_order(db, user, order, "review")
 
@@ -273,11 +339,16 @@ def freeze(order_id: str, body: Freeze, db: DB, user: Actor):
     order = editable(db, user, order_id)
     if not body.reason:
         raise HTTPException(400, "冻结原因不能为空")
-    if order.status in ("cancelled", "shipped"):
-        raise HTTPException(400, "已取消或已发货订单不可冻结")
+    if order.status not in ("mapping_exception", "unpaid", "paid", "partially_shipped"):
+        raise HTTPException(400, "当前订单状态不可冻结，已取消、已发货或已妥投的订单请核对履约记录")
     order.previous_status, order.status = order.status, "frozen"
-    order.review_status, order.frozen_reason = "frozen", body.reason
-    return save_order(db, user, order, "freeze")
+    if order.review_status == "reviewed":
+        order.review_status, order.frozen_reason = "frozen", body.reason
+    else:
+        # 保留原始异常供解冻后复核，本次冻结原因另记入审计。
+        order.review_status = "pending_verify"
+        order.frozen_reason = order.frozen_reason or body.reason
+    return save_order(db, user, order, "freeze", detail=body.reason)
 
 
 @router.post("/orders/{order_id}/unfreeze")
@@ -286,16 +357,21 @@ def unfreeze(order_id: str, db: DB, user: Actor):
     if not svc.frozen(order) or (order.status == "frozen" and not order.previous_status):
         raise HTTPException(400, "订单未冻结或缺少冻结前状态")
     order.status = order.previous_status or order.status
-    order.review_status, order.previous_status, order.frozen_reason = "reviewed", None, None
+    order.previous_status = None
+    if order.review_status == "frozen":
+        order.review_status, order.frozen_reason = "reviewed", None
     return save_order(db, user, order, "unfreeze")
 
 
 @router.post("/orders/{order_id}/ship")
 def ship_sales_order(order_id: str, payload: ShipOrderRequest, db: DB, user: Actor):
     order = editable(db, user, order_id, allow_frozen=True)
-    if svc.frozen(order):
-        raise HTTPException(400, "订单处于冻结状态，禁止发货")
     user.require_warehouse_access(payload.warehouse_id)
+    state = svc.review_state(order)
+    if state == "frozen":
+        raise HTTPException(400, "订单处于冻结状态，禁止发货")
+    if state != "reviewed":
+        raise HTTPException(400, "订单尚未审核通过，请先核实订单再发货")
     item = next((i for i in order.items if i.id == payload.order_item_id), None)
     if not item:
         raise HTTPException(404, "订单明细不存在")
@@ -310,6 +386,7 @@ def ship_sales_order(order_id: str, payload: ShipOrderRequest, db: DB, user: Act
         }
     if order.status not in ("paid", "partially_shipped"):
         raise HTTPException(400, f"订单当前状态为 {order.status}，不允许发货")
+    validate_order_price(db, order, item.unit_price)
     remaining = item.ordered_qty - item.shipped_qty
     if payload.ship_qty > remaining:
         raise HTTPException(status_code=400, detail=f"发货量 {payload.ship_qty} 超过待发量 {remaining}")
@@ -361,6 +438,56 @@ def ship_sales_order(order_id: str, payload: ShipOrderRequest, db: DB, user: Act
         "inventory_txn_no": txn.txn_no,
         "remaining_available": balance.available,
     }
+
+
+@router.post("/orders/{order_id}/deliver")
+def deliver_order(order_id: str, db: DB, user: Actor):
+    order = editable(db, user, order_id)
+    if order.status == "delivered":
+        return {"demo": True, "idempotent_replay": True, "order": order_dict(db, order)}
+    if order.status != "shipped":
+        raise HTTPException(400, f"仅已发货订单可确认签收（当前状态 {order.status}）")
+    order.status = "delivered"
+    order.delivered_at = utcnow()
+    for shipment in db.scalars(select(Shipment).where(Shipment.order_id == order.id)):
+        shipment.status = "delivered"
+    return {"idempotent_replay": False, **save_order(db, user, order, "deliver")}
+
+
+class OrderRiskRuleInput(Input):
+    rule_code: str = Field(min_length=1, max_length=48)
+    name: str = Field(min_length=1, max_length=120)
+    max_amount: Money | None = None
+    blocked_keyword: str | None = Field(default=None, max_length=100)
+    enabled: bool = True
+
+
+@router.get("/order-rules")
+def list_order_rules(db: DB, user: Actor):
+    user.require_module_access("sales")
+    return {"demo": True, "items": [
+        fields(r, "id", "rule_code", "name", "max_amount", "blocked_keyword", "enabled", "created_at")
+        for r in db.scalars(select(OrderRiskRule).order_by(OrderRiskRule.created_at.desc()))
+    ]}
+
+
+@router.post("/order-rules")
+def create_order_rule(body: OrderRiskRuleInput, db: DB, user: Actor):
+    user.require_action("ops")
+    code = body.rule_code.strip().upper()
+    if db.scalar(select(OrderRiskRule.id).where(OrderRiskRule.rule_code == code)):
+        raise HTTPException(400, "风控规则编码已存在")
+    if body.max_amount is None and not body.blocked_keyword:
+        raise HTTPException(400, "请至少配置一项风控条件（金额上限或拦截关键词）")
+    row = OrderRiskRule(
+        id=uid("orr"), rule_code=code, name=body.name.strip(),
+        max_amount=body.max_amount, blocked_keyword=body.blocked_keyword.strip() if body.blocked_keyword else None,
+        enabled=body.enabled,
+    )
+    db.add(row)
+    audit(db, user, "sales.order_rule_create", row, code)
+    db.commit()
+    return {"demo": True, **fields(row, "id", "rule_code", "name", "max_amount", "blocked_keyword", "enabled", "created_at")}
 
 
 def ads_reader(user: Actor):
@@ -508,11 +635,18 @@ class Negative(Input):
     reason: str = ""
 
 
-@router.post("/ads/keywords/negative-draft")
-def negative(body: Negative, db: DB, user: Writer):
-    rows = [scoped_row(db, user, AdKeywordFact, k) for k in dict.fromkeys(body.keyword_ids)]
+def _negative_candidates(db, user, keyword_ids):
+    rows = [scoped_row(db, user, AdKeywordFact, key, for_update=True) for key in sorted(set(keyword_ids))]
+    if any(k.status != "enabled" for k in rows):
+        raise HTTPException(409, "所选关键词已否词或已停用，请刷新后重新选择")
     if any(k.clicks < 10 for k in rows):
         raise HTTPException(400, "小样本保护：点击不足 10 次禁止批量否词")
+    return rows
+
+
+@router.post("/ads/keywords/negative-draft")
+def negative(body: Negative, db: DB, user: Writer):
+    rows = _negative_candidates(db, user, body.keyword_ids)
     if len({k.store_id for k in rows}) != 1:
         raise HTTPException(400, "请按店铺分别提交")
     evidence = [fields(k, "id", "campaign_id", "keyword_text", "clicks", "orders", "spend", "currency") for k in rows]
@@ -597,7 +731,7 @@ class RuleInput(Input):
     condition_text: str = ""
     action_type: RuleAction
     params: RuleParams = Field(default_factory=RuleParams)
-    enabled: bool = True
+    enabled: bool = False
 
 
 class RulePatch(Input):
@@ -656,6 +790,8 @@ def dry_run(db: DB, user: Reader, body: DryRun = DryRun()):
     hits, protected = svc.evaluate(db, user, body.store_id)
     drafts = []
     if body.create_drafts:
+        # Lock and recheck after the rule scan, before creating any approval tasks.
+        _negative_candidates(db, user, [kid for hit in hits for kid in hit.get("keyword_ids", [])])
         for hit in hits:
             payload = {key: hit[key] for key in ("store_id", "currency", "campaign_id", "rule_code")}
             if "keyword_ids" in hit:
@@ -781,6 +917,11 @@ def confirm(batch_id: str, db: DB, user: Actor):
         raise HTTPException(400, "仅支持广告账单")
     if batch.status != "reconciled":
         batch.status, batch.confirmed_by = "reconciled", user.user_id
+        record_cash_entry(
+            db, user=user, direction="outflow", category="ad_billing", amount=batch.settled_amount,
+            currency=batch.currency, ref_type="ad_billing", ref_id=batch.batch_no,
+            store_id=batch.store_id, counterparty=batch.store_id, note=batch.period_label,
+        )
         resolve(db, batch.batch_no, batch.store_id)
         audit(db, user, "ads.billing_confirm", batch, batch.batch_no)
         db.commit()

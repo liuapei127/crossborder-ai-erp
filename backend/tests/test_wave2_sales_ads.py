@@ -1,4 +1,5 @@
 """销售履约、V2.14 广告分组口径、审批及权限回归。"""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 
 from fastapi.testclient import TestClient
@@ -12,7 +13,7 @@ from app.models.entities import (
     AIActionDraft, AdCampaign, AdDailyFact, AdKeywordFact, AuditLog, HandoffTodo, InventoryBalance,
     InventoryTransaction, Listing, SalesOrder, Shipment,
 )
-from app.seed import US, UK, reset_and_seed
+from app.seed import US, UK
 
 client = TestClient(app)
 PREFIX = "/api/sales-ads/"
@@ -25,8 +26,7 @@ CAMPAIGN = dict(store_id=US, sku_id="sku-a100", campaign_name="Brand video", ad_
 
 
 @pytest.fixture(autouse=True)
-def fresh(monkeypatch):
-    reset_and_seed()
+def fresh(monkeypatch, fresh_demo_db):
     monkeypatch.setattr(tools, "invoke_qwen_text", lambda *a, **kw: (kw["fallback_text"], "demo"))
 
 
@@ -67,7 +67,7 @@ def test_import_mapped_direct_sku_and_validation():
     for patch in (dict(qty=0), dict(unit_price=-1), dict(msku=" ")):
         post("orders/import", OPS, {**IMPORT, **patch}, 422)
     assert post("orders/import", OPS, IMPORT)["order"]["status"] == "paid"
-    data = dict(IMPORT, msku=None, sku_id="sku-a400", store_id=UK, unit_price=0, paid=False)
+    data = dict(IMPORT, msku=None, sku_id="sku-a400", store_id=UK, unit_price=0.01, paid=False)
     other = post("orders/import", "cs_amy", data)["order"]
     assert other["currency"] == "GBP" and other["status"] == "unpaid"
     post(f"orders/{other['id']}/mark-paid", OPS, expected=403)
@@ -96,6 +96,33 @@ def test_review_freeze_ship_guard_and_audit(actor):
         assert not db.scalar(select(Shipment).where(Shipment.request_key == SHIP["request_key"]))
 
 
+def test_delivered_order_cannot_be_frozen_or_reviewed():
+    row = post("orders/import", OPS, IMPORT)["order"]
+    path = f"orders/{row['id']}/"
+    post(path + "ship", OPS, dict(SHIP, order_item_id=row["items"][0]["id"], ship_qty=2))
+    post(path + "deliver", OPS)
+    post(path + "freeze", OPS, {"reason": "再次核对"}, 400)
+    post(path + "review", OPS, expected=400)
+    with SessionLocal() as db:
+        assert db.get(SalesOrder, row["id"]).status == "delivered"
+        assert db.scalar(select(Shipment.status).where(Shipment.order_id == row["id"])) == "delivered"
+
+
+def test_review_rejects_repeat_without_duplicate_audit():
+    def submit(_):
+        return client.post(PREFIX + ORDER + "review", headers={"X-Demo-User": OPS}).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(submit, range(2))) == [200, 400]
+    post(ORDER + "review", OPS, expected=400)
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count(AuditLog.id)).where(
+            AuditLog.resource_id == "so-0066", AuditLog.action == "sales.review")) == 1
+    row = post("orders/import", OPS, dict(IMPORT, msku="UNMAPPED"))["order"]
+    assert row["status"] == "mapping_exception"
+    post(f"orders/{row['id']}/review", OPS, expected=400)
+
+
 def test_no_ops_permission_and_scope():
     for actor in [ADS, "warehouse", "buyer"]:
         post(ORDER + "freeze", actor, {"reason": "test"}, 403)
@@ -104,9 +131,76 @@ def test_no_ops_permission_and_scope():
         post(ORDER + "ship", actor, SHIP, 403)
     api("orders?store_id=" + UK, OPS, expected=403)
     post("orders/so-0004/review", OPS, expected=403)
+    post("orders/so-0004/ship", OPS, SHIP, 403)
+    post(ORDER + "ship", OPS, dict(SHIP, warehouse_id="wh-fba-uk"), 403)
+
+
+def test_pending_verification_blocks_dispatch_until_review_without_side_effects():
+    # Even a stale client claiming approval must not change the server's decision.
+    for actor, body in [(OPS, SHIP), ("admin", dict(SHIP, review_status="reviewed"))]:
+        error = post(ORDER + "ship", actor, body, 400)
+        assert "核实" in error["detail"]
+    with SessionLocal() as db:
+        order = db.get(SalesOrder, "so-0066")
+        assert (order.status, order.review_status, order.items[0].shipped_qty) == ("paid", "pending_verify", 0)
+        assert db.get(InventoryBalance, "inv-a100-fba").available == 18
+        assert not db.scalar(select(Shipment).where(Shipment.order_id == order.id))
+        assert not db.scalar(select(InventoryTransaction).where(InventoryTransaction.request_key == SHIP["request_key"]))
+        assert not db.scalar(select(AuditLog).where(AuditLog.action == "inventory.post_outbound"))
+        assert db.scalar(select(HandoffTodo.status).where(HandoffTodo.ref_id == order.order_no)) == "open"
+
+    # A rejected attempt must not consume the key. Concurrent retries after approval ship once.
+    post(ORDER + "review", OPS)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        receipts = list(pool.map(lambda _: post(ORDER + "ship", OPS, SHIP), range(2)))
+    assert sorted(r["idempotent_replay"] for r in receipts) == [False, True]
+    assert receipts[0]["shipment_no"] == receipts[1]["shipment_no"]
+    with SessionLocal() as db:
+        assert db.get(SalesOrder, "so-0066").items[0].shipped_qty == 1
+        assert db.get(InventoryBalance, "inv-a100-fba").available == 17
+
+
+def test_freeze_unfreeze_cannot_approve_a_pending_order():
+    frozen = post(ORDER + "freeze", OPS, {"reason": "再次核对地址"})["order"]
+    assert frozen["status"] == frozen["review_status"] == "frozen"
+    assert api("orders?review_status=frozen", OPS)["items"] == [frozen]
+    assert not api("orders?review_status=pending_verify", OPS)["items"]
+    assert "冻结" in post(ORDER + "ship", OPS, SHIP, 400)["detail"]
+    restored = post(ORDER + "unfreeze", OPS)["order"]
+    assert (restored["status"], restored["review_status"]) == ("paid", "pending_verify")
+    assert "收货地址" in restored["frozen_reason"]
+    assert "核实" in post(ORDER + "ship", OPS, SHIP, 400)["detail"]
+    with SessionLocal() as db:
+        assert db.scalar(select(HandoffTodo.status).where(HandoffTodo.ref_id == restored["order_no"])) == "open"
+        freeze_log = db.scalar(select(AuditLog).where(
+            AuditLog.resource_id == restored["id"], AuditLog.action == "sales.freeze"))
+        assert "再次核对地址" in freeze_log.detail
+    post(ORDER + "review", OPS)
+    assert post(ORDER + "ship", OPS, SHIP)["order_status"] == "partially_shipped"
+
+
+@pytest.mark.parametrize("review_status", ["pending_verify", None, "unknown"])
+def test_each_new_partial_shipment_requires_positive_review(review_status):
+    post(ORDER + "review", OPS)
+    post(ORDER + "ship", OPS, SHIP)
+    with SessionLocal() as db:
+        db.get(SalesOrder, "so-0066").review_status = review_status
+        db.commit()
+    pending, = api("orders?review_status=pending_verify", OPS)["items"]
+    assert pending["id"] == "so-0066" and pending["review_status"] == "pending_verify"
+    second = dict(SHIP, ship_qty=4, request_key="ship-remaining")
+    assert "核实" in post(ORDER + "ship", OPS, second, 400)["detail"]
+    with SessionLocal() as db:
+        order = db.get(SalesOrder, "so-0066")
+        assert (order.status, order.items[0].shipped_qty) == ("partially_shipped", 1)
+        assert db.get(InventoryBalance, "inv-a100-fba").available == 17
+        assert not db.scalar(select(Shipment).where(Shipment.request_key == second["request_key"]))
+    post(ORDER + "review", OPS)
+    assert post(ORDER + "ship", OPS, second)["order_status"] == "shipped"
 
 
 def test_partial_final_ship_replay_and_no_cancel():
+    post(ORDER + "review", OPS)
     assert post(ORDER + "ship", OPS, SHIP)["order_status"] == "partially_shipped"
     assert post(ORDER + "ship", OPS, SHIP)["idempotent_replay"]
     post(ORDER + "cancel", OPS, expected=400)
@@ -244,7 +338,7 @@ def test_rule_crud_and_disabling():
     api(path, OPS, expected=403)
     body = dict(rule_code="RULE-TEST", name="高额止损", action_type="negative_keyword", params={"min_spend": 80})
     post(path, OPS, body, 403)
-    assert post(path, ADS, body)["rule"]["enabled"]
+    assert post(path, ADS, dict(body, enabled=True))["rule"]["enabled"]
     post(path, ADS, body, 409)
     api(path + "/rule-stop-loss", ADS, {"enabled": False}, method="PATCH")
     hits = post(path + "/dry-run", ADS, {})["hits"]
@@ -293,6 +387,8 @@ def test_agents_use_scoped_evidence():
     post("orders/import", OPS, dict(IMPORT, msku="UNMATCHED"))
     sales = post("/api/ai/scenarios/sales_anomaly", OPS, {})
     assert "SO-US-88431" in str(sales) and "UNMATCHED" in str(sales) and UK not in str(sales)
+    risk = next(e for e in sales["evidence"] if e["source_id"] == "SO-US-88431")
+    assert risk["value"]["review_status"] == "frozen"
     ads = post("/api/ai/scenarios/ad_diagnosis", ADS, {})
     assert "GBP" not in str(ads) and "SKU-A400" not in str(ads)
     evidence = ads["evidence"]
@@ -301,6 +397,52 @@ def test_agents_use_scoped_evidence():
     assert any(x["value"] < 7 for x in evidence if "FBA" in x["metric"])
     assert all(any(x["metric"].startswith(t) for x in evidence) for t in ("SP", "SB", "SD"))
     post("/api/ai/scenarios/ad_diagnosis", ADS, {"store_id": UK}, 403)
+
+
+def test_ad_decision_requires_boolean_budget_and_todo_unchanged():
+    draft = post("ads/campaigns/cmp-a100/budget-draft", ADS, {"new_budget": 42})["draft"]
+    path = f"/api/ai/drafts/{draft['id']}/approve"
+    for data in ({}, {"approved": "false"}, {"approved": 0}, {"approved": None}):
+        post(path, "boss", data, 422)
+    with SessionLocal() as db:
+        assert db.get(AdCampaign, "cmp-a100").daily_budget == 65
+        assert db.get(AIActionDraft, draft["id"]).status == "pending_approval"
+        assert db.scalar(select(HandoffTodo.status).where(HandoffTodo.ref_id == draft["id"])) == "open"
+    assert post(path, "boss", {"approved": False})["status"] == "rejected"
+
+
+def test_negative_keywords_recheck_when_submitting_and_executing_stale_batch():
+    path = "ads/keywords/negative-draft"
+    older = post(path, ADS, {"keyword_ids": ["kw-2", "kw-1"]})["draft"]
+    first = post(path, ADS, {"keyword_ids": ["kw-1"]})["draft"]
+    assert post(f"/api/ai/drafts/{first['id']}/approve", "boss", {"approved": True})["status"] == "executed"
+    post(path, ADS, {"keyword_ids": ["kw-1"]}, 409)
+    post(path, ADS, {"keyword_ids": ["kw-2", "kw-1"]}, 409)
+    decide = f"/api/ai/drafts/{older['id']}/approve"
+    post(decide, "boss", {"approved": True}, 409)
+    with SessionLocal() as db:
+        assert db.get(AdKeywordFact, "kw-1").status == "negated"
+        assert db.get(AdKeywordFact, "kw-2").status == "enabled"
+        assert db.get(AIActionDraft, older["id"]).status == "pending_approval"
+        assert db.scalar(select(HandoffTodo.status).where(HandoffTodo.ref_id == older["id"])) == "open"
+        assert db.scalar(select(func.count(AIActionDraft.id))) == 2
+    assert post(decide, "boss", {"approved": False})["status"] == "rejected"
+
+
+def test_concurrent_negative_drafts_cannot_execute_the_same_keyword_twice():
+    drafts = [post("ads/keywords/negative-draft", ADS, {"keyword_ids": ids})["draft_id"]
+              for ids in (["kw-1", "kw-2"], ["kw-2", "kw-1"])]
+
+    def approve(draft_id):
+        return client.post(f"/api/ai/drafts/{draft_id}/approve", headers={"X-Demo-User": "boss"},
+                           json={"approved": True}).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(approve, drafts)) == [200, 409]
+    with SessionLocal() as db:
+        assert sorted(db.get(AIActionDraft, key).status for key in drafts) == ["executed", "pending_approval"]
+        assert db.scalar(select(func.count(AuditLog.id)).where(
+            AuditLog.action == "ai.draft_approve_and_execute", AuditLog.resource_id.in_(drafts))) == 1
 
 
 def test_ad_draft_approval_executes_and_closes_todo():
@@ -349,3 +491,50 @@ def test_ad_draft_scope_and_stale_budget_rollback():
     with SessionLocal() as db:
         assert db.scalar(todo).status == "done"
         assert db.get(AdCampaign, "cmp-a100").daily_budget == 42
+
+
+@pytest.mark.parametrize("kind", ["gift", "replacement"])
+def test_zero_price_requires_declared_business_type_and_reason(kind):
+    data = dict(IMPORT, unit_price=0)
+    for bad in [data, dict(data, paid=False), dict(data, order_type=kind, reason="  "),
+                dict(data, order_type=kind, reason="赠送", unit_price=1)]:
+        post("orders/import", OPS, bad, 422)
+    row = post("orders/import", OPS, dict(data, order_type=kind, reason="  售后工单 007 "))["order"]
+    assert row["order_type"] == kind and row["reason"] == "售后工单 007"
+    saved = api("orders?q=EX-001", OPS)["items"][0]
+    assert saved["order_type"] == kind and saved["total_amount"] == 0
+    post(f"orders/{row['id']}/ship", OPS, dict(SHIP, order_item_id=row["items"][0]["id"]))
+
+
+def test_zero_price_pairing_cannot_turn_regular_order_into_gift():
+    row = post("orders/import", OPS, dict(IMPORT, msku="MISSING"))["order"]
+    post(f"orders/{row['id']}/pair-msku", OPS, {"sku_id": "sku-a100", "unit_price": 0}, 400)
+    with SessionLocal() as db:
+        assert not db.get(SalesOrder, row["id"]).items
+
+
+def test_new_ad_rule_default_off_until_explicitly_enabled():
+    path = "ads/rules"
+    body = dict(rule_code="RULE-OFF", name="手动启用", action_type="negative_keyword", params={"min_spend": 80})
+    rule = post(path, ADS, body)["rule"]
+    assert rule["enabled"] is False
+    assert not any(x["rule_code"] == "RULE-OFF" for x in post(path + "/dry-run", ADS, {})["hits"])
+    api(path + "/" + rule["id"], ADS, {"enabled": True}, method="PATCH")
+    assert any(x["rule_code"] == "RULE-OFF" for x in post(path + "/dry-run", ADS, {})["hits"])
+
+
+@pytest.mark.parametrize("paid", [False, True])
+def test_legacy_zero_price_normal_order_cannot_progress(paid):
+    order = post("orders/import", OPS, dict(IMPORT, paid=paid))["order"]
+    with SessionLocal() as db:
+        db.get(SalesOrder, order["id"]).items[0].unit_price = 0
+        db.commit()
+    path = f"orders/{order['id']}/"
+    if paid:
+        post(path + "ship", OPS, dict(SHIP, order_item_id=order["items"][0]["id"]), 400)
+    else:
+        post(path + "mark-paid", OPS, expected=400)
+    with SessionLocal() as db:
+        saved = db.get(SalesOrder, order["id"])
+        assert saved.status == order["status"] and saved.items[0].shipped_qty == 0
+        assert not db.scalar(select(InventoryTransaction).where(InventoryTransaction.ref_id == saved.order_no))

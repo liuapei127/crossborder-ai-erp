@@ -1,6 +1,7 @@
+import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { RuleDialog } from "./RuleDialog";
-import { ChartCard, Head, Metrics, Delta, Plot, Ring, Switch } from "@/components/ui/Workspace";
-import { useCallback, useEffect, useState } from "react";
+import { DataState, ChartCard, Head, Metrics, Delta, Plot, Ring, Switch } from "@/components/ui/Workspace";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   Eye,
@@ -93,7 +94,8 @@ export function AdsWorkspace({
 
   const [aiResult, setAiResult] = useState<AIScenarioResponse | null>(null);
   const [loadingAi, setLoadingAi] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -131,11 +133,14 @@ export function AdsWorkspace({
     attributed_sales: "318.50",
   });
 
+  const loadId = useRef(0);
   const loadBase = useCallback(async () => {
+    const version = ++loadId.current;
     setLoading(true);
     setErr(null);
     try {
       const stRes = await apiFetch<{ items: any[] }>("/api/catalog/stores");
+      if (loadId.current !== version) return;
       const allowedStores = stRes.items || [];
       setStores(allowedStores);
       const effectiveStore =
@@ -151,6 +156,7 @@ export function AdsWorkspace({
         days===30 ? null : apiFetch<any>("/api/sales-ads/ads/dashboard?store_id="+effectiveStore+"&ad_type="+adType+"&days="+(days===7?14:30)),
         apiFetch<any>("/api/sales-ads/ads/placements-assets?store_id="+effectiveStore+"&ad_type="+adType),
       ]);
+      if (loadId.current !== version) return;
       setPlacements(places.placements??[]);
       setHistory(history?.daily_series??[]);
       setSkus(skuRes.items || []);
@@ -159,10 +165,11 @@ export function AdsWorkspace({
       setCampaigns(cRes.items || []);
       setSelectedCampId(id => cRes.items.some(c => c.id === id) ? id : cRes.items[0]?.id ?? "");
       setBillingData(bRes);
+      setReady(true);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      if (loadId.current === version) setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (loadId.current === version) setLoading(false);
     }
   }, [adType, days, storeId]);
 
@@ -201,6 +208,7 @@ export function AdsWorkspace({
   useEffect(() => {
     setAiResult(null);
     void loadBase();
+    return () => { loadId.current++; };
   }, [loadBase, userVersion]);
 
   useEffect(() => {
@@ -447,8 +455,10 @@ export function AdsWorkspace({
   const outside=(offsiteData?.items||[]).filter((r:any)=>r.currency===currency);
   const spendTotal=outside.reduce((n:number,r:any)=>n+r.spend,0);
   const attributedTotal=outside.reduce((n:number,r:any)=>n+r.attributed_sales,0);
+  if (!ready) return <DataState title="广告中心" loading={loading} error={err} retry={loadBase}/>;
   return (
     <div className={tab==="dashboard"?"v214 ads":"v214 ads ads-detail"}>
+      {loading && <div className="workspace-refresh" role="status">正在更新广告中心…</div>}
       <Head title="广告中心" sub="7d_click · 本地投放演示 · 变更需人工审批" info={<>
               <p>1. ACOS = SUM(spend) / SUM(attributed_sales)，ROAS = SUM(attributed_sales) / SUM(spend)，必须先按同店铺、同币种、同归因窗口聚合再求比。</p>
               <p>2. 小样本保护红线：点击不足 10 次的词禁止批量否词或自动降价。</p>
@@ -587,7 +597,7 @@ export function AdsWorkspace({
             </div>
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
-            <table className="w-full min-w-[880px] text-left text-xs">
+            <ResponsiveTable className="w-full min-w-[880px] text-left text-xs">
               <thead className="bg-slate-50 text-[#64748B]">
                 <tr>
                   <th className="px-4 py-2.5">活动名称</th>
@@ -662,7 +672,7 @@ export function AdsWorkspace({
                   );
                 })}
               </tbody>
-            </table>
+            </ResponsiveTable>
           </CardContent>
         </Card>
       )}
@@ -731,7 +741,7 @@ export function AdsWorkspace({
                 <Badge tone="amber">点击 &lt; 10 次触发小样本保护</Badge>
               </CardHeader>
               <CardContent className="overflow-x-auto p-0">
-                <table className="w-full min-w-[780px] text-left text-xs">
+                <ResponsiveTable className="w-full min-w-[780px] text-left text-xs">
                   <thead className="bg-slate-50 text-[#64748B]">
                     <tr>
                       {kwPill === "search_term" && canWriteAds && <th className="w-10 px-4 py-2.5">选</th>}
@@ -755,7 +765,7 @@ export function AdsWorkspace({
                               <input
                                 type="checkbox"
                                 checked={checked}
-                                disabled={k.status === "negated"}
+                                disabled={k.status !== "enabled"}
                                 onChange={(e) =>
                                   setSelectedKwIds((prev) =>
                                     e.target.checked ? [...prev, k.id] : prev.filter((x) => x !== k.id),
@@ -794,7 +804,7 @@ export function AdsWorkspace({
                       );
                     })}
                   </tbody>
-                </table>
+                </ResponsiveTable>
               </CardContent>
             </Card>
           ) : (
@@ -940,7 +950,7 @@ export function AdsWorkspace({
               </div>
             </div>
             {canWriteAds && rules.length > 0 && (
-              <div className="overflow-auto"><table><thead><tr><th>名称</th><th>条件与动作</th><th>状态</th><th>操作</th></tr></thead>
+              <div className="overflow-auto"><ResponsiveTable><thead><tr><th>名称</th><th>条件与动作</th><th>状态</th><th>操作</th></tr></thead>
                 <tbody>{rules.map(r => (
                   <tr key={r.id}>
                     <td title={r.rule_code}>{r.name}</td>
@@ -954,7 +964,7 @@ export function AdsWorkspace({
                     </td>
                   </tr>
                 ))}</tbody>
-              </table></div>
+              </ResponsiveTable></div>
             )}
           </Card>
 
@@ -1008,8 +1018,8 @@ export function AdsWorkspace({
       {tab === "assets" && assetsData && (
         <div className="grid min-w-0 gap-4">
           <Card><div className="d-head"><div><h3>广告位表现 · {currency}</h3><p>按当前授权站点汇总版位花费，缺少的维度保留为空。</p></div></div>
-            <table><thead><tr><th>广告位</th><th>曝光量</th><th>点击</th><th>广告花费</th><th>归因销售额</th></tr></thead>
-            <tbody>{(assetsData.placements||[]).map((p:any)=><tr key={p.placement}><td>{p.placement}</td><td>{p.impressions??"—"}</td><td>{p.clicks??"—"}</td><td>{fmtMoney(p.spend,currency)}</td><td>{p.attributed_sales==null?"—":fmtMoney(p.attributed_sales,currency)}</td></tr>)}</tbody></table>
+            <ResponsiveTable><thead><tr><th>广告位</th><th>曝光量</th><th>点击</th><th>广告花费</th><th>归因销售额</th></tr></thead>
+            <tbody>{(assetsData.placements||[]).map((p:any)=><tr key={p.placement}><td>{p.placement}</td><td>{p.impressions??"—"}</td><td>{p.clicks??"—"}</td><td>{fmtMoney(p.spend,currency)}</td><td>{p.attributed_sales==null?"—":fmtMoney(p.attributed_sales,currency)}</td></tr>)}</tbody></ResponsiveTable>
           </Card>
           <Card>
             <CardHeader className="flex items-center justify-between">
@@ -1022,7 +1032,7 @@ export function AdsWorkspace({
               )}
             </CardHeader>
             <CardContent className="overflow-x-auto p-0">
-              <table className="w-full text-left text-xs">
+              <ResponsiveTable className="w-full text-left text-xs">
                 <thead className="bg-slate-50 text-[#64748B]">
                   <tr>
                     <th className="px-4 py-2.5">素材编号</th>
@@ -1052,7 +1062,7 @@ export function AdsWorkspace({
                     </tr>
                   ))}
                 </tbody>
-              </table>
+              </ResponsiveTable>
             </CardContent>
           </Card>
         </div>
@@ -1074,7 +1084,7 @@ export function AdsWorkspace({
           </CardHeader>
           <div className="d-stats"><div>合计花费<strong>{fmtMoney(spendTotal,currency)}</strong></div><div>归因销售<strong>{fmtMoney(attributedTotal,currency)}</strong></div><div>综合 ROI<strong>{spendTotal?fmtPct((attributedTotal-spendTotal)*100/spendTotal):"—"}</strong></div></div>
           <CardContent className="overflow-x-auto p-0">
-            <table className="w-full min-w-[720px] text-left text-xs">
+            <ResponsiveTable className="w-full min-w-[720px] text-left text-xs">
               <thead className="bg-slate-50 text-[#64748B]">
                 <tr>
                   <th className="px-4 py-2.5">编号 / 渠道</th>
@@ -1108,7 +1118,7 @@ export function AdsWorkspace({
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ResponsiveTable>
           </CardContent>
         </Card>
       )}
@@ -1161,7 +1171,7 @@ export function AdsWorkspace({
               <Badge tone="amber">仅财务专员或管理员可确认核销</Badge>
             </CardHeader>
             <CardContent className="overflow-x-auto p-0">
-              <table className="w-full min-w-[740px] text-left text-xs">
+              <ResponsiveTable className="w-full min-w-[740px] text-left text-xs">
                 <thead className="bg-slate-50 text-[#64748B]">
                   <tr>
                     <th className="px-4 py-2.5">账单批次号</th>
@@ -1199,7 +1209,7 @@ export function AdsWorkspace({
                     </tr>
                   ))}
                 </tbody>
-              </table>
+              </ResponsiveTable>
             </CardContent>
           </Card>
         </div>

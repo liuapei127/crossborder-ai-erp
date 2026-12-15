@@ -9,13 +9,9 @@ from fastapi.testclient import TestClient
 import pytest
 
 from app.main import app
-from app.seed import reset_and_seed
 
 
-@pytest.fixture(autouse=True)
-def fresh_demo_db():
-    reset_and_seed()
-    yield
+pytestmark = pytest.mark.usefixtures("fresh_demo_db")
 
 
 client = TestClient(app)
@@ -58,7 +54,7 @@ def test_b01_b02_b03_b06_purchase_receipt_and_idempotency():
 def test_b05_order_ship_blocks_insufficient_inventory():
     headers = {"X-Demo-User": "u-admin"}
     orders = client.get("/api/sales-ads/orders", headers=headers).json()["items"]
-    paid_order = next(o for o in orders if o["status"] == "paid")
+    paid_order = next(o for o in orders if o["status"] == "paid" and o["review_status"] == "reviewed")
     item = paid_order["items"][0]
 
     # Try shipping from wh-fba-uk where US SKU has 0 stock -> must block

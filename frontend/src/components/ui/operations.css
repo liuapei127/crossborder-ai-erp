@@ -1,0 +1,91 @@
+/* Compact work queues. Dashboard charts retain their original hierarchy. */
+.workspace-refresh { color:#46559a; padding:5px 0; font-size:13px; font-weight:500 }
+.v214 .data-pending, .v214 .data-error {
+  border:1px solid #dce4f0; border-radius:12px; padding:16px 18px; margin:12px 0;
+  background:#ffffffdb; color:#465779; font-size:14px;
+}
+.data-pending>div { display:grid; gap:14px; margin-block:20px 10px }
+.data-pending i { height:24px; border-radius:6px; background:linear-gradient(95deg,#edf1f8,#f7f9fd,#edf1f8) }
+.data-pending i:nth-child(even) { width:78% }
+.v214 .data-error, .list-empty { display:flex; align-items:center; flex-wrap:wrap; gap:8px 16px }
+.v214 .data-error { background:#fff3f4; border-color:#f8d1d7; color:#992344 }
+.list-empty { justify-content:center; color:#586980; padding:28px 10px; font-size:14px }
+.data-error button, .list-empty button, .catalog-query button, .po-parked button {
+  color:#413cac; background:#fff; font-size:13px; font-weight:600; white-space:nowrap;
+  border-radius:7px; padding:7px 11px; border:1px solid #d1d7ef;
+}
+.v214 .ops-overview { min-width:0; margin:8px 0 12px; border-block:1px solid #dfe5f1 }
+.v214 .ops-overview>summary {
+  cursor:pointer; font-size:13px; font-weight:600; color:#405176; padding:9px 3px; line-height:1.5;
+}
+.v214 .ops-overview>summary::marker { color:#6867c6 }
+.v214 .ops-overview>summary::after { content:"展开"; float:right; font-weight:500; color:#4843c1 }
+.v214 .ops-overview[open]>summary::after { content:"收起" }
+.v214 .ops-overview>summary:hover { color:#413bb6 }
+.v214 .ops-overview>.vzBoard { margin:4px 0 12px; gap:12px }
+.v214 .vzKpi[role=button]:focus-visible { outline:2px solid #625cdd; outline-offset:2px }
+.v214 :is(.bi-actions,.stock-filters)>[role=status] { font-size:12px; color:#514bb2; align-self:center }
+.v214 .catalog-toolbar, .catalog-query, .po-buttons, .po-actions, .po-parked, .trend-scope {
+  display:flex; align-items:center; flex-wrap:wrap; gap:8px 12px; justify-content:space-between;
+}
+.catalog-query { flex-wrap:nowrap; max-width:100% }
+.v214.catalog .bi-more>div { width:min(228px,85vw) }
+.v214 .sku-name { text-align:left; font-weight:600; color:#233553 }
+.v214 .sku-name:hover { color:#443fbe; text-decoration:underline }
+.v214.catalog .bi-more button { white-space:nowrap }
+.catalog-query input { width:clamp(236px,24vw,370px); min-width:0 }
+.current-sku {
+  display:inline-flex; color:#453fb4; border-radius:6px; margin-left:10px; padding:4px 8px;
+  background:#efefff; font-size:12px; line-height:1.6; font-weight:600;
+}
+.v214 .sku-table tr[aria-selected=true] td { background:#eef1ff }
+.v214 .sku-table tr[aria-selected=true] td:first-child { box-shadow:inset 3px 0 #514dda }
+.sku-extract { border-radius:9px; border:1px solid #dce2f3; background:#f7f9fe; padding:10px 14px }
+.sku-extract summary { color:#4642b1; font-size:13px; font-weight:600; cursor:pointer }
+.sku-extract details summary { font-size:12px; font-weight:500; color:#526583; margin-block:6px }
+.sku-extract label { display:grid; gap:6px; margin-block:10px; color:#485d80 }
+.sku-extract textarea { width:100%; min-height:82px; padding:10px; background:white; border:1px solid #cdd6eb; border-radius:6px }
+.po-actions { width:100%; color:#455775 }
+.po-buttons { gap:6px }
+.po-buttons .v-btn { white-space:nowrap }
+.po-total { display:grid; font-size:12px; line-height:1.4; gap:2px; font-variant-numeric:tabular-nums }
+.po-total strong { color:#152649; font-size:18px; font-weight:700 }
+.po-parked { padding:10px 12px; background:#eff2fe; color:#41487d; font-size:13px; border-radius:8px }
+.po-parked span { flex:1 1 250px }
+.po-hint { color:#4f6083; font-size:12px; line-height:1.6 }
+.po-actions>div:has([role=alert]) { max-height:64px; overflow:auto }
+.po-line label { min-width:0 }
+.po-line button[aria-label^="删除第"]:not(:disabled):hover { color:#ad2342; background:#ffecef }
+.v214 .stock-filters { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:12px }
+.stock-filters strong { font-size:13px; color:#354464; margin-inline-end:6px }
+.v214 .stock-summary .vzKpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:10px; margin-bottom:10px }
+.v214 .stock-summary .vzKpi { min-height:0; padding:10px 14px; gap:2px; border-radius:10px }
+.v214 .stock-summary .vzKpi strong { font-size:21px!important }
+.v214 .stock-summary .vzKpi small { display:none }
+.v214 .stock-summary .vzKpi>div { color:#53647c; font-size:12px }
+.v214 .replenishment-queue { margin-top:0 }
+.v214 .replenishment-queue button { min-width:0 }
+@media(max-width:700px) {
+  .catalog-query, .catalog-query input { width:100% }
+  .v214 .stock-summary .vzKpis { grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px }
+  .v214 .stock-summary .vzKpi { padding:7px 10px }
+  .v214 .stock-filters { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .v214 .stock-filters select { width:100%; min-width:0 }
+  .v214 .replenishment-queue { grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px }
+  .v214 .replenishment-queue button { padding:10px }
+  .v214 .replenishment-queue button>div:first-child { flex-wrap:wrap; gap:4px }
+  .v214 .replenishment-queue button:last-child:nth-child(odd) { grid-column:span 2 }
+  .v-dialog>footer:has(.po-actions) { max-height:none }
+  .po-actions { gap:7px }
+  .v-dialog .v-dialog-body .po-line.grid { grid-template-columns:minmax(0,1fr) minmax(0,1fr) 34px; gap:8px }
+  .v-dialog .v-dialog-body .po-line.grid label:first-child { grid-column:1/-1 }
+  .v-dialog .po-line button[aria-label^="删除第"] { min-width:34px; padding-inline:6px; margin-top:24px; height:40px }
+  .v-dialog .po-line :is(input,select) { padding-inline:6px; font-size:13px }
+  .po-total, .po-buttons { width:100%; display:flex; justify-content:space-between; align-items:center }
+  .po-buttons { flex-wrap:nowrap; gap:5px }
+  .po-buttons .v-btn { flex:1 1 auto; min-height:38px; padding:6px; font-size:12px }
+  .po-total strong { font-size:16px }
+}
+@media(max-width:360px) {
+  .po-buttons .v-btn { padding-inline:2px }
+}

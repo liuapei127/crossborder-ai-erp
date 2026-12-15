@@ -26,6 +26,29 @@ export function Head({title,sub,info,children,more}: {
   </header>;
 }
 
+/** Do not confuse a pending or failed request with an empty dataset. */
+export function DataState({ title, loading, error, retry }: {
+  title: string; loading: boolean; error: string | null; retry: () => void;
+}) {
+  return <div className="v214">
+    <Head title={title} />
+    {loading ? <div className="data-pending" aria-busy="true">
+      <p role="status">正在加载{title}数据…</p>
+      <div aria-hidden="true"><i/><i/><i/><i/></div>
+    </div> : <div className="data-error" role="alert">
+      <span>{title}暂时无法加载。{error}</span><button type="button" onClick={retry}>重新加载</button>
+    </div>}
+  </div>;
+}
+
+/** Keep the work queue on the first screen and charts one disclosure away. */
+export function Overview({ title, children }: { title: string; children: ReactNode }) {
+  return <details className="ops-overview">
+    <summary>{title}</summary>
+    <div className="vzBoard">{children}</div>
+  </details>;
+}
+
 export const ink=["#5653d9","#0b9988","#dc921e","#db4668","#7799dd","#8e66c6"];
 export function ChartCard({title,sub,actions,children}:{title:ReactNode;sub?:ReactNode;actions?:ReactNode;children:ReactNode}) {
   return <section className="vzCard"><div className="vzTitle"><h3>{title}</h3>{actions}</div>
@@ -99,7 +122,7 @@ export function Metrics({items,plain=false}:{items:{label:string;value:string;su
       const help=hint||label+" · "+(typeof sub==="string"?sub:value);
       const split=value.match(/^(USD|GBP|CNY) (.*)$/);
       return <article className="vzKpi" key={label} title={help} onClick={onClick}
-        role={onClick?"button":undefined} tabIndex={onClick?0:undefined} onKeyDown={e=>{if(e.key==="Enter")onClick?.()}}>
+        role={onClick?"button":undefined} tabIndex={onClick?0:undefined} onKeyDown={e=>{if(onClick && (e.key==="Enter" || e.key===" ")){e.preventDefault();onClick()}}}>
         <div>{label} {!plain&&<span className="vzHelp" aria-label={help}>?</span>}</div>
         <strong>{split?<><span className="vzIso">{split[1]}</span> {split[2]}</>:value}</strong>
         <small>{sub}</small>

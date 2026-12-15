@@ -16,6 +16,18 @@
 .is-drawer .v-dialog>header {padding:19px 21px}
 .is-drawer .v-dialog-body {padding:20px 21px}
 .is-drawer .v-dialog>footer {padding:14px 21px}
+.copilot-dialog {width:min(1180px,calc(100vw - 48px));height:min(900px,calc(100dvh - 48px));max-height:calc(100dvh - 48px)}
+.copilot-dialog .v-dialog-body {flex:1;min-width:0}
+.copilot-dialog>footer textarea {max-height:min(132px,22dvh)}
+.copilot-dialog>footer .v-btn {min-height:44px;padding-inline:16px}
+.copilot-dialog .copilot-panel,.copilot-dialog .copilot-panel>* {min-width:0;max-width:100%}
+.copilot-dialog .ai-evidence-table {max-width:100%;overflow-x:auto}
+.copilot-dialog .ai-evidence-table>table {width:100%;min-width:0;table-layout:fixed}
+.copilot-dialog .ai-evidence-table :is(th,td) {white-space:normal;overflow-wrap:anywhere;word-break:break-word}
+.copilot-dialog .ai-evidence-table :is(th,td):nth-child(1) {width:25%}
+.copilot-dialog .ai-evidence-table :is(th,td):nth-child(2) {width:25%}
+.copilot-dialog .ai-evidence-table :is(th,td):nth-child(3) {width:18%}
+.copilot-dialog .ai-evidence-table :is(th,td):nth-child(4) {width:32%}
 .v-dialog-body :is(label,.v-field) {display:block;color:#354566;font-size:13px;font-weight:600;min-width:0;line-height:1.5}
 .v-dialog-body :is(label,.v-field)>span:first-child {display:block;margin-bottom:6px}
 .v-dialog-body :is(input:not([type=checkbox],[type=radio],[type=range]),textarea,select) {width:100%;min-width:0;max-width:100%;border-radius:7px;background:#fff;border:1px solid #cdd7ef;font:400 13px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;color:#192947;padding:9px 10px;min-height:41px;box-shadow:none;text-overflow:ellipsis}
@@ -61,6 +73,8 @@
 @media(max-width:700px) {
  .v-overlay {padding:10px}
  .v-dialog {max-height:95dvh}
+ .copilot-dialog {width:100%}
+ .copilot-dialog>footer .v-btn {padding-inline:10px}
  .v-overlay .v-dialog :is(header,footer,.v-dialog-body) {padding:13px}
  .v-dialog>footer {max-height:32dvh;overflow:auto}
  .v-dialog>header h2 {font-size:15px}

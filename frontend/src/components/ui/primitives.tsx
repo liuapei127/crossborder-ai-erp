@@ -298,6 +298,7 @@ export function PillSwitch<T extends string>({
 export function AccessibleModal({
   title,
   subtitle,
+  headerActions,
   children,
   onClose,
   footer,
@@ -305,9 +306,11 @@ export function AccessibleModal({
   drawer = false,
   dismissible = true,
   maxWidth = "max-w-2xl",
+  dialogClassName = "",
 }: {
   title: string;
   subtitle?: string;
+  headerActions?: ReactNode;
   children: ReactNode;
   onClose: () => void;
   footer?: ReactNode;
@@ -315,6 +318,7 @@ export function AccessibleModal({
   drawer?: boolean;
   dismissible?: boolean;
   maxWidth?: string;
+  dialogClassName?: string;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
@@ -329,16 +333,20 @@ export function AccessibleModal({
     const focusables = () =>
       Array.from(
         panelRef.current?.querySelectorAll<HTMLElement>(
-          'input:not(:disabled), select:not(:disabled), textarea:not(:disabled), button:not(:disabled), [tabindex="0"]',
+          'input:not(:disabled), select:not(:disabled), textarea:not(:disabled), button:not(:disabled), summary, a[href], [tabindex="0"]',
         ) || [],
-      );
+      ).filter(element => {
+        if (element.tabIndex < 0 || element.closest("[inert]") || !element.getClientRects().length) return false;
+        // Closed details can still expose layout boxes in Chromium.
+        if (element.checkVisibility) return element.checkVisibility({ visibilityProperty: true });
+        const closed = element.closest("details:not([open])");
+        return !closed || closed.querySelector("summary") === element;
+      });
 
-    requestAnimationFrame(() => {
-      const firstInput = panelRef.current?.querySelector<HTMLElement>(
-        "input:not(:disabled), select:not(:disabled), textarea:not(:disabled)",
-      );
-      if (firstInput) firstInput.focus({preventScroll:true});
-      else panelRef.current?.focus();
+    const frame = requestAnimationFrame(() => {
+      const firstInput = focusables().find(element => element.matches("input, select, textarea"));
+      firstInput?.focus({ preventScroll: true });
+      if (!panelRef.current?.contains(document.activeElement)) panelRef.current?.focus();
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -368,7 +376,8 @@ export function AccessibleModal({
     return () => {
       document.body.style.overflow = prevOverflow;
       document.removeEventListener("keydown", onKeyDown);
-      previousFocus?.focus();
+      cancelAnimationFrame(frame);
+      previousFocus?.focus({preventScroll:true});
     };
   }, [dismissible]);
 
@@ -376,9 +385,10 @@ export function AccessibleModal({
     <div className={cn("v-overlay", drawer && "is-drawer", !dismissible && "is-login")}
       onMouseDown={e => { if (dismissible && e.target === e.currentTarget) onClose() }}>
       <div ref={panelRef} role="dialog" aria-modal="true" aria-labelledby={headingId} tabIndex={-1}
-        className={cn("v-dialog",!dismissible && maxWidth)} data-size={size}>
+        className={cn("v-dialog",!dismissible && maxWidth,dialogClassName)} data-size={size}>
         <header>
           <div><h2 id={headingId}>{title}</h2>{subtitle && <p>{subtitle}</p>}</div>
+          {headerActions}
           {dismissible && <button type="button" aria-label="关闭弹窗" onClick={onClose}><X size={16}/></button>}
         </header>
         <div className="v-dialog-body">{children}</div>

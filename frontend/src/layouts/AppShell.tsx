@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ArrowRight, PanelLeft, RotateCcw, Search, Sparkles,
 } from "lucide-react";
@@ -8,6 +8,7 @@ import { WorkspaceContext } from "@/components/ui/WorkspaceContext";
 import "@/components/ui/prototype.css";
 import "@/components/ui/workspace.css";
 import "./shell.css";
+import "@/components/ui/operations.css";
 
 export type NavKey = NavModuleKey;
 const sections: { title: string; items: [NavKey, string, ReactNode][] }[] = [
@@ -34,7 +35,7 @@ interface AppShellProps {
   onLogout: () => void;
   onOpenTodos: () => void;
   unreadTodoCount: number;
-  qwenStatus: { qwen_enabled: boolean; llm_model: string; rag_chunks: number };
+  qwenStatus: { qwen_enabled: boolean; llm_model: string; rag_chunks: number; demo_reset_allowed: boolean };
   onOpenCopilot: () => void;
   onResetDemo: () => void;
   children: ReactNode;
@@ -101,6 +102,12 @@ export function AppShell({
   onOpenTodos, unreadTodoCount, qwenStatus, onOpenCopilot, onResetDemo, onLogout, children,
 }: AppShellProps) {
   const [collapsed, setCollapsed] = useState(false);
+  const topBar = useRef<HTMLElement>(null);
+  const sidebar = useRef<HTMLElement>(null);
+  const shortcuts = useRef<HTMLElement>(null);
+  const [moreBelow, setMoreBelow] = useState(false);
+  const [modulesOpen, setModulesOpen] = useState(false);
+  const [demoOpen, setDemoOpen] = useState(false);
   const [searching, setSearching] = useState(false);
   const [visited, setVisited] = useState(new Set<NavKey>());
   const groups = sections.map(g => ({ ...g, items: g.items.filter(([k]) => profile?.allowed_modules.includes(k)) }));
@@ -112,6 +119,37 @@ export function AppShell({
   useEffect(() => {
     if (profile?.allowed_modules.includes(activeNav)) setVisited(prev => new Set(prev).add(activeNav));
     window.scrollTo(0, 0);
+  }, [activeNav, profile]);
+
+  useEffect(() => {
+    const bar = topBar.current;
+    if (!bar) return;
+    const observer = new ResizeObserver(() => {
+      bar.parentElement?.style.setProperty("--ae-bar-height", bar.offsetHeight + "px");
+    });
+    observer.observe(bar);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const nav = sidebar.current;
+    if (!nav) return;
+    const update = () => setMoreBelow(nav.scrollHeight > nav.clientHeight + nav.scrollTop + 1);
+    const observer = new ResizeObserver(update);
+    observer.observe(nav);
+    nav.addEventListener("scroll", update);
+    return () => { observer.disconnect(); nav.removeEventListener("scroll", update); };
+  }, [profile, collapsed]);
+
+  useEffect(() => {
+    const nav = shortcuts.current;
+    const active = nav?.querySelector<HTMLButtonElement>("[aria-current]");
+    if (!nav || !active) return;
+    const center = () => { nav.scrollLeft = active.offsetLeft - (nav.clientWidth - active.offsetWidth) / 2; };
+    const observer = new ResizeObserver(center);
+    observer.observe(nav);
+    center();
+    return () => observer.disconnect();
   }, [activeNav, profile]);
 
   useEffect(() => {
@@ -127,7 +165,7 @@ export function AppShell({
 
   function navButton([key, label, icon]: [NavKey, string, ReactNode]) {
     return <button key={key} title={label} aria-label={label} aria-current={key === activeNav ? "page" : undefined}
-      onClick={() => onSelectNav(key)}><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{icon}</svg><span>{label}</span></button>;
+      onClick={() => { setModulesOpen(false); onSelectNav(key); }}><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{icon}</svg><span>{label}</span></button>;
   }
 
   return <div className={collapsed ? "aether compact" : "aether"}>
@@ -140,20 +178,15 @@ export function AppShell({
         </svg>
         <span>Aether ERP<small>AI COMMERCE OS</small></span>
       </div>
-      <nav aria-label="主模块导航">
+      <nav aria-label="主模块导航" ref={sidebar}>
         {groups.filter(g => g.items.length).map(g => <div key={g.title}>
           <div className="ae-group">{g.title}</div>{g.items.map(navButton)}
         </div>)}
       </nav>
-      <div className="ae-tools">
-        <button onClick={toggle} title={collapsed ? "展开导航" : "折叠导航"}><PanelLeft size={17}/><span>{collapsed ? "展开导航" : "折叠导航"}</span></button>
-        {profile?.role === "admin" && <button title="重置演示数据" onClick={() => {
-          if (window.confirm("将清空当前演示库的业务单据和授权改动，恢复期初数据。确认重置？")) onResetDemo();
-        }}><RotateCcw size={17}/><span>重置演示数据 · <b>{visited.size}/{items.length}</b></span></button>}
-      </div>
+      {moreBelow && <div className="ae-scroll-hint" aria-hidden="true">{collapsed ? "↓" : "更多模块 ↓"}</div>}
     </aside>
     <div className="ae-main">
-      <header className="ae-top">
+      <header className="ae-top" ref={topBar}>
         <div className="ae-left">
           <button className="ae-toggle" onClick={toggle} aria-label="切换侧栏" aria-expanded={!collapsed}><PanelLeft size={17}/></button>
           <strong>{items.find(([k]) => k === activeNav)?.[1]}</strong>
@@ -162,7 +195,9 @@ export function AppShell({
           </button>
         </div>
         <div className="ae-right">
-          <span className="ae-demo" title={qwenStatus.llm_model + " · RAG " + qwenStatus.rag_chunks + " 条"}>● 演示数据 · V2.14</span>
+          <button className="ae-demo" aria-label="演示工具" onClick={() => setDemoOpen(true)} aria-haspopup="dialog" title="演示工具">
+            <span>演示数据 · </span>演示工具
+          </button>
           <label className="ae-user" title="切换演示岗位">
             <span>{profile?.display_name.split("·")[0].trim()} <b>{profile?.job_title}</b></span>
             <small>{scopeText} · 演示</small>
@@ -175,11 +210,41 @@ export function AppShell({
           <button className="ae-copilot" aria-label="全局 Copilot" onClick={onOpenCopilot}><Sparkles size={17}/><span>全局 Copilot</span></button>
         </div>
       </header>
-      <nav className="ae-mobile" aria-label="移动端业务导航">{items.map(navButton)}</nav>
+      <div className="ae-mobile">
+        <button className="ae-modules" aria-haspopup="dialog" onClick={() => setModulesOpen(true)}>
+          <PanelLeft size={16} aria-hidden/>全部模块
+        </button>
+        <nav className="ae-shortcuts" aria-label="移动端业务导航" ref={shortcuts}>{items.map(navButton)}</nav>
+      </div>
       <main className="ae-content">
         <WorkspaceContext.Provider value={{user:profile,go:onNavigate}}>{children}</WorkspaceContext.Provider>
       </main>
     </div>
+    {modulesOpen && <AccessibleModal title="全部模块" maxWidth="max-w-lg" onClose={() => setModulesOpen(false)}>
+      <nav className="ae-module-menu" aria-label="所有授权模块">
+        {groups.filter(g => g.items.length).map(g => <section key={g.title}>
+          <h3>{g.title}</h3><div>{g.items.map(navButton)}</div>
+        </section>)}
+      </nav>
+    </AccessibleModal>}
+    {demoOpen && <AccessibleModal title="演示工具" maxWidth="max-w-lg" onClose={() => setDemoOpen(false)}>
+      <div className="demo-tools">
+        <p>演示数据 · V2.14 · {qwenStatus.llm_model} · 知识片段 {qwenStatus.rag_chunks} 条</p>
+        <section><h3>模块浏览进度</h3>
+          <p>本次已访问 {items.filter(([key]) => visited.has(key)).length} / {items.length} 个授权模块</p>
+          <progress value={items.filter(([key]) => visited.has(key)).length} max={items.length || 1} aria-label="模块浏览进度"/>
+        </section>
+        {profile?.role === "admin" && qwenStatus.demo_reset_allowed && <section>
+          <h3>恢复期初数据</h3><p>重置会清空当前演示库的业务单据和授权改动。</p>
+          <button onClick={() => {
+            if (window.confirm("将清空当前演示库的业务单据和授权改动，恢复期初数据。确认重置？")) {
+              setDemoOpen(false);
+              onResetDemo();
+            }
+          }}><RotateCcw size={15}/>重置演示数据</button>
+        </section>}
+      </div>
+    </AccessibleModal>}
     {searching && profile && <GlobalSearch profile={profile} close={() => setSearching(false)} navigate={onNavigate}/>}
   </div>;
 }

@@ -1,3 +1,4 @@
+import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { useEffect, useId, useRef, useState } from "react";
 import { fmtMoney, fmtNum, fmtPct } from "@/lib/api";
 import type { ProfitResp } from "./DashboardPage";
@@ -185,16 +186,16 @@ export function BusinessOverview({profit, advertising, canViewCost, showStats, s
     </div>
     <details className="bi-detail">
       <summary>核对每日经营数据及收入结构 · {currency}</summary>
-      <div className="overflow-x-auto"><table>
+      <div className="overflow-x-auto"><ResponsiveTable>
         <thead><tr><th>日期</th>{metrics.map(m => <th key={m.name}>{m.name}</th>)}</tr></thead>
         <tbody>{dates.map((d,i) => <tr key={d}><td>{d}</td>{metrics.map(m => <td key={m.name}>{fmtNum(m.days[i],2)}</td>)}</tr>)}</tbody>
-      </table></div>
-      <div className="mt-3 overflow-x-auto"><table>
+      </ResponsiveTable></div>
+      <div className="mt-3 overflow-x-auto"><ResponsiveTable>
         <thead><tr><th>构成</th><th>金额 · {currency}</th><th>占销售收入</th></tr></thead>
         <tbody>{slices.map(s => <tr key={s.name}>
           <td>{s.name}</td><td>{fmtNum(s.value,2)}</td><td>{sales && sales > 0 ? fmtPct(s.angle / 3.6,2) : "—"}</td>
         </tr>)}</tbody>
-      </table></div>
+      </ResponsiveTable></div>
       <p>分日数据按周额模拟分摊，环比采用上一周同币种合计。基期缺失或非正时不显示百分比。</p>
     </details>
   </div>;

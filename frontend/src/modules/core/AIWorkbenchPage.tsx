@@ -1,8 +1,9 @@
+import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { KnowledgeCenter } from "./KnowledgeCenter";
 import { IndexDialog, BatchPanel } from "./WorkbenchTools";
 import type { NavModuleKey } from "@/lib/api";
 import { useWorkspace } from "@/components/ui/WorkspaceContext";
-import { Head, actor } from "@/components/ui/Workspace";
+import { DataState, Head, actor } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
 import {
   Activity,
@@ -29,7 +30,6 @@ import {
   CardContent,
   CardHeader,
   CopyCode,
-  erpInputClass,
 } from "@/components/ui/primitives";
 import { AIPanel } from "@/components/ai/AIPanel";
 
@@ -37,6 +37,7 @@ interface RegistryResp {
   qwen_enabled: boolean;
   llm_model: string;
   rag_indexed_chunks: number;
+  rag_backend?: string;
   agents: {
     scenario_key: string;
     agent_id: string;
@@ -59,7 +60,7 @@ interface CheckResult {
 
 const CHECK_TITLES = [
   "健康检查与 RAG 索引基线",
-  "8 岗位动态 RBAC 与授权矩阵",
+  "多岗位动态 RBAC 与授权矩阵（含 PM）",
   "商品多站点映射与合规检验",
   "智能补货扫描与提前期公式",
   "五口径库存公式一致性校验",
@@ -94,24 +95,29 @@ export function AIWorkbenchPage({
   const [submittedPos, setSubmittedPos] = useState<any[]>([]);
   const [paymentReqs, setPaymentReqs] = useState<any[]>([]);
   const [traces, setTraces] = useState<any[]>([]);
+  const [coordCases, setCoordCases] = useState<any[]>([]);
+  const [canCreateCoord, setCanCreateCoord] = useState(false);
+  const [coordBusy, setCoordBusy] = useState(false);
 
   const [selectedScenario, setSelectedScenario] = useState("morning_brief");
   const [skuParam, setSkuParam] = useState("SKU-A100");
   const [runResult, setRunResult] = useState<AIScenarioResponse | null>(null);
   const [runBusy, setRunBusy] = useState(false);
 
-  const [initialQuery, setInitialQuery] = useState("");
+  const [initialQuery, setInitialQuery] = useState('');
 
   const [checks, setChecks] = useState<CheckResult[]>([]);
   const [runningChecks, setRunningChecks] = useState(false);
 
   const [msg, setMsg] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
+    setLoading(true);
     setErr(null);
     try {
-      const [regRes, drRes, trRes, poRes, payRes] = await Promise.all([
+      const [regRes, drRes, trRes, poRes, payRes, coordRes] = await Promise.all([
         apiFetch<RegistryResp>("/api/ai/registry"),
         apiFetch<{ items: any[] }>("/api/ai/drafts"),
         apiFetch<{ items: any[] }>("/api/ai/traces?limit=25"),
@@ -119,14 +125,19 @@ export function AIWorkbenchPage({
         profile?.can_view_cost !== false
           ? apiFetch<{ items: any[] }>("/api/finance-rma/payment-requests").catch(() => ({ items: [] }))
           : Promise.resolve({ items: [] }),
+        apiFetch<{ items: any[]; can_create?: boolean }>("/api/system/coordination").catch(() => ({ items: [], can_create: false })),
       ]);
       setRegistry(regRes);
       setDrafts(drRes.items || []);
       setTraces(trRes.items || []);
       setSubmittedPos(poRes.items || []);
       setPaymentReqs(payRes.items || []);
+      setCoordCases(coordRes.items || []);
+      setCanCreateCoord(Boolean(coordRes.can_create));
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
     }
   }, [profile?.can_view_cost]);
 
@@ -335,9 +346,11 @@ export function AIWorkbenchPage({
     await loadAll();
   }
 
-  const visibleAgents = (registry?.agents || []).filter((a) =>
-    profile?.role === "approver" ? BOSS_AGENT_KEYS.has(a.scenario_key) : true,
-  );
+  const visibleAgents = (registry?.agents || []).filter((a) => {
+    if (profile?.role === "approver") return BOSS_AGENT_KEYS.has(a.scenario_key);
+    if (profile?.role === "pm") return a.scenario_key !== "smart_replenishment";
+    return true;
+  });
 
   const pendingDrafts = drafts.filter((d) => d.status === "pending_approval");
   const pendingPayments = paymentReqs.filter((p) => p.status === "pending_approval");
@@ -348,29 +361,116 @@ export function AIWorkbenchPage({
   const [owner,setOwner]=useState("");
   const [priority,setPriority]=useState("");
   const [scope,setScope]=useState("");
-  const [closed,setClosed]=useState(false);
-  const [receipts,setReceipts]=useState(["","",""]);
-  const [assignees,setAssignees]=useState(["美区运营","广告专员","采购"]);
-  const tasks=["Listing 改图核查","广告否词复核","采购补货跟进"];
-  const next=receipts.findIndex(v=>!v);
+
+  async function handleCreateCoordCase() {
+    const title = window.prompt("发起新的跨部门产品协同整改单（输入事项名称）", `${skuParam || "SKU-A100"} 退货与转化联动整改`)?.trim();
+    if (!title) return;
+    if (Array.from(title).length < 2) { setErr("协同事项名称至少填写 2 个字符"); return; }
+    setCoordBusy(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      const created = await apiFetch<any>("/api/system/coordination", {
+        method: "POST",
+        body: JSON.stringify({ sku_code: skuParam || "SKU-A100", title }),
+      });
+      setMsg(`已发起协同单 ${created.case_no}，并自动向运营、广告、采购推送待办`);
+      await loadAll();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCoordBusy(false);
+    }
+  }
+
+  async function handleTaskReceipt(caseId: string, task: any) {
+    const note = window.prompt(`登记「${task.title}」执行回执`, task.receipt_note || "")?.trim();
+    if (!note) return;
+    if (Array.from(note).length < 2) { setErr("执行回执至少填写 2 个字符"); return; }
+    setCoordBusy(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      await apiFetch(`/api/system/coordination/${caseId}/tasks/${task.id}/receipt`, {
+        method: "POST",
+        body: JSON.stringify({ note }),
+      });
+      setMsg(`已保存「${task.title}」回执并写入审计日志`);
+      await loadAll();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCoordBusy(false);
+    }
+  }
+
+  async function handleTaskAssign(caseId: string, task: any) {
+    const name = window.prompt(`调整「${task.title}」负责人姓名`, task.assignee_name || "")?.trim();
+    if (!name) return;
+    setCoordBusy(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      await apiFetch(`/api/system/coordination/${caseId}/tasks/${task.id}/assign`, {
+        method: "PATCH",
+        body: JSON.stringify({ assignee_name: name }),
+      });
+      setMsg(`已更新「${task.title}」负责人为 ${name}`);
+      await loadAll();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCoordBusy(false);
+    }
+  }
+
+  async function handleCloseCoordCase(c: any) {
+    const note = window.prompt(`PM 复核结案 ${c.case_no}（可选填结案意见）`, "已核验全部 3 项执行回执，确认闭环结案");
+    if (note === null) return;
+    setCoordBusy(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      await apiFetch(`/api/system/coordination/${c.id}/close`, {
+        method: "POST",
+        body: JSON.stringify({ note: note.trim() }),
+      });
+      setMsg(`${c.case_no} 已由产品经理 (PM) 复核结案并归档审计`);
+      await loadAll();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCoordBusy(false);
+    }
+  }
   const routes:NavModuleKey[]=["catalog","procurement","catalog","sales","ads","inventory","logistics","finance","rma","dashboard","dashboard","procurement"];
   const linkNames=["商品中心","采购供应链","商品中心","销售中心","广告中心","库存仓储","物流履约","财务中心","售后中心","经营驾驶舱","经营驾驶舱","采购供应链"];
   const roles=["商品运营","采购","商品运营","客服","广告专员","仓库","物流","财务","客服","管理层","管理层","采购"];
   const numberOf=(id:string)=>Number(id.slice(-2))-1;
   const filtered=visibleAgents.filter(a=>(!owner||owner===a.owner)&&(!priority||a.priority===priority)&&(!scope||roles[numberOf(a.agent_id)]===scope));
+  const descriptions: Record<string, string> = {
+    global_copilot: "根据当前岗位权限查询经营数据和知识库，回答时列出依据。",
+    smart_replenishment: "结合销量、可用库存、在途数量和交期计算补货量，生成采购草稿供人工审批。",
+    profit_attribution: "按币种核对销售、成本和退款，解释贡献利润的变化。",
+    return_insights: "汇总退货原因，识别需要复核的产品质量问题。",
+  };
   const taskDomains:Record<string,string>={catalog:"商品",procurement:"采购",sales_ads:"销售与广告",inventory:"库存与物流",finance_rma:"财务与售后",core:"经营管理"};
+  if (!registry) return <DataState title="AI 工作台" loading={loading} error={err} retry={loadAll}/>;
   return (
     <div className="v214 workbench">
-      <Head title="AI 工作台" sub={"本地演示　/　"+actor(profile)}>
-        {isAdmin&&<><button onClick={()=>setIndex("points")}>全站功能核对表</button>
-          <button className="bi-primary" onClick={()=>setTab("runner")}>运行验收 →</button></>}
+      {loading && <div className="workspace-refresh" role="status">正在更新AI 工作台…</div>}
+      <Head title="AI 工作台" sub={actor(profile)}>
+        <button disabled={loading} onClick={()=>void loadAll()}>刷新工作台</button>
+        {tab !== "approvals" && <button className="bi-primary" onClick={()=>setTab("approvals")}>
+          查看待审批 · {totalPendingForBoss}
+        </button>}
       </Head>
       {index&&<IndexDialog type={index} close={()=>setIndex(null)}/>}
       <div className="work-groups" style={{marginBottom:tab==="agents"?20:15}}>
         <section><b>AI 协作</b><nav className="v-tabs" aria-label="AI 协作">
-          <button aria-current={tab==="agents"?"page":undefined} onClick={()=>setTab("agents")}>{visibleAgents.length} Agent 与跨模块协调</button>
+          <button aria-current={tab==="agents"?"page":undefined} onClick={()=>setTab("agents")}>智能助手与跨模块协作</button>
           <button aria-current={tab==="rag"?"page":undefined} onClick={()=>{setInitialQuery("");setTab("rag")}}>知识库管理中心</button>
-          <button aria-current={tab==="approvals"||tab==="traces"?"page":undefined} onClick={()=>setTab("approvals")}>HITL 审批与 Trace</button>
+          <button aria-current={tab==="approvals"||tab==="traces"?"page":undefined} onClick={()=>setTab("approvals")}>人工审批与执行记录</button>
         </nav></section>
         {isAdmin&&<section><b>工具箱</b><nav className="v-tabs" aria-label="工具箱">
           <button aria-current={tab==="batch"?"page":undefined} onClick={()=>setTab("batch")}>批量导入与下载中心</button>
@@ -379,9 +479,8 @@ export function AIWorkbenchPage({
       </div>
       {tab==="batch"&&isAdmin&&<BatchPanel/>}
       {(tab==="approvals"||tab==="traces")&&<div className="v-row">
-        <Button variant={tab==="approvals"?"primary":"outline"} onClick={()=>setTab("approvals")}>待我终审审批台 & 历史记录 · {totalPendingForBoss}</Button>
-        <Button variant={tab==="traces"?"primary":"outline"} onClick={()=>setTab("traces")}>AI 执行审计 Trace · {traces.length}</Button>
-        <Button variant="outline" onClick={()=>void loadAll()}>刷新工作台</Button>
+        <Button variant={tab==="approvals"?"primary":"outline"} onClick={()=>setTab("approvals")}>待审批与历史记录 · {totalPendingForBoss}</Button>
+        <Button variant={tab==="traces"?"primary":"outline"} onClick={()=>setTab("traces")}>AI 执行记录 · {traces.length}</Button>
       </div>}
       {err && <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">{err}</div>}
       {msg && (
@@ -397,7 +496,7 @@ export function AIWorkbenchPage({
           <div className="grid min-w-0 gap-4">
             <Card>
               <CardHeader className="flex items-center justify-between">
-                <div>HITL 审批台 · 操作草稿<p className="text-xs">按当前岗位权限人工复核，审批前不执行。</p></div>
+                <div>人工审批 · 操作草稿<p className="text-xs">按当前岗位权限人工复核，审批前不执行。</p></div>
                 <Badge tone="amber">只出草稿不直写</Badge>
               </CardHeader>
               <CardContent className="space-y-2.5 text-xs">
@@ -533,38 +632,122 @@ export function AIWorkbenchPage({
       {tab === "agents" && (
         <div className="space-y-4">
           <div className="v-row" style={{marginBottom:22}}>
-            <button className="v-button active" onClick={()=>document.getElementById("agent-list")?.scrollIntoView({block:"center"})}>{visibleAgents.length} 个 Agent 全景</button>
-            {isAdmin&&<button className="v-button" onClick={()=>setIndex("packs")}>28 个 AI 需求包</button>}
-            <button className="v-button" onClick={()=>setTab("approvals")}>待审批 {pendingDrafts.length}</button>
-            {isAdmin&&<button className="v-button" onClick={()=>setTab("runner")}>全站 14 条验收</button>}
+            <button className="v-button active" onClick={()=>document.getElementById("agent-list")?.scrollIntoView({block:"center"})}>查看全部 {visibleAgents.length} 个助手</button>
+            <button className="v-button" onClick={()=>setTab("traces")}>查看执行记录</button>
           </div>
-          {isAdmin&&<Card>
-            <CardHeader className="flex items-center justify-between">
-              <div>COORD-A100 · 尺寸退货联动　<Badge tone="indigo">{receipts.filter(Boolean).length} / 3</Badge>
-                <p className="text-xs">Agent 10 · {next<0?(closed?"已复核结案":"等待复核"):"下一步由"+assignees[next]+"处理「"+tasks[next]+"」"} · 本页演示</p></div>
-              <Button disabled={closed||next!==-1} variant="outline" onClick={()=>setClosed(true)}>复核结案</Button>
-            </CardHeader>
-            <div className="grid gap-3 md:grid-cols-3">{tasks.map((title,i)=>
-              <div key={title} className="rounded-xl bg-[#f3f5fc] p-3.5">
-                <b className="text-[14px]">{i+1}　{title}</b>
-                <p className="my-1 text-xs text-slate-500">{assignees[i]} · {receipts[i]||["SKU-A100 · 多站点 Listing","暂无否词回执","待核对建议量"][i]}</p>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button className="v-link" onClick={()=>go((["catalog","ads","procurement"] as NavModuleKey[])[i],i===1?"keywords":undefined,"SKU-A100")}>查看源单</button>
-                  <Button variant="outline" disabled={closed} onClick={()=>{
-                    const note=window.prompt("登记本页演示回执",receipts[i])?.trim();
-                    if(note)setReceipts(receipts.map((x,j)=>j===i?note:x))
-                  }}>登记回执</Button>
-                  <button className="v-link" disabled={closed} onClick={()=>{
-                    const name=window.prompt("本页演示处理人",assignees[i])?.trim();
-                    if(name)setAssignees(assignees.map((x,j)=>j===i?name:x))
-                  }}>指派</button>
-                </div>
-              </div>)}</div>
-          </Card>}
+          {coordCases.length > 0 && (
+            <div className="space-y-3">
+              {coordCases.map((c) => (
+                <Card key={c.id}>
+                  <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-slate-900">
+                          {c.case_no} · {c.title}
+                        </span>
+                        <Badge tone={c.status === "closed" ? "emerald" : "indigo"}>
+                          {c.done_count} / {c.total_count}
+                        </Badge>
+                        <Badge tone={c.status === "closed" ? "emerald" : "amber"}>
+                          {c.status === "closed" ? "PM 已复核结案" : "PM 负责复核结案"}
+                        </Badge>
+                      </div>
+                      <p className="mt-1 text-xs text-slate-500">
+                        {c.source_agent} ·{" "}
+                        {c.status === "closed"
+                          ? `已由 PM 复核结案：${c.closed_note || "已完成闭环"}`
+                          : c.all_done
+                            ? "全部执行回执已齐备，等待产品经理 (PM) 复核结案"
+                            : `下一步由 ${c.next_assignee} 处理「${c.next_task_title}」`}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {canCreateCoord && c.id === coordCases[0]?.id && (
+                        <Button size="sm" variant="outline" disabled={coordBusy} onClick={() => void handleCreateCoordCase()}>
+                          + 发起协同单
+                        </Button>
+                      )}
+                      {c.can_manage ? (
+                        <Button
+                          size="sm"
+                          disabled={coordBusy || !c.can_close}
+                          title={!c.all_done ? "需全部执行岗位登记回执后方可由 PM 结案" : "PM 复核全部回执并结案"}
+                          onClick={() => void handleCloseCoordCase(c)}
+                        >
+                          {c.status === "closed" ? "已复核结案" : "PM 复核结案"}
+                        </Button>
+                      ) : (
+                        <Badge tone="slate">仅产品经理 (PM) 可结案</Badge>
+                      )}
+                    </div>
+                  </CardHeader>
+                  <div className="grid gap-3 p-4 pt-3 md:grid-cols-3">
+                    {(c.tasks || []).map((t: any) => (
+                      <div
+                        key={t.id}
+                        className={`rounded-xl border p-3.5 ${
+                          t.status === "done"
+                            ? "border-emerald-200 bg-emerald-50/40"
+                            : "border-slate-200/80 bg-[#f7f9fc]"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <b className="text-[13.5px] text-slate-900">
+                            {t.seq}　{t.title}
+                          </b>
+                          <Badge tone={t.status === "done" ? "emerald" : "slate"}>
+                            {t.status === "done" ? "已回执" : "待处理"}
+                          </Badge>
+                        </div>
+                        <p className="my-1.5 text-xs text-slate-600">
+                          {t.assignee_name} · {t.receipt_note || t.hint}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          {profile?.allowed_modules.includes(t.target_module) && (
+                            <button
+                              className="v-link"
+                              onClick={() => go(t.target_module as NavModuleKey, t.target_tab || undefined, c.sku_code)}
+                            >
+                              查看源单
+                            </button>
+                          )}
+                          {t.can_submit_receipt ? (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={coordBusy}
+                              onClick={() => void handleTaskReceipt(c.id, t)}
+                            >
+                              {t.status === "done" ? "更新回执" : "登记回执"}
+                            </Button>
+                          ) : (
+                            c.status === "open" && (
+                              <span className="text-[11px] text-slate-400">
+                                {t.status === "done" ? "已由执行岗回执" : "待执行岗在待办箱登记回执"}
+                              </span>
+                            )
+                          )}
+                          {t.can_assign && (
+                            <button
+                              className="v-link"
+                              disabled={coordBusy}
+                              onClick={() => void handleTaskAssign(c.id, t)}
+                            >
+                              指派
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </Card>
+              ))}
+            </div>
+          )}
 
           {(runResult || runBusy) && (
             <div id="agent-result"><AIPanel
-              title={`在线执行结果 · ${selectedScenario}`}
+              title={`执行结果 · ${visibleAgents.find(a=>a.scenario_key===selectedScenario)?.name || "智能助手"}`}
               result={runResult}
               loading={runBusy}
               error={null}
@@ -576,9 +759,9 @@ export function AIWorkbenchPage({
           <div id="agent-list">
             <Card>
               <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-                <div>{visibleAgents.length} 个 Agent 全景<p className="text-xs">选择统一 SKU 直接运行，技术栈与业务责任分列。按当前权限检索，缺少证据时保留空值。</p></div>
+                <div>智能助手 · {visibleAgents.length} 个<p className="text-xs">选择商品和任务，查看授权范围内的分析与建议。</p></div>
                 <div className="flex flex-wrap gap-2">
-                  <input style={{width:105}} list="sku-targets" aria-label="在线演练目标 SKU" value={skuParam} onChange={e=>setSkuParam(e.target.value)}/>
+                  <input style={{width:105}} list="sku-targets" aria-label="分析目标 SKU" value={skuParam} onChange={e=>setSkuParam(e.target.value)}/>
                   <datalist id="sku-targets">{["SKU-A100","SKU-A200","SKU-A300","SKU-A500",...(profile?.allowed_store_ids.some(v=>v==="*"||v==="store-amz-uk")?["SKU-A400"]:[])].map(k=><option value={k} key={k}/>)}</datalist>
                   <select aria-label="任务域" value={owner} onChange={e=>setOwner(e.target.value)}><option value="">全部任务域</option>
                     {Array.from(new Set(visibleAgents.map(a=>a.owner))).map(k=><option key={k} value={k}>{taskDomains[k]||k}</option>)}</select>
@@ -592,22 +775,24 @@ export function AIWorkbenchPage({
                   const i=numberOf(a.agent_id);
                   return <div key={a.scenario_key} id={"scenario-"+a.scenario_key} className={"flex min-h-[180px] flex-col gap-2 rounded-xl border border-[#dfe6f4] bg-white p-4 "+(deepLink?.refId===a.scenario_key?"ring-2 ring-indigo-500":"")}>
                     <div className="flex items-center gap-2"><Badge tone="indigo">{a.agent_id.slice(-2)}</Badge><b className="text-[14px]">{a.name}</b><Badge>{a.priority}</Badge></div>
-                    <p className="grow text-slate-600">{a.description}</p>
-                    <p className="text-xs text-slate-500">{roles[i]} · {a.tech_stack.join(" + ")}</p>
+                    <p className="grow text-slate-600">{descriptions[a.scenario_key] ?? a.description}</p>
+                    <p className="text-xs text-slate-500">{roles[i]} · {taskDomains[a.owner] || a.owner}</p>
                     <div className="flex items-center justify-between gap-2">
                       {profile?.allowed_modules.includes(routes[i])&&<button className="v-link" onClick={()=>go(routes[i],undefined,skuParam)}>{linkNames[i]} ↗</button>}
-                      <Button variant="outline" disabled={runBusy} onClick={()=>void executeScenario(a.scenario_key)}>运行 {a.agent_id.slice(-2)}</Button>
+                      <Button variant="outline" disabled={runBusy} onClick={()=>void executeScenario(a.scenario_key)} aria-label={"运行" + a.name}>运行助手</Button>
                     </div>
                   </div>
                 })}
-                {!filtered.length&&<p>未找到符合筛选条件的 Agent</p>}
+                {!filtered.length&&<p>未找到符合筛选条件的智能助手</p>}
               </CardContent>
             </Card>
           </div>
+          <details className="ops-overview">
+            <summary>跨模块只读工具</summary>
             <Card>
               <CardHeader className="flex items-center gap-2">
                 <Wrench className="h-4 w-4 text-indigo-600" />
-                <span className="text-sm font-semibold text-[#171826]">跨模块只读 Tool Registry</span>
+                <span className="text-sm font-semibold text-[#171826]">工具说明</span>
               </CardHeader>
               <CardContent className="max-h-[560px] space-y-2 overflow-y-auto text-xs">
                 {(registry?.tools || []).map((t) => (
@@ -621,6 +806,7 @@ export function AIWorkbenchPage({
                 ))}
               </CardContent>
             </Card>
+          </details>
         </div>
       )}
 
@@ -632,15 +818,15 @@ export function AIWorkbenchPage({
           <CardHeader className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Activity className="h-4 w-4 text-indigo-600" />
-              <span className="text-sm font-semibold text-[#171826]">全链路 AI 调用与越权拦截审计 Trace</span>
+              <span className="text-sm font-semibold text-[#171826]">AI 调用与权限拦截记录</span>
             </div>
             <Badge tone="slate">最近 {traces.length} 条</Badge>
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
-            <table className="w-full min-w-[760px] text-left text-xs">
+            <ResponsiveTable className="w-full min-w-[760px] text-left text-xs">
               <thead className="bg-slate-50 text-[#64748B]">
                 <tr>
-                  <th className="px-4 py-2.5">Trace ID</th>
+                  <th className="px-4 py-2.5">执行编号</th>
                   <th className="px-4 py-2.5">场景</th>
                   <th className="px-4 py-2.5">模型 / 引擎</th>
                   <th className="px-4 py-2.5 text-right">耗时</th>
@@ -664,7 +850,7 @@ export function AIWorkbenchPage({
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ResponsiveTable>
           </CardContent>
         </Card>
       )}
@@ -685,13 +871,24 @@ export function AIWorkbenchPage({
               {runningChecks ? "逐条实跑校验中…" : "运行全部 14 条在线契约验收"}
             </Button>
           </CardHeader>
+          <div className="v-row mb-4">
+            <button className="v-button" onClick={()=>setIndex("points")}>全站功能核对表</button>
+            <button className="v-button" onClick={()=>setIndex("packs")}>28 个 AI 需求包</button>
+            <span className="text-xs text-slate-600">含知识库拒答测试与权限检查</span>
+          </div>
+          <details className="ops-overview">
+            <summary>智能助手技术配置</summary>
+            <div className="space-y-2 pb-3 text-xs text-slate-600">
+              {visibleAgents.map(a => <p key={a.scenario_key}>{a.name} · {a.tech_stack.join(" + ")}</p>)}
+            </div>
+          </details>
           <CardContent className="overflow-x-auto p-0">
             {checks.length === 0 ? (
               <><div className="v-row"><Badge>0 / 14 PASS</Badge>　0 FAIL　·　仅管理员可执行跨角色回归</div>
-                <table><thead><tr><th>场景</th><th>实跑断言与证据</th><th>结果</th><th>耗时</th></tr></thead><tbody>
-                {CHECK_TITLES.map((x,i)=><tr key={x}><td>{i+1} · {x}</td><td>运行后查看接口核验结果</td><td>待运行</td><td>—</td></tr>)}</tbody></table></>
+                <ResponsiveTable><thead><tr><th>场景</th><th>实跑断言与证据</th><th>结果</th><th>耗时</th></tr></thead><tbody>
+                {CHECK_TITLES.map((x,i)=><tr key={x}><td>{i+1} · {x}</td><td>运行后查看接口核验结果</td><td>待运行</td><td>—</td></tr>)}</tbody></ResponsiveTable></>
             ) : (
-              <table className="w-full min-w-[720px] text-left text-xs">
+              <ResponsiveTable className="w-full min-w-[720px] text-left text-xs">
                 <thead className="bg-slate-50 text-[#64748B]">
                   <tr>
                     <th className="w-16 px-4 py-2.5">编号</th>
@@ -714,7 +911,7 @@ export function AIWorkbenchPage({
                     </tr>
                   ))}
                 </tbody>
-              </table>
+              </ResponsiveTable>
             )}
           </CardContent>
         </Card>

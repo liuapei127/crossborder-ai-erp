@@ -1,3 +1,4 @@
+import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { useState } from "react";
 import { Badge, Button, erpInputClass } from "@/components/ui/primitives";
 import { fmtMoney, type UserProfile } from "@/lib/api";
@@ -66,9 +67,9 @@ export function ModelBuilder({ profit, ads, profile }: {
         <Badge tone={state.approved ? "emerald" : "amber"}>{state.approved ? "本地模型 v1.0 已核准" : "待管理员核准"}</Badge>
       </div>
       <p>按店铺和币种分组，{profit ? "每个 SKU 在七天财务快照内仅汇总一次" : "每个站点只取一份 SP 广告快照"}，避免重复计算。</p>
-      <table className="d-table"><thead><tr><th>关系</th><th>关联键</th><th>粒度</th><th>检查结果</th></tr></thead>
+      <ResponsiveTable className="d-table"><thead><tr><th>关系</th><th>关联键</th><th>粒度</th><th>检查结果</th></tr></thead>
         <tbody>{[["店铺 → 销售","store_id","店铺 × 原币"],["商品 → 销售明细","sku_id","内部 SKU"],["广告报告 → 店铺","store_id","站点 × 归因周期"],["财务快照 → 商品","sku_id","SKU × 币种"]].map(([label,k,v])=>
-          <tr key={label}><td>{label}</td><td>{k}</td><td>{v}</td><td>按主键聚合</td></tr>)}</tbody></table>
+          <tr key={label}><td>{label}</td><td>{k}</td><td>{v}</td><td>按主键聚合</td></tr>)}</tbody></ResponsiveTable>
       <div className="d-note">{site} · {ids.length} 条记录 · 重复键 {duplicates} · 缺失键 {ids.filter(id=>!id).length}</div>
       {admin && <div><Button size="sm" disabled={!valid || state.approved} onClick={() => {
         if (window.confirm("确认已复核聚合粒度和站点权限，在本机核准关联模型？"))

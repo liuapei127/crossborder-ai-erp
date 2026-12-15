@@ -1,3 +1,4 @@
+import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { useEffect, useState } from "react";
 import { AccessibleModal, Badge, Button } from "@/components/ui/primitives";
 import { apiFetch, fmtMoney } from "@/lib/api";
@@ -71,9 +72,9 @@ function GoalCard({ g, edit }: {g: Goal; edit?: () => void}) {
         {g.forecast != null && "达成率 = 已完成 ÷ 当前目标。预测 = 已完成 ÷ 11 × 31，计算时保留完整精度。"}</p>}
     </div>
     <details><summary>版本历史 · {g.versions.length} 版</summary>
-      <div className="overflow-auto"><table><thead><tr><th>版本</th><th>目标</th><th>发布人</th><th>发布时间</th><th>纠偏动作</th></tr></thead>
+      <div className="overflow-auto"><ResponsiveTable><thead><tr><th>版本</th><th>目标</th><th>发布人</th><th>发布时间</th><th>纠偏动作</th></tr></thead>
         <tbody>{g.versions.map(v=><tr key={v.version}><td>{ver(v.version)}</td><td>{value(v.amount)}</td>
-          <td>{v.author}</td><td>{stamp(v)}</td><td>{v.reason}</td></tr>)}</tbody></table></div>
+          <td>{v.author}</td><td>{stamp(v)}</td><td>{v.reason}</td></tr>)}</tbody></ResponsiveTable></div>
     </details>
   </section>;
 }

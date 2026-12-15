@@ -1,3 +1,5 @@
+import { DataState } from "@/components/ui/Workspace";
+import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle, ReceiptText, Megaphone, Package, TriangleAlert,
@@ -112,7 +114,8 @@ export function DashboardPage({
   const [biQuestion, setBiQuestion] = useState("对比美国站 SKU-A100 与 SKU-A300 近 7 天的广告效率与库存覆盖天数");
   const [biAnswer, setBiAnswer] = useState<AIScenarioResponse | null>(null);
   const [biBusy, setBiBusy] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const canViewCost = profile?.can_view_cost ?? false;
@@ -152,6 +155,7 @@ export function DashboardPage({
         setProfit(null);
         setSettlements([]);
       }
+      setReady(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -224,8 +228,10 @@ export function DashboardPage({
   const [dimensions,setDimensions]=useState(["销售额","按站点原币","近 7 天","按店铺"]);
   const currencies = Array.from(new Set<string>((adsDash?.items ?? []).map((r: {currency:string}) => r.currency)));
 
+  if (!ready) return <DataState title="经营驾驶舱" loading={loading} error={error} retry={loadData}/>;
   return (
     <div className={biTab==="overview"?"bi-desk":"bi-desk v214 d-bi"}>
+      {loading && <div className="workspace-refresh" role="status">正在更新经营驾驶舱…</div>}
       <div className="bi-head">
         <div>
           <div className="bi-heading">
@@ -520,7 +526,7 @@ export function DashboardPage({
                 <span className="text-xs text-[#64748B]">{profit.formula}</span>
               </CardHeader>
               <CardContent className="overflow-x-auto p-0">
-                <table className="w-full min-w-[760px] text-left text-xs">
+                <ResponsiveTable className="w-full min-w-[760px] text-left text-xs">
                   <thead className="bg-slate-50 text-[#64748B]">
                     <tr>
                       <th className="px-4 py-2.5">内部 SKU</th>
@@ -558,7 +564,7 @@ export function DashboardPage({
                       </tr>
                     ))}
                   </tbody>
-                </table>
+                </ResponsiveTable>
               </CardContent>
             </Card>
           )}
@@ -570,12 +576,12 @@ export function DashboardPage({
           <div className="d-pad">
             <div className="d-head"><div><h3>销售总览 · 有效订单样本</h3><p>{adsDash?.date_range} · 以授权站点的销售和广告归因报告为准，按原币分列。</p></div>
               <label>站点 / 币种　<select value={storeCurrency} onChange={e=>filterCurrency(e.target.value)}><option value="">全部</option>{currencies.map(c=><option key={c}>{c}</option>)}</select></label></div>
-            <div className="overflow-auto"><table><thead><tr><th>站点 / 币种</th><th>全店销售额</th><th>归因销售额</th><th>广告花费</th><th>ACOS</th><th>TACOS</th><th>ROAS</th></tr></thead>
-              <tbody>{adsDash?.items.filter((g:any)=>!storeCurrency||storeCurrency===g.currency).map((g:any)=><tr key={g.store_id}><td>{g.store_id} / {g.currency}</td><td>{fmtMoney(g.total_store_sales,g.currency)}</td><td>{fmtMoney(g.attributed_sales,g.currency)}</td><td>{fmtMoney(g.spend,g.currency)}</td><td>{fmtPct(g.acos_pct)}</td><td>{fmtPct(g.tacos_pct,2)}</td><td>{g.roas??"—"}</td></tr>)}</tbody></table></div>
+            <div className="overflow-auto"><ResponsiveTable><thead><tr><th>站点 / 币种</th><th>全店销售额</th><th>归因销售额</th><th>广告花费</th><th>ACOS</th><th>TACOS</th><th>ROAS</th></tr></thead>
+              <tbody>{adsDash?.items.filter((g:any)=>!storeCurrency||storeCurrency===g.currency).map((g:any)=><tr key={g.store_id}><td>{g.store_id} / {g.currency}</td><td>{fmtMoney(g.total_store_sales,g.currency)}</td><td>{fmtMoney(g.attributed_sales,g.currency)}</td><td>{fmtMoney(g.spend,g.currency)}</td><td>{fmtPct(g.acos_pct)}</td><td>{fmtPct(g.tacos_pct,2)}</td><td>{g.roas??"—"}</td></tr>)}</tbody></ResponsiveTable></div>
           </div>
           <div className="d-pad"><div className="d-head"><div><h3>商品与店铺统计</h3><p>按分仓库存关联内部 SKU，授权范围内独立查看。</p></div></div>
-          <table><thead><tr><th>商品</th><th>仓库</th><th>可用</th><th>在途</th></tr></thead>
-          <tbody>{balances.filter(b=>!storeCurrency||b.warehouse_code.includes(storeCurrency==="USD"?"US":"UK")).map(b=><tr key={b.sku_code+b.warehouse_code}><td>{b.sku_code}</td><td>{b.warehouse_code}</td><td>{b.available}</td><td>{b.inbound}</td></tr>)}</tbody></table></div>
+          <ResponsiveTable><thead><tr><th>商品</th><th>仓库</th><th>可用</th><th>在途</th></tr></thead>
+          <tbody>{balances.filter(b=>!storeCurrency||b.warehouse_code.includes(storeCurrency==="USD"?"US":"UK")).map(b=><tr key={b.sku_code+b.warehouse_code}><td>{b.sku_code}</td><td>{b.warehouse_code}</td><td>{b.available}</td><td>{b.inbound}</td></tr>)}</tbody></ResponsiveTable></div>
         </>
       )}
 
@@ -588,7 +594,7 @@ export function DashboardPage({
             <Badge tone="indigo">available = on_hand - reserved - damaged - inspection_hold</Badge>
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
-            <table className="w-full min-w-[720px] text-left text-xs">
+            <ResponsiveTable className="w-full min-w-[720px] text-left text-xs">
               <thead className="bg-slate-50 text-[#64748B]">
                 <tr>
                   <th className="px-4 py-2.5">SKU</th>
@@ -621,7 +627,7 @@ export function DashboardPage({
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ResponsiveTable>
           </CardContent>
         </Card>
       )}
@@ -683,9 +689,9 @@ export function DashboardPage({
       {biTab === "watermarks" && (
         <Card>
           <div className="d-head"><div><h3>数据质量与 ETL 水位</h3><p>演示基准日 2026-12-11 · 原始报告时间与业务时间分别核对。</p></div></div>
-          <div className="overflow-auto"><table><thead><tr><th>数据源</th><th>最后成功水位</th><th>延迟</th><th>状态</th><th>数据范围</th></tr></thead><tbody>
+          <div className="overflow-auto"><ResponsiveTable><thead><tr><th>数据源</th><th>最后成功水位</th><th>延迟</th><th>状态</th><th>数据范围</th></tr></thead><tbody>
           {[["订单","09:42","0 min",stockDate],["广告 7d_click","09:30","12 min",adsDash?.date_range],["库存物流","09:40","2 min",stockDate],...(canViewCost?[["亚马逊结算账单","12-10 15:00",delayedBatch?delayedBatch.delay_hours+"h":"—",delayText]]:[])].map(([k,t,h,scope],i)=><tr key={k}><td>{k}</td><td>{t} PST</td><td>{h}</td><td><Badge tone={i===3&&delayedBatch?"amber":"emerald"}>{i===3&&delayedBatch?"告警":"正常"}</Badge></td><td>{scope||"待核"}</td></tr>)}
-          </tbody></table></div>{canViewCost&&<p className="d-note mt-4">{delayText}</p>}
+          </tbody></ResponsiveTable></div>{canViewCost&&<p className="d-note mt-4">{delayText}</p>}
         </Card>
       )}
 

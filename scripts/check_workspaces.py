@@ -7,30 +7,48 @@ import re
 from playwright.sync_api import expect, sync_playwright
 
 ROLES = {"u-admin": 11, "u-boss": 5, "u-us-ops": 5, "u-us-ads": 4,
-         "u-cs-amy": 2, "u-buyer": 3, "u-warehouse": 2, "u-finance": 5}
+         "u-cs-amy": 2, "u-buyer": 3, "u-warehouse": 2, "u-finance": 5, "u-pm": 7}
 PAGES = [
     ("商品中心", 7, ".sku-table tbody tr"),
-    ("采购供应链", 3, ".vzCompare svg"),
-    ("销售中心", 0, ".vzPair svg"),
+    ("采购供应链", 3, ".replenishment-queue button"),
+    ("销售中心", 0, ".order-table tbody tr"),
     ("广告中心", 8, ".vzDonut svg"),
-    ("库存仓储", 7, ".vzPair svg"),
-    ("物流履约", 6, ".vzCompare svg"),
+    ("库存仓储", 7, ".stock-summary"),
+    ("物流履约", 6, ".v-filters"),
     ("财务中心", 7, ".vzPair svg"),
-    ("售后中心", 6, ".vzDonut svg"),
+    ("售后中心", 6, ".ops-overview summary"),
     ("AI 工作台", 5, "#scenario-morning_brief"),
     ("系统管理", 5, "table tbody tr"),
 ]
 
 
-# V2.14-final HTML, admin, 1270 × 800 CSS pixels.
-# Values are top edges of navigation, KPI row and first main card.
+# Admin, 1270 x 800 CSS pixels. In operational modules the disclosure and
+# first task control are the anchors. Verify the charts separately on expand.
 BASELINE = {
-    "商品中心": (324, 192, 382), "采购供应链": (150, None, 208),
-    "销售中心": (None, 150, 277), "广告中心": (154, 271, 463),
-    "库存仓储": (150, 261, 388), "物流履约": (300, 150, 358),
+    "商品中心": (282, 150, 340), "采购供应链": (150, None, 208),
+    "销售中心": (None, None, 150), "广告中心": (154, 271, 463),
+    "库存仓储": (150, 255, 334), "物流履约": (300, 150, 358),
     "财务中心": (150, 258, 385), "售后中心": (194, None, 258),
-    "AI 工作台": (185, None, 303), "系统管理": (151, None, 208),
+    "AI 工作台": (183, None, 300), "系统管理": (151, None, 208),
 }
+
+DISCLOSURES = {
+    "采购供应链": ".vzCompare svg", "销售中心": ".vzPair svg", "库存仓储": ".vzPair svg",
+    "物流履约": ".vzCompare svg", "售后中心": ".vzDonut svg",
+}
+
+
+def check_overview(main, name):
+    details = main.locator(".ops-overview").first
+    chart = details.locator(DISCLOSURES[name]).first
+    expect(details).not_to_have_attribute("open", "")
+    expect(chart).not_to_be_visible()
+    summary = details.locator(":scope > summary")
+    summary.click()
+    expect(chart).to_be_visible()
+    assert chart.bounding_box()["width"] > 150, name
+    summary.click()
+    expect(chart).not_to_be_visible()
 
 
 def check_layout(main, name):
@@ -38,27 +56,27 @@ def check_layout(main, name):
     assert header, name
     for key, value in (("x", 214), ("y", 84), ("width", 1038)):
         assert abs(header[key] - value) <= 2, (name, key, header)
-    for selector, top in zip(("nav", ".vzKpi", ".vzCard, .v-card"), BASELINE[name]):
+    anchor = ".ops-overview" if name in DISCLOSURES and name != "销售中心" else ".vzCard, .v-card"
+    for selector, top in zip(("nav", ".vzKpi", anchor), BASELINE[name]):
         if top is None:
             continue
         box = main.locator(selector).first.bounding_box()
         assert box and abs(box["y"] - top) <= 2, (name, selector, top, box)
 
 
-# The first major panel varies by tab. The Y coordinate comes from the
-# corresponding section in the local V2.14-final prototype, in CSS pixels.
+# The first major panel varies by tab. Keep the original anchors for unchanged screens.
 DETAILS = {
     0: [(".d-pad", 295), (".d-note", 305), (".v-card", 295), (".v-card", 295),
         (".bi-panel", 295), (".v-card", 295)],
-    1: [(".v-card", y) for y in (444, 461, 509, 489, 444, 444)],
+    1: [(".v-card", y) for y in (402, 420, 468, 447, 402, 402)],
     2: [(".v-card", 208), (".d-pad", 208)],
     4: [(".v-card", y) for y in (262, 319, 262, 262, 262, 262, 262)],
     5: [(".v-card", 332)] * 6,
     6: [(".v-card", y) for y in (358, 464, 358, 358, 514)],
     7: [(".v-card", y) for y in (545, 420, 527, 420, 527, 499)],
-    8: [(".v-card", 323), (".return-orders", 84), (".vzPair", 258),
+    8: [(".v-card", 323), (".return-orders", 84), (".ops-overview", 258),
         (".v-card", 383), (".d-note", 258)],
-    9: [(".v-card", 241), (".v-row", 241), (".v-card", 241), (".v-card", 241)],
+    9: [(".v-card", 239), (".v-row", 239), (".v-card", 239), (".v-card", 239)],
     10: [(".v-card", 208)] * 4,
 }
 
@@ -118,6 +136,8 @@ def check(page, url, output, all_roles, details=None):
                 expect(main.locator(ready).first).to_be_visible()
                 if page.viewport_size["width"] == 1270:
                     check_layout(main, name)
+                if name in DISCLOSURES:
+                    check_overview(main, name)
                 if output:
                     output.mkdir(exist_ok=True, parents=True)
                     page.screenshot(path=output / (name + ".png"), animations="disabled")
@@ -186,11 +206,18 @@ def check_actions(page):
     close()
 
     open_page("销售中心")
-    chips = main.locator(".v-strip button")
-    expect(chips).to_have_count(4)
+    chips = main.locator(".order-queues button")
+    expect(chips).to_have_count(6)
     for chip in chips.all():
         chip.click()
-        expect(main.locator("table tbody tr")).to_have_count(int(chip.locator("b").inner_text()))
+        count = int(chip.locator("b").inner_text())
+        expect(main.locator(".order-table tbody tr")).to_have_count(min(count, 20))
+        if count:
+            expect(main.locator(".order-pages")).to_contain_text(f"共 {count} 条")
+        else:
+            expect(main.locator(".list-empty")).to_be_visible()
+    chips.first.click()
+    main.locator(".ops-overview > summary").click()
     point = main.locator(".vzPlot [data-vtip]").first
     point.focus()
     expect(page.locator(".vzHint")).to_be_visible()
@@ -213,6 +240,7 @@ def check_actions(page):
     close()
 
     open_page("AI 工作台")
+    main.get_by_role("button", name="人工测试中心").click()
     for label, count in [("全站功能核对表", 123), ("28 个 AI 需求包", 28)]:
         main.get_by_role("button", name=label).click()
         expect(dialog.locator("tbody tr")).to_have_count(count)

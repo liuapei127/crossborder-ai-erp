@@ -27,13 +27,13 @@ CASES = [
     (26, 6, 2, "标记异常", 670),
     (27, 6, 2, "登记运费账单", 670),
     (18, 7, 3, "发起供应商请款", 670),
-    (19, 9, 0, "全站功能核对表", 670),
-    (20, 9, 0, "28 个 AI 需求包", 670),
+    (19, 9, 4, "全站功能核对表", 670),
+    (20, 9, 4, "28 个 AI 需求包", 670),
     (21, 10, 0, "新增演示员工", 670),
     (22, 10, 0, "重置密码", 670),
     (23, 0, 2, "调整目标", 670),
     (24, 0, 0, "待办", 548),
-    (25, 0, 0, "全局 Copilot", 548),
+    (25, 0, 0, "全局 Copilot", 1180),
 ]
 
 
@@ -70,6 +70,11 @@ def check(page, url, output):
         expect(dialog).to_be_visible()
         if index == 0:
             expect(dialog.locator(".d-balance")).to_be_visible()
+        if index == 25:
+            prompt = dialog.get_by_role("textbox", name="向 Copilot 提问")
+            prompt.fill("查询英国站 SKU-A400 的库存和利润")
+            assert prompt.bounding_box()["width"] >= 1000
+            assert prompt.evaluate("e => e.scrollWidth <= e.clientWidth")
         page.wait_for_timeout(220)
         box = dialog.bounding_box()
         print(round(box["width"]), round(box["height"]), flush=True)
@@ -93,6 +98,12 @@ def check(page, url, output):
         page.set_viewport_size({"width": 390, "height": 740})
         page.wait_for_timeout(120)
         assert dialog.evaluate("d=>d.getBoundingClientRect().right<=innerWidth && d.scrollWidth<=d.clientWidth+1"), label
+        if index == 25:
+            short_height = prompt.bounding_box()["height"]
+            prompt.fill("查询英国站 SKU-A400 的库存和利润，并按仓库列出最近七天的库存变化。")
+            assert prompt.bounding_box()["height"] > short_height
+            assert prompt.evaluate("e => e.scrollWidth <= e.clientWidth && e.scrollHeight <= e.clientHeight + 1")
+            assert dialog.locator("footer").evaluate("e => e.scrollWidth <= e.clientWidth")
         page.set_viewport_size({"width": 1270, "height": 800})
         page.keyboard.press("Escape")
         expect(dialog).not_to_be_visible()

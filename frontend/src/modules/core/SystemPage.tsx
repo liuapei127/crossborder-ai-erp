@@ -1,4 +1,5 @@
-import { Head } from "@/components/ui/Workspace";
+import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
+import { DataState, Head } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
 import { CheckCircle2, RefreshCw, Search, UserCog } from "lucide-react";
 import {
@@ -45,6 +46,7 @@ const ALL_ACTIONS: { key: string; label: string }[] = [
   { key: "purchase", label: "采购建单核价 (purchase)" },
   { key: "stock", label: "出入库盘点 (stock)" },
   { key: "refund", label: "财务记账退款 (refund)" },
+  { key: "coordinate", label: "产品协同结案 (coordinate)" },
 ];
 
 export function SystemPage({
@@ -61,7 +63,8 @@ export function SystemPage({
   const [q, setQ] = useState("");
   const [resultFilter, setResultFilter] = useState("");
   const [prefixFilter, setPrefixFilter] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -93,6 +96,7 @@ export function SystemPage({
       setUsers(uRes.items);
       setRoles(rRes.items);
       setLogs(lRes.items);
+      setReady(true);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -159,14 +163,14 @@ export function SystemPage({
     try {
       await apiFetch(`/api/system/roles/${r.role}`, {
         method: "PUT",
-        body: JSON.stringify({
+        body: JSON.stringify(r.role === "admin" ? { home_module: r.home_module } : {
           allowed_modules: r.allowed_modules,
           allowed_actions: r.allowed_actions,
           home_module: r.home_module,
           sop_hint: r.sop_hint,
         }),
       });
-      setNotice(`已保存岗位「${r.title} (${r.role})」权限矩阵，对应账号重登或刷新后立即生效`);
+      setNotice(r.role === "admin" ? "管理员首页已保存，权限保持不变" : `已保存岗位「${r.title} (${r.role})」权限矩阵，对应账号重登或刷新后立即生效`);
       onPermissionsChanged();
       await loadAll();
     } catch (e) {
@@ -180,10 +184,12 @@ export function SystemPage({
 
   const [resetUser,setResetUser]=useState<DemoUser|null>(null);
   const [password,setPassword]=useState("");
+  const passwordLength = Array.from(password.trim()).length;
+  const passwordValid = passwordLength >= 6 && passwordLength <= 128;
   async function resetPassword(){
-    if(!resetUser||!password)return;
+    if(!resetUser||!passwordValid)return;
     try{
-      await apiFetch("/api/system/users/"+resetUser.id,{method:"PATCH",body:JSON.stringify({password})});
+      await apiFetch("/api/system/users/"+resetUser.id,{method:"PATCH",body:JSON.stringify({password: password.trim()})});
       setNotice("已更新 "+resetUser.username+" 的演示登录密码");
       setResetUser(null);setPassword("");await loadAll();
     }catch(e){setErr(e instanceof Error?e.message:String(e))}
@@ -191,15 +197,18 @@ export function SystemPage({
   const [roleKey,setRoleKey]=useState("");
   const [scopeUser,chooseScope]=useState("");
   const scoped=users.find(u=>u.id===scopeUser)??users.find(u=>u.role!=="admin");
-  const activeRole=roles.find(r=>r.role===roleKey)??roles.find(r=>r.role!=="admin");
+  const activeRole=roles.find(r=>r.role===roleKey)??roles.find(r=>r.role!=="admin")??roles[0];
+  if (!ready) return <DataState title="系统管理" loading={loading} error={err} retry={loadAll}/>;
   return (
     <div className="v214 system">
+      {loading && <div className="workspace-refresh" role="status">正在更新系统管理…</div>}
       <Head title="系统管理" sub="组织、授权与审计 · 本地演示"/>
       {resetUser&&<AccessibleModal title={"重置密码 · "+resetUser.display_name} onClose={()=>{setResetUser(null);setPassword("")}}
         footer={<><Button variant="outline" onClick={()=>{setResetUser(null);setPassword("")}}>取消</Button>
-        <Button disabled={password.trim().length<6} onClick={()=>void resetPassword()}>确认保存</Button></>}>
-        <label className="mt-4"><span>演示密码（至少 6 位）</span>
-        <input className={erpInputClass} type="password" autoComplete="new-password" placeholder="新密码" value={password} onChange={e=>setPassword(e.target.value)} maxLength={128}/></label>
+        <Button disabled={!passwordValid} onClick={()=>void resetPassword()}>确认保存</Button></>}>
+        <label className="mt-4"><span>演示密码（去掉首尾空格后 6 至 128 个字符）</span>
+        <input className={erpInputClass} type="password" autoComplete="new-password" placeholder="新密码" value={password} onChange={e=>setPassword(e.target.value)} aria-invalid={!!password && !passwordValid}/></label>
+        {password && !passwordValid && <p role="status" className="text-rose-700">{passwordLength > 128 ? "密码超过 128 个字符，请缩短后再保存。" : "请至少输入 6 个有效字符。"}</p>}
         {err&&<p role="alert">{err}</p>}
       </AccessibleModal>}
       <SubTabs
@@ -241,7 +250,7 @@ export function SystemPage({
             </Button>
         </CardHeader>
         <CardContent>
-          <table className="min-w-[720px]">
+          <ResponsiveTable className="min-w-[720px]">
             <thead><tr>{["员工","账号","岗位","数据范围","状态","账号操作"].map(x=><th key={x}>{x}</th>)}</tr></thead>
             <tbody>{users.map(u=><tr key={u.id}>
               <td>{u.display_name.split("·")[0]}</td><td>{u.username}</td><td>{u.job_title||u.role}</td>
@@ -250,15 +259,15 @@ export function SystemPage({
               <td><Button size="sm" disabled={u.id==="u-admin"} variant="outline" onClick={()=>void quickToggleStatus(u)}>{u.status==="disabled"?"启用":"停用"}</Button>
               <Button size="sm" variant="outline" onClick={()=>setResetUser(u)}>重置密码</Button></td>
             </tr>)}</tbody>
-          </table>
+          </ResponsiveTable>
         </CardContent>
       </Card>}
       {tab==="rules"&&<Card>
         <CardHeader>订单规则、业务配置与审批路线<p className="text-xs">审批分工取自当前角色授权。更改权限请前往「角色与菜单权限」。</p></CardHeader>
         <CardContent>
-          <table className="min-w-[620px]"><thead><tr><th>业务</th><th>发起岗位</th><th>复核或执行岗位</th><th>生效条件</th></tr></thead>
+          <ResponsiveTable className="min-w-[620px]"><thead><tr><th>业务</th><th>发起岗位</th><th>复核或执行岗位</th><th>生效条件</th></tr></thead>
           <tbody>{[["采购订单","purchase","final","审批通过后方可收货"],["请款与付款","final","refund","终审后由财务登记水单，审批与付款分离"],["广告变更","ads","final","草稿经终审生效"],["售后退款","ops","refund","核对原收、已退与在审占额"]].map(([name,first,last,note])=>
-            <tr key={name}><td>{name}</td>{[first,last].map(k=><td key={k}>{roles.filter(r=>r.allowed_actions.includes(k)).map(r=>r.title).join(" / ")||"未授权"}</td>)}<td>{note}</td></tr>)}</tbody></table>
+            <tr key={name}><td>{name}</td>{[first,last].map(k=><td key={k}>{roles.filter(r=>r.allowed_actions.includes(k)).map(r=>r.title).join(" / ")||"未授权"}</td>)}<td>{note}</td></tr>)}</tbody></ResponsiveTable>
         </CardContent>
       </Card>}
       {tab==="scope" && (
@@ -286,7 +295,7 @@ export function SystemPage({
             <span className="text-xs text-[#64748B]">修改店铺或仓库范围后立即写入审计日志并实时过滤 API 与 AI 工具</span>
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
-            <table className="w-full min-w-[820px] text-left text-xs">
+            <ResponsiveTable className="w-full min-w-[820px] text-left text-xs">
               <thead className="bg-slate-50 text-[#64748B]">
                 <tr>
                   <th className="px-4 py-2.5">账号 / 姓名</th>
@@ -358,7 +367,7 @@ export function SystemPage({
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ResponsiveTable>
           </CardContent>
         </Card>
       )}
@@ -375,7 +384,7 @@ export function SystemPage({
                     <label className="flex items-center gap-1.5 text-xs text-[#64748B]">
                       默认着陆模块:
                       <select
-                        disabled={isAdmin}
+                        aria-label={`${r.title}默认首页`}
                         value={r.home_module}
                         onChange={(e) => updateLocalRole(r.role, { home_module: e.target.value as NavModuleKey })}
                         className={erpSelectClass}
@@ -387,8 +396,8 @@ export function SystemPage({
                         ))}
                       </select>
                     </label>
-                    <Button size="sm" disabled={isAdmin} onClick={() => void saveRole(r)}>
-                      {isAdmin ? "总控角色锁定全权" : "保存角色权限"}
+                    <Button size="sm" onClick={() => void saveRole(r)}>
+                      {isAdmin ? "保存管理员首页" : "保存角色权限"}
                     </Button>
                   </div>
                 </CardHeader>
@@ -531,7 +540,7 @@ export function SystemPage({
             </div>
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
-            <table className="w-full min-w-[820px] text-left text-xs">
+            <ResponsiveTable className="w-full min-w-[820px] text-left text-xs">
               <thead className="bg-slate-50 text-[#64748B]">
                 <tr>
                   <th className="px-4 py-2.5">时间</th>
@@ -566,7 +575,7 @@ export function SystemPage({
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ResponsiveTable>
           </CardContent>
         </Card>
       )}

@@ -29,21 +29,54 @@ git status --short
 ### 2. 配置环境变量（可选，不填 Key 也可离线跑降级模式）
 
 ```powershell
-Copy-Item .env.example .env
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 # 在 .env 中填入 DASHSCOPE_API_KEY 即可启用真实 Qwen（qwen-plus / qwen-turbo）
 ```
 
 ### 3. 启动后端（FastAPI + LangGraph + Hybrid RAG）
 
+本机根目录 `.env` 已设置 `DATABASE_TARGET=demo`。直接启动 FastAPI 使用 `DEMO_DATABASE_URL` 中的 `erp_demo` 账号连接 `crossborder_erp_demo`。主库、演示库和测试库分别配置连接地址和密码。新环境见[数据库准备与迁移](./docs/V2.14-验收与演示.md#mysql-演示库)。
+
+手动启动 MySQL 演示后端时，在同一 PowerShell 窗口执行以下命令（固定端口 `8001`，避免与本机 `8000` 端口冲突；已安装 Milvus 时请勿运行不带 `--extra milvus` 的 `uv sync`/`uv run`）：
+
 ```powershell
 cd backend
-uv sync --extra dev
-uv run uvicorn app.main:app --reload --port 8000
+$env:DATABASE_TARGET = 'demo'
+$env:PYTHONUTF8 = '1'
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8001
 ```
 
-- Swagger 接口文档：`http://localhost:8000/docs`
-- 空库首次启动会自动初始化。`uv run python -m app.seed` 会重建数据表，只在需要清空演示数据时使用。
-- 自动化测试会重建所连数据库，请使用[独立测试库](./docs/V2.14-验收与演示.md#独立测试库)。
+- Swagger 接口文档：`http://127.0.0.1:8001/docs`
+- MySQL 启动时只检查表是否齐全，缺表时由管理员完成结构迁移。结构完整的空演示库可显式运行 `uv run python -m app.seed` 填入期初样本。已有数据时命令会拒绝执行。
+- 未设置 `DATABASE_TARGET` 时，手动启动使用 `DATABASE_URL` 原地址。仅使用本地 SQLite 沙盒时，保留示例中的 `erp_demo.db` 配置，跳过上面的演示目标设置，首次运行先执行 `app.seed`。
+- 自动化测试仅使用 [MySQL 专用测试库](./docs/V2.14-验收与演示.md#mysql-专用测试库)。
+
+#### 可选的 Milvus 2.5 知识库
+
+默认 `RAG_BACKEND=local` 使用 BM25 与内存 TF-IDF。启用 Milvus 时，将上面的同步命令换成 `uv sync --extra dev --extra milvus`。仅同步 dev 会移除可选依赖。先确认 19530 映射到预期的独立 Milvus，模型 `BAAI/bge-large-zh-v1.5` 已完整缓存，也可以把 `BGE_MODEL_PATH` 指向本地模型目录。模型只从本机加载，知识问答仍沿用 Qwen 配置，启用时会将问题和命中的片段交给对话模型。
+
+在根目录 `.env` 设置 `RAG_BACKEND=milvus`、`MILVUS_URI=http://127.0.0.1:19530` 和 `DATABASE_TARGET=demo`。若启用认证，在本机配置 `MILVUS_TOKEN`。从 backend 目录执行以下命令。
+
+```powershell
+uv sync --extra dev --extra milvus
+uv run --extra milvus python -m app.index_knowledge
+```
+
+索引命令仅处理 docs 中的《业务名词》和《业务流程》。按 MySQL 目标选取同名的 Milvus 逻辑库，演示库为 `crossborder_erp_demo`，主库为 `crossborder_erp`，APP_ENV=test 时为 `crossborder_erp_test`。逻辑库分开，账号权限另由 Milvus 管理。pytest 默认只用本地检索，不会连接 Milvus。
+
+每个知识版本对应一个 `erp_knowledge_<摘要>` 集合，向量为 1024 维，使用 FLAT 和 COSINE。中断后可重复执行以补齐缺失片段。文档、切片或模型路径变化后重新建索引并重启后端，旧集合保留。更换模型权重时应使用新的模型目录。后端启动不建库、不写向量。
+
+在 AI 工作台的 Hybrid RAG 页检索后，查看实际检索方式。首次检索会加载本地模型，加载耗时取决于硬件。`/api/health` 的 `rag_backend` 可为 `pending`（尚未连接）、`milvus`、`fallback`（模型、集合或服务不可用，30 秒后下次检索再试）或 `local`。词表直接命中时，检索接口返回 `retrieval_mode=glossary`，其余结果通过 RRF 融合。索引只包含公共文档，不要将受限资料放入这两个文件。
+
+#### 知识库管理中心
+
+进入 **AI 工作台 → 知识库管理中心**。两份随系统发布的手册只读。管理员选择「上传文档」，指定岗位并确认发布。支持 UTF-8 的 MD、TXT、文字版 PDF 和 DOCX 正文与表格，每份不超过 5 MB、5 万字、200 个切片，PDF 最多 100 页。扫描件需要先做文字识别。首次使用本机模型会较慢，完成前请保留弹窗。
+
+- 文档默认仅管理员可见。指定岗位后管理员仍可维护。普通用户按角色查阅当前版本，无权查看其他版本或归档文档。原有工作台菜单权限不变，未开放工作台的岗位可通过全局 Copilot 询问授权内容，例如「海外仓交接流程是什么？」。
+- 点击文档名可预览提取的正文和切片、调整岗位、重建向量或归档。上传新版不改变岗位，版本切换也不会恢复旧权限。归档立即退出检索，恢复后沿用当前可见范围。归档不会物理清除历史或向量。
+- 启用 Milvus 时，发布必须完成向量写入与校验。系统按岗位及当前版本过滤后搜索，服务故障时可降级为本地检索。上传资料采用本地摘录，命中片段不传给 Qwen，Trace 不留摘录。不要把真实机密或凭据放入演示系统，演示身份由客户端选择，不提供生产级身份认证。
+- 单机存储目录为 `backend/data/knowledge/<环境库名>/`，可用 `KNOWLEDGE_DIR` 配置上级目录。备份时保留目录清单与各版本 JSON，系统保留提取的文字，不保存上传的二进制文件。Milvus 同名逻辑库的 `erp_managed_knowledge_v1` 只存版本键、切片键及向量，首次发布时自动建集合。MySQL 的 `audit_logs` 记录变更。仅执行 `app.index_knowledge` 不会更新上传资料。
+- 新增接口位于 `/api/ai/knowledge/documents`，GET 列表和详情，POST 表单上传，PATCH 变更权限、版本或归档状态。提交变更时携带列表中的 revision，版本冲突返回 409。使用 `uv run --extra dev --extra milvus pytest tests/test_knowledge_center.py tests/test_milvus_rag.py` 验收，前提为配置好专用 MySQL 测试库。
 
 ### 4. 启动前端（React 19 + Vite + Tailwind）
 
@@ -53,7 +86,7 @@ pnpm.cmd install
 pnpm.cmd run dev
 ```
 
-- 浏览器访问：`http://localhost:5173`
+- 浏览器访问：`http://127.0.0.1:5174`（默认固定 `5174` 端口并代理 `/api` 到 `http://127.0.0.1:8001`）
 
 ---
 

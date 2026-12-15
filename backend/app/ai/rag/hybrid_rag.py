@@ -10,7 +10,8 @@ Hybrid RAG 知识检索引擎（BM25 关键词检索 + 向量余弦检索 + RRF 
 - 无证据拒答机制：最高相关度低于阈值时返回 found=False，严禁大模型编造公司政策。
 """
 
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 import logging
@@ -26,6 +27,9 @@ from rank_bm25 import BM25Okapi
 from app.core.config import settings
 from .chunking import sections
 from .milvus_store import MilvusIndex, encoder_fingerprint
+from .query_rewrite import expand_query
+from .reranker import rerank
+from .timing import measure, stage
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +84,10 @@ class HybridRAGEngine:
         self._backends: Counter[str] = Counter()
         self._hits = self._fallbacks = 0
         self._latencies: deque[float] = deque(maxlen=1024)
+        self._stages: dict[str, deque[float]] = {}
+        self._scope_lock = Lock()
+        self._scopes = OrderedDict()
+        self._scope_hits = 0
         self._terms: dict[str, tuple[int, str]] = {}
 
     def _use_milvus(self) -> bool:
@@ -205,6 +213,9 @@ class HybridRAGEngine:
         return self._prepare(all_chunks)
 
     def _prepare(self, all_chunks: list[DocChunk]) -> int:
+        with self._scope_lock:
+            self._scopes.clear()
+        self._terms.clear()
         self.chunks = all_chunks
         for i, chunk in enumerate(self.chunks):
             if chunk.source_file == "业务名词.md" and "英文缩写" in chunk.heading:
@@ -241,7 +252,13 @@ class HybridRAGEngine:
         """Lifetime counts and nearest-rank percentiles over the last 1024 requests."""
         with self._metrics_lock:
             samples = sorted(self._latencies) or [0.0]
+            stages = {}
+            for name, durations in self._stages.items():
+                ordered = sorted(durations)
+                stages[name] = {"samples": len(ordered), "p50_ms": ordered[math.ceil(len(ordered)*.50)-1],
+                                "p95_ms": ordered[math.ceil(len(ordered)*.95)-1]}
             return {
+                "stages": stages, "lexical_cache_hits": self._scope_hits,
                 "count": self._backends.total(), "hit": self._hits,
                 "backend": dict(self._backends), "fallback": self._fallbacks,
                 "p50_ms": samples[math.ceil(len(samples) * .50) - 1],
@@ -252,28 +269,86 @@ class HybridRAGEngine:
         started = time.perf_counter()
         result = {}
         try:
-            result = self._search(query, top_k, extra)
+            with measure() as times:
+                result = self._search(query, top_k, extra)
             return result
         finally:
             backend = result.get("rag_backend", "error")
             with self._metrics_lock:
+                for name, duration in times.items():
+                    if name not in self._stages:
+                        self._stages[name] = deque(maxlen=1024)
+                    self._stages[name].append(duration)
                 self._backends[backend] += 1
                 self._hits += bool(result.get("found"))
                 self._fallbacks += backend == "fallback" or bool(result.get("partial_fallback"))
                 self._latencies.append((time.perf_counter() - started) * 1000)
+
+    def _lexical_scope(self, extra: list[DocChunk]) -> HybridRAGEngine:
+        # Reattach only the current request's authorized chunks, in exact row order.
+        chunks = self.chunks + extra
+        key = tuple((c.chunk_id, tuple(c.tokens)) for c in extra)
+        with self._scope_lock:
+            now = time.monotonic()
+            while self._scopes and next(iter(self._scopes.values()))[0] <= now:
+                self._scopes.popitem(last=False)
+            if key in self._scopes:
+                scoped = copy(self._scopes[key][1])
+                with self._metrics_lock:
+                    self._scope_hits += 1
+            else:
+                scoped = HybridRAGEngine()
+                scoped._prepare(chunks)
+                if len(extra) <= 1000:
+                    cached = copy(scoped)
+                    cached.chunks = []
+                    self._scopes[key] = (now + 300, cached)
+                    if len(self._scopes) > 8:
+                        self._scopes.popitem(last=False)
+            scoped.chunks = chunks
+            return scoped
 
     def _search(self, query: str, top_k: int, extra: list[DocChunk] | None) -> dict[str, Any]:
         self.ensure_indexed()
         top_k = max(0, min(int(top_k), 10))
         if top_k == 0 or not _tokenize_mixed(query):
             return {"found": False, "total_indexed_chunks": len(self.chunks), "hits": [], "retrieval_mode": "empty", "rag_backend": self.status()}
-        scoped = self
-        if extra:
-            # Build a request-local lexical corpus. No private document enters the global engine.
-            scoped = HybridRAGEngine()
-            scoped._prepare(self.chunks + extra)
-        semantic = self._semantic_hits(query, top_k * 4, extra) if extra else self._semantic_hits(query, top_k * 4)
-        result = scoped._rank(query, top_k, semantic)
+        with stage('rewrite'):
+            expanded = query if POLICY_TOPICS.search(query) else expand_query(query)
+        with stage('lexical_index'):
+            scoped = self._lexical_scope(extra) if extra else self
+        with stage('semantic_total'):
+            limit = max(32, top_k * 4)
+            semantic = self._semantic_hits(expanded, limit, extra) if extra else self._semantic_hits(expanded, limit)
+        with stage('lexical_fusion'):
+            result = scoped._rank(query, top_k, semantic, expanded=expanded)
+            original = []
+            if expanded != query and result['retrieval_mode'] != 'glossary':
+                # A second lexical pass preserves original wording without another vector RPC.
+                original = scoped._rank(query, top_k, None)['hits']
+        with stage('rerank'):
+            hits = result['hits']
+            if expanded != query and result['retrieval_mode'] != 'glossary':
+                known = {h['chunk_id'] for h in hits}
+                hits.extend(h for h in original if h['chunk_id'] not in known)
+                initial = {h['chunk_id']: i for i, h in enumerate(hits)}
+                ranked = rerank(query, expanded, hits)
+                positions = {h['chunk_id']: i for i, h in enumerate(ranked)}
+                hits = sorted(hits, key=lambda h: initial[h['chunk_id']] * 2 + positions[h['chunk_id']])
+                # Prefer distinct sections; keep repeated chunks available to fill spare slots.
+                seen = set()
+                distinct, rest = [], []
+                for h in hits:
+                    section = (h['source_file'], h['heading'])
+                    (rest if section in seen else distinct).append(h)
+                    seen.add(section)
+                hits = distinct + rest
+                if original and top_k > 1 and original[0]['chunk_id'] not in {h['chunk_id'] for h in hits[:top_k]}:
+                    direct = next(h for h in hits if h['chunk_id'] == original[0]['chunk_id'])
+                    hits.remove(direct)
+                    hits.insert(top_k - 1, direct)
+                result['found'] = bool(hits)
+            result['hits'] = hits[:top_k]
         if semantic is None and self._use_milvus():
             result["rag_backend"] = "fallback"
         return result
@@ -319,8 +394,9 @@ class HybridRAGEngine:
                 end = boundary + 1
         return content[start:end].strip()
 
-    def _rank(self, query: str, top_k: int, semantic: dict[int, float] | None) -> dict[str, Any]:
-        q_tokens = _tokenize_mixed(query)
+    def _rank(self, query: str, top_k: int, semantic: dict[int, float] | None,
+              *, expanded: str | None = None) -> dict[str, Any]:
+        q_tokens = _tokenize_mixed(expanded or query)
         if not q_tokens or not self.chunks or self._bm25 is None or self._matrix is None or self._idf is None:
             return {"found": False, "hits": [], "retrieval_mode": "empty", "rag_backend": self.status()}
 
@@ -344,7 +420,7 @@ class HybridRAGEngine:
         local_scores = vec_scores
         fallback_rows = getattr(semantic, "fallback_rows", set())
         if semantic is not None:
-            vec_scores = np.zeros(len(self.chunks), dtype=np.float32)
+            vec_scores = np.zeros(len(self.chunks), dtype=np.float64)
             for idx, score in semantic.items():
                 vec_scores[idx] = score
             for idx in fallback_rows:
@@ -408,7 +484,7 @@ class HybridRAGEngine:
                 "vector_score": round(vec_s, 3),
                 "rrf_score": round(float(rrf_scores[idx]), 5),
             })
-            if len(hits) >= top_k:
+            if len(hits) >= (16 if expanded else top_k):
                 break
 
         return {

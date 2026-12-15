@@ -1,3 +1,4 @@
+import { AIMarkdownReport } from "@/components/ai/AIMarkdownReport";
 import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -160,7 +161,7 @@ export function AIPanel({ title, result, loading, error, onDraftExecuted, procur
                   : "border-rose-200 bg-rose-50 text-rose-800"
               }`}
             >
-              {result.summary}
+              {result.evidence.some(e => e.source_type === 'rag_document') ? <AIMarkdownReport content={result.summary} /> : result.summary}
             </div>
 
             {/* HITL Draft Approval Box */}
@@ -235,7 +236,7 @@ export function AIPanel({ title, result, loading, error, onDraftExecuted, procur
                             {ev.source_type}:{ev.source_id}
                           </td>
                           <td className="px-3 py-2 font-medium text-slate-800">{ev.metric}</td>
-                          <td className="px-3 py-2 font-semibold text-indigo-700">
+                          <td className={ev.source_type === "rag_document" ? "max-w-[min(52rem,60vw)] whitespace-pre-wrap break-words px-3 py-2" : "px-3 py-2 font-semibold text-indigo-700"}>
                             {String(ev.value)} {ev.currency || ev.unit || ""}
                           </td>
                           <td className="px-3 py-2 text-slate-600">{ev.calculation_note || ev.time_range || "-"}</td>

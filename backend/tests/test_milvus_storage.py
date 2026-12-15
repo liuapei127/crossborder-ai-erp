@@ -45,15 +45,20 @@ def test_sources_retry_independently(client):
     client.query.assert_not_called()
     current = store.managed_collection_name('a')
     extra = [chunk('a#1', current), chunk('b#1', ''), chunk('c#1', 'wrong'), chunk('legacy#1')]
-    client.search.side_effect = [[[{'chunk_id': 'a#1', 'distance': .9}]], TimeoutError()]
+    def initial(name, **kwargs):
+        if name == current:
+            return [[{'chunk_id': 'a#1', 'distance': .9}]]
+        raise TimeoutError()
+    client.search.side_effect = initial
     scores = reader.search('q', 3, extra)
     assert scores == {1: .9} and scores.fallback_rows == {0, 2, 3, 4}
     client.query.return_value = [{'chunk_id': 'manual'}]
-    client.search.side_effect = [[[]], [[]], [[{'chunk_id': 'legacy#1', 'distance': .7},
-                                              {'chunk_id': 'b#1', 'distance': 1}]]]
+    client.search.reset_mock()
+    client.search.side_effect = lambda name, **kw: [[{'chunk_id': 'legacy#1', 'distance': .7},
+        {'chunk_id': 'b#1', 'distance': 1}]] if name == store.MANAGED_COLLECTION else [[]]
     scores = reader.search('q', 3, extra)
     assert scores == {4: .7} and scores.fallback_rows == {2, 3}
-    assert client.search.call_args.kwargs['filter'] == 'revision in ["legacy"]'
+    assert any(c.kwargs.get('filter') == 'revision in ["legacy"]' for c in client.search.call_args_list)
 
 
 def test_empty_vs_unavailable(client):

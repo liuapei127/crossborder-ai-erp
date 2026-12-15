@@ -1,3 +1,4 @@
+import { KnowledgeCenter } from "./KnowledgeCenter";
 import { IndexDialog, BatchPanel } from "./WorkbenchTools";
 import type { NavModuleKey } from "@/lib/api";
 import { useWorkspace } from "@/components/ui/WorkspaceContext";
@@ -8,7 +9,6 @@ import {
   BookOpen,
   CheckCircle2,
   Play,
-  Search,
   ShieldCheck,
   Wrench,
 } from "lucide-react";
@@ -100,9 +100,7 @@ export function AIWorkbenchPage({
   const [runResult, setRunResult] = useState<AIScenarioResponse | null>(null);
   const [runBusy, setRunBusy] = useState(false);
 
-  const [ragQuery, setRagQuery] = useState("可用库存公式与 request_key 幂等签收");
-  const [ragHits, setRagHits] = useState<any[]>([]);
-  const [ragSearched, setRagSearched] = useState(false);
+  const [initialQuery, setInitialQuery] = useState("");
 
   const [checks, setChecks] = useState<CheckResult[]>([]);
   const [runningChecks, setRunningChecks] = useState(false);
@@ -145,21 +143,6 @@ export function AIWorkbenchPage({
       document.getElementById("scenario-" + deepLink.refId)?.scrollIntoView({block: "center"});
     }
   }, [deepLink, registry, tab]);
-
-  async function searchRag(qOverride?: string) {
-    const query = (qOverride ?? ragQuery).trim();
-    if (!query) return;
-    setRagQuery(query);
-    try {
-      const res = await apiFetch<{ found: boolean; hits: any[] }>(
-        `/api/ai/knowledge/search?q=${encodeURIComponent(query)}&top_k=4`,
-      );
-      setRagHits(res.hits || []);
-      setRagSearched(true);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
-    }
-  }
 
   async function handleDraftDecision(id: string, approved: boolean) {
     setMsg(null);
@@ -386,7 +369,7 @@ export function AIWorkbenchPage({
       <div className="work-groups" style={{marginBottom:tab==="agents"?20:15}}>
         <section><b>AI 协作</b><nav className="v-tabs" aria-label="AI 协作">
           <button aria-current={tab==="agents"?"page":undefined} onClick={()=>setTab("agents")}>{visibleAgents.length} Agent 与跨模块协调</button>
-          <button aria-current={tab==="rag"?"page":undefined} onClick={()=>setTab("rag")}>Hybrid RAG 知识库</button>
+          <button aria-current={tab==="rag"?"page":undefined} onClick={()=>{setInitialQuery("");setTab("rag")}}>知识库管理中心</button>
           <button aria-current={tab==="approvals"||tab==="traces"?"page":undefined} onClick={()=>setTab("approvals")}>HITL 审批与 Trace</button>
         </nav></section>
         {isAdmin&&<section><b>工具箱</b><nav className="v-tabs" aria-label="工具箱">
@@ -534,7 +517,7 @@ export function AIWorkbenchPage({
                   variant="outline"
                   onClick={() => {
                     setTab("rag");
-                    void searchRag(kw);
+                    setInitialQuery(kw);
                   }}
                 >
                   <BookOpen className="h-3.5 w-3.5 text-indigo-600" />
@@ -641,65 +624,7 @@ export function AIWorkbenchPage({
         </div>
       )}
 
-      {/* Tab 3: Hybrid RAG */}
-      {tab === "rag" && (
-        <Card>
-          <CardHeader className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <BookOpen className="h-4 w-4 text-indigo-600" />
-              <div>Hybrid RAG 知识库<p className="text-xs">按当前权限检索，BM25 与向量结果通过 RRF 融合。</p></div>
-            </div>
-            <Badge tone="sky">已索引 {registry?.rag_indexed_chunks ?? 0} 个切片</Badge>
-          </CardHeader>
-          <CardContent className="space-y-3 text-xs">
-            <div className="flex gap-2">
-              <input
-                value={ragQuery}
-                onChange={(e) => setRagQuery(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && void searchRag()}
-                className={erpInputClass}
-                placeholder="输入跨境业务术语或 SOP 流程..."
-              />
-              <Button size="sm" onClick={() => void searchRag()}>
-                <Search className="h-3.5 w-3.5" />
-                检索知识库
-              </Button>
-            </div>
-            <div className="d-head mt-8"><div><h3>切片目录</h3><p>点击术语检索相关知识切片与出处。</p></div></div>
-            <div className="flex flex-wrap gap-1.5">
-              {["FNSKU","可用库存","贡献利润","采购审批","售后政策","火星出差差旅报销标准"].map((qText) => (
-                <button
-                  key={qText}
-                  type="button"
-                  onClick={() => void searchRag(qText)}
-                  className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-indigo-700 hover:bg-indigo-100 cursor-pointer"
-                >
-                  {qText}
-                </button>
-              ))}
-            </div>
-            {ragSearched && ragHits.length === 0 && (
-              <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-amber-900">
-                未命中高于阈值的知识切片 —— 系统按安全红线严格拒答，绝不编造公司制度或财务规则。
-              </div>
-            )}
-            <div className="grid gap-3 md:grid-cols-2">
-              {ragHits.map((h) => (
-                <div key={h.chunk_id} className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono font-semibold text-indigo-700">{h.chunk_id}</span>
-                    <span className="text-[11px] text-[#64748B] tabular-nums">
-                      BM25 {h.bm25_score} · Vec {h.vector_score}
-                    </span>
-                  </div>
-                  <div className="mt-1 font-bold text-[#171826]">{h.heading}</div>
-                  <p className="mt-1 text-[#4A4D63] leading-relaxed">{h.snippet}</p>
-                </div>
-              ))}
-            </div>
-          </CardContent>
-        </Card>
-      )}
+      {tab === "rag" && <KnowledgeCenter key={userVersion} initialQuery={initialQuery} />}
 
       {/* Tab 4: AI Traces */}
       {tab === "traces" && (

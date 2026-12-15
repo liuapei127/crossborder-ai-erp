@@ -3,13 +3,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from contextlib import suppress
-from threading import Lock
 from functools import lru_cache
+from math import isfinite
+from threading import Lock
+from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from app.core.config import settings
+
+from .timing import stage
 
 if TYPE_CHECKING:
     from .hybrid_rag import DocChunk
@@ -47,6 +54,38 @@ class LocalBGE:
 
 
 _model_lock = Lock()
+
+
+class _QueryCache:
+    def __init__(self, capacity: int, ttl: float):
+        self.capacity = capacity
+        self.ttl = ttl
+        self.entries: OrderedDict[bytes, tuple[float, tuple[float, ...]]] = OrderedDict()
+        self.lock = Lock()
+        # Coalesce identical misses without blocking all hits during inference.
+        self.stripes = [Lock() for _ in range(64)]
+
+    def query(self, encoder: LocalBGE, fingerprint: str, text: str) -> list[float]:
+        key = hashlib.sha256(f"{fingerprint}\0{text}".encode()).digest()
+        with self.stripes[key[0] % len(self.stripes)]:
+            with self.lock:
+                entry = self.entries.get(key)
+                if entry and monotonic() < entry[0]:
+                    self.entries.move_to_end(key)
+                    return list(entry[1])
+            vector = encoder.query(text)
+            if isinstance(vector, list):
+                if not vector or not all(map(isfinite, vector)):
+                    raise ValueError("Invalid query embedding")
+                with self.lock:
+                    self.entries[key] = (monotonic() + self.ttl, tuple(vector))
+                    self.entries.move_to_end(key)
+                    if len(self.entries) > self.capacity:
+                        self.entries.popitem(last=False)
+            return vector
+
+
+_query_cache = _QueryCache(capacity=256, ttl=300)
 
 
 @lru_cache(maxsize=2)
@@ -113,6 +152,9 @@ class SearchScores(dict[int, float]):
         self.fallback_rows: set[int] = set()
 
 
+_manual_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='rag-manual')
+
+
 class MilvusIndex:
     def __init__(self, chunks: list[DocChunk]):
         snapshot = _model_snapshot()
@@ -147,35 +189,47 @@ class MilvusIndex:
         if not grouped:
             return None
         try:
-            vector = self.encoder.query(text)
+            with stage("embedding"):
+                vector = _query_cache.query(self.encoder, fingerprint, text)
         except Exception:
             return None
 
-        succeeded = False
-        for name, allowed in grouped.items():
+        def fetch(name, allowed):
             try:
-                if name == self.name and not getattr(self, "_manual_ready", True):
-                    self._manual_ready = self.ready()
-                    if not self._manual_ready:
-                        scores.fallback_rows.update(allowed.values())
-                        continue
-                options = {}
-                if name == MANAGED_COLLECTION:
-                    revisions = sorted({key.partition("#")[0] for key in allowed})
-                    options["filter"] = f"revision in {json.dumps(revisions)}"
-                result = self.client.search(
-                    name, data=[vector], anns_field="vector", **options,
-                    limit=min(limit, len(allowed)), timeout=5,
-                    search_params={"metric_type": "COSINE", "params": {}},
-                )
+                with stage("manual_search" if name == self.name else "managed_search"):
+                    if name == self.name and not getattr(self, "_manual_ready", True):
+                        self._manual_ready = self.ready()
+                        if not self._manual_ready:
+                            return None
+                    options = {}
+                    if name == MANAGED_COLLECTION:
+                        revisions = sorted({key.partition("#")[0] for key in allowed})
+                        options["filter"] = f"revision in {json.dumps(revisions)}"
+                    result = self.client.search(
+                        name, data=[vector], anns_field="vector", **options,
+                        limit=min(limit, len(allowed)), timeout=5,
+                        search_params={"metric_type": "COSINE", "params": {}},
+                    )
                 hits = result[0] if result else []
-                scores.update({allowed[hit["chunk_id"]]: float(hit["distance"])
-                               for hit in hits if hit["chunk_id"] in allowed})
-                succeeded = True
+                return {allowed[hit['chunk_id']]: float(hit['distance'])
+                        for hit in hits if hit['chunk_id'] in allowed}
             except Exception:
                 if name == self.name:
                     self._manual_ready = False
+                return None
+
+        # Overlap the manual RPC with the managed group; only the caller merges scores.
+        manual = None
+        if len(grouped) > 1 and self.name in grouped:
+            manual = _manual_pool.submit(copy_context().run, fetch, self.name, self.rows)
+        succeeded = False
+        for name, allowed in reversed(grouped.items()):
+            result = manual.result() if manual and name == self.name else fetch(name, allowed)
+            if result is None:
                 scores.fallback_rows.update(allowed.values())
+            else:
+                scores.update(result)
+                succeeded = True
         return scores if succeeded else None
 
 

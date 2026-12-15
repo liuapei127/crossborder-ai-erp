@@ -28,7 +28,7 @@ from app.ai.graphs import register_all_graphs
 from app.ai.graphs.copilot_graph import sku_in_scope
 from app.ai.graphs.replenishment_graph import resume_replenishment_graph
 from app.ai.rag.hybrid_rag import hybrid_rag
-from app.ai.rag.library import search_library
+from app.ai.rag.library import catalog, current, search_library, visible
 from app.ai.registry import agent_registry, tool_registry
 from app.ai.schemas import AIScenarioResponse
 from app.core.audit import write_audit_log
@@ -86,14 +86,18 @@ def _record_trace(
 ) -> str:
     trace_id = f"tr-{uuid.uuid4().hex[:12]}"
     response.trace_id = trace_id
+    # A past trace must not serve cached excerpts after the document is withdrawn.
+    managed = any(e.source_type == "rag_document" and e.source_id.startswith("kb_") for e in response.evidence)
+    summary = "知识库检索记录 · 请按当前权限重新查询" if managed else response.summary
     record = AIAnalysis(
         id=f"aia-{uuid.uuid4().hex[:10]}",
         trace_id=trace_id,
         user_id=user.user_id,
         scenario=scenario,
         input_json=json.dumps(input_payload, ensure_ascii=False),
-        summary=response.summary,
-        response_json=response.model_dump_json(),
+        summary=summary,
+        response_json=(response.model_copy(update={"summary": summary, "evidence": []}).model_dump_json()
+                       if managed else response.model_dump_json()),
         model_name=response.model_used,
         prompt_version="v1.3",
         latency_ms=latency_ms,
@@ -111,12 +115,16 @@ def _record_trace(
 @router.get("/registry")
 def get_ai_registry(_user: UserContext = Depends(get_current_user)):
     chunk_count = hybrid_rag.ensure_indexed()
+    if _user.explicit_identity:
+        chunk_count += sum(current(d)["chunks"] for d in catalog().values()
+                           if not d["archived"] and visible(d, _user))
     return {
         "demo": True,
         "qwen_enabled": settings.qwen_enabled,
         "llm_model": settings.llm_model if settings.qwen_enabled else "deterministic-fallback",
         "llm_base_url": settings.llm_base_url,
         "rag_indexed_chunks": chunk_count,
+        "rag_backend": hybrid_rag.status(),
         "agents": agent_registry.list_metadata(),
         "tools": tool_registry.list_metadata(),
     }

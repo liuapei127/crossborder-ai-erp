@@ -77,7 +77,7 @@ export function AuthModal({
             <input
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder="如 admin / boss / us_ops"
+              placeholder="如 admin / boss / pm_chen / us_ops"
               className={erpInputClass}
             />
           </label>
@@ -100,7 +100,7 @@ export function AuthModal({
         </form>
 
         <div>
-          <div className="mb-2 text-xs font-semibold text-[#64748B]">点击下方 8 大演示岗位卡片可一键切换登录：</div>
+          <div className="mb-2 text-xs font-semibold text-[#64748B]">点击下方 {users.length} 大演示岗位卡片可一键切换登录：</div>
           <div className="grid gap-2.5 sm:grid-cols-2">
             {users.map((u) => {
               const active = u.id === currentUserId;

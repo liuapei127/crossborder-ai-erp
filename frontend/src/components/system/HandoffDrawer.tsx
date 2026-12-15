@@ -7,6 +7,7 @@ const ROLE_LABELS: Record<string, string> = {
   system: "系统监控",
   admin: "系统管理员",
   approver: "老板终审",
+  pm: "产品经理 (PM)",
   operator: "店铺运营",
   ads_specialist: "广告投手",
   sales_cs: "销售客服",
@@ -41,16 +42,62 @@ export function HandoffDrawer({
   onUnreadChanged: (unread: number) => void;
 }) {
   const [items, setItems] = useState<HandoffTodoItem[]>([]);
+  const [coordTasks, setCoordTasks] = useState<
+    {
+      case_id: string;
+      case_no: string;
+      sku_code: string;
+      case_title: string;
+      task_id: string;
+      seq: number;
+      title: string;
+      hint: string;
+      target_module: NavModuleKey;
+      target_tab?: string | null;
+      status: string;
+      receipt_note?: string | null;
+    }[]
+  >([]);
   const [filter, setFilter] = useState<"open" | "all">("open");
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
+  async function loadCoordinationTasks() {
+    const coordRes = await apiFetch<{ items: any[] }>("/api/system/coordination").catch(() => ({ items: [] }));
+    const mine: typeof coordTasks = [];
+    for (const c of coordRes.items || []) {
+      if (c.status !== "open") continue;
+      for (const t of c.tasks || []) {
+        if (t.can_submit_receipt) {
+          mine.push({
+            case_id: c.id,
+            case_no: c.case_no,
+            sku_code: c.sku_code,
+            case_title: c.title,
+            task_id: t.id,
+            seq: t.seq,
+            title: t.title,
+            hint: t.hint || "",
+            target_module: t.target_module,
+            target_tab: t.target_tab,
+            status: t.status,
+            receipt_note: t.receipt_note,
+          });
+        }
+      }
+    }
+    setCoordTasks(mine);
+  }
+
   async function loadAndMarkRead() {
     setLoading(true);
     setErr(null);
     try {
-      const res = await apiFetch<{ items: HandoffTodoItem[]; unread_count: number }>("/api/system/todos");
+      const [res] = await Promise.all([
+        apiFetch<{ items: HandoffTodoItem[]; unread_count: number }>("/api/system/todos"),
+        loadCoordinationTasks(),
+      ]);
       setItems(res.items);
       if (res.unread_count > 0) {
         const marked = await apiFetch<{ items: HandoffTodoItem[]; unread_count: number }>("/api/system/todos/mark-all-read", {
@@ -65,6 +112,25 @@ export function HandoffDrawer({
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleCoordReceipt(task: (typeof coordTasks)[number]) {
+    const note = window.prompt(`登记 ${task.case_no}「${task.title}」执行回执`, task.receipt_note || "")?.trim();
+    if (!note) return;
+    if (Array.from(note).length < 2) { setErr("执行回执至少填写 2 个字符"); return; }
+    setBusyId(task.task_id);
+    setErr(null);
+    try {
+      await apiFetch(`/api/system/coordination/${task.case_id}/tasks/${task.task_id}/receipt`, {
+        method: "POST",
+        body: JSON.stringify({ note }),
+      });
+      await loadAndMarkRead();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyId(null);
     }
   }
 
@@ -119,6 +185,49 @@ export function HandoffDrawer({
 
         {err && (
           <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">{err}</div>
+        )}
+
+        {coordTasks.length > 0 && (
+          <div className="space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-indigo-900">
+              <span>PM 指派的跨部门协同子任务 ({coordTasks.filter((t) => t.status !== "done").length} 待回执)</span>
+              <Badge tone="indigo">完成后由 PM 复核结案</Badge>
+            </div>
+            {coordTasks.map((t) => (
+              <div key={t.task_id} className="rounded-lg border border-slate-200 bg-white p-3 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-900">
+                    {t.case_no} · #{t.seq} {t.title}
+                  </span>
+                  <Badge tone={t.status === "done" ? "emerald" : "amber"}>
+                    {t.status === "done" ? "已登记回执" : "待登记回执"}
+                  </Badge>
+                </div>
+                <p className="mt-1 text-slate-600">{t.receipt_note || t.hint}</p>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busyId === t.task_id}
+                    onClick={() => void handleCoordReceipt(t)}
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    {t.status === "done" ? "更新回执" : "登记回执"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      onNavigate(t.target_module, t.target_tab, t.sku_code);
+                      onClose();
+                    }}
+                  >
+                    查看源单
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
         )}
 
         {loading ? (

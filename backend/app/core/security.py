@@ -12,8 +12,8 @@ from app.models.entities import RolePermission, User
 
 MODULES = ("dashboard", "catalog", "procurement", "sales", "inventory", "logistics",
            "ads", "finance", "rma", "ai_workbench", "system")
-ACTIONS = ("final", "download", "ops", "listing", "ads", "purchase", "stock", "refund")
-ALIASES = {"buyer": "u-buyer", "warehouse": "u-warehouse", "finance": "u-finance"}
+ACTIONS = ("final", "download", "ops", "listing", "ads", "purchase", "stock", "refund", "coordinate")
+ALIASES = {"buyer": "u-buyer", "warehouse": "u-warehouse", "finance": "u-finance", "pm": "u-pm"}
 
 
 @dataclass(frozen=True)
@@ -34,7 +34,7 @@ class UserContext:
 
     @property
     def can_view_cost(self) -> bool:
-        return self.role in {"admin", "approver", "buyer", "finance"}
+        return self.role in {"admin", "approver", "buyer", "finance", "pm"}
 
     @property
     def can_view_money(self) -> bool:

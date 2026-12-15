@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
@@ -103,7 +103,7 @@ class EmployeeChanges(BaseModel):
     model_config = ConfigDict(extra="forbid")
     display_name: str | None = Field(default=None, min_length=1, max_length=64)
     role: str | None = None
-    password: str | None = Field(default=None, min_length=1, max_length=128)
+    password: Annotated[str, StringConstraints(strip_whitespace=True, min_length=6, max_length=128)] | None = None
     status: Literal["active", "disabled"] | None = None
     allowed_store_ids: str | list[str] | None = None
     allowed_warehouse_ids: str | list[str] | None = None
@@ -280,7 +280,11 @@ def resolve(todo_id: str, db: Session = Depends(get_db), user: UserContext = Dep
 
 
 @router.post("/reset-demo-data")
-def reset_demo_data(_actor: UserContext = Depends(_admin)):
+def reset_demo_data(_actor: UserContext = Depends(_admin), db: Session = Depends(get_db)):
     from app.seed import reset_and_seed
 
-    return {"demo": True, "message": "演示数据库已重置", "summary": reset_and_seed()}
+    try:
+        summary = reset_and_seed(db)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    return {"demo": True, "message": "演示数据库已重置", "summary": summary}

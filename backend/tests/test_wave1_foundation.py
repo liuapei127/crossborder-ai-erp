@@ -19,14 +19,13 @@ from app.models import (
     HandoffTodo, InventoryBalance, InventoryTransaction, Listing, OffsiteAdRecord, PaymentRequest,
     ProductReview, PurchaseOrder, RolePermission, SKU, SalesOrder, SettlementBatch, Supplier, SupplierQuote, User,
 )
-from app.seed import FBA_US, SZ, UK, US, reset_and_seed, upgrade_demo
+from app.seed import FBA_US, SZ, UK, US, upgrade_demo
 
 client = TestClient(app)
 
 
 @pytest.fixture(autouse=True)
-def fresh_db(monkeypatch):
-    reset_and_seed()
+def fresh_db(monkeypatch, fresh_demo_db):
     for graph in (copilot_graph, replenishment_graph):
         monkeypatch.setattr(graph, "invoke_qwen_text",
                             lambda *args, **kwargs: (kwargs["fallback_text"], "deterministic-fallback"))
@@ -58,7 +57,7 @@ def test_all_accounts_profiles_and_initial_handoffs():
         ("fin_wu", "finance", "finance", 4, ["*"], ["*"]),
     ]
     employees = api("GET", "system/users")["items"]
-    assert len(employees) == 8 and all("password" not in item for item in employees)
+    assert len(employees) == 9 and all("password" not in item for item in employees)
     ids = set()
     for name, role, home, count, stores, warehouses in matrix:
         profile = login(name)
@@ -290,7 +289,7 @@ def test_inventory_invalid_operations_have_no_flow_and_no_negative_stock():
 def test_shared_seed_and_repeated_startup():
     with SessionLocal() as db:
         upgrade_demo(db)
-        for model, count in [(User, 8), (RolePermission, 8), (HandoffTodo, 17), (SKU, 5), (Supplier, 3),
+        for model, count in [(User, 9), (RolePermission, 9), (HandoffTodo, 18), (SKU, 5), (Supplier, 3),
                              (PurchaseOrder, 3), (InventoryBalance, 6), (SalesOrder, 70), (AdDailyFact, 120),
                              (FinancialTransaction, 271), (SupplierQuote, 5), (AdAutomationRule, 4),
                              (AdCreativeAsset, 3), (OffsiteAdRecord, 3), (ExchangeRateVersion, 3),
@@ -318,8 +317,32 @@ def test_revoked_permissions_block_manual_and_ai_execution():
     api("PUT", "system/roles/approver", data={"allowed_actions": ["download"]})
     api("POST", path + "approve", "boss", {}, 403)
     api("POST", f"ai/drafts/{draft['draft_id']}/approve", "boss", {}, 403)
+    api("POST", f"ai/drafts/{draft['draft_id']}/approve", "boss", {"approved": True}, 403)
     assert api("GET", "procurement/purchase-orders/po-2026-003")["status"] == "submitted"
     assert api("GET", "ai/drafts", "boss")["items"][0]["status"] == "pending_approval"
     api("PUT", "system/roles/ads_specialist", data={"allowed_modules": ["inventory"]})
     assert not api("POST", "ai/chat", "us_ads", {"question": "广告 ACOS"})["success"]
     api("POST", "ai/scenarios/ad_diagnosis", "us_ads", {}, 403)
+
+
+def test_admin_home_preference_preserves_permissions():
+    before = api("GET", "system/me")
+    api("PUT", "system/roles/admin", data={"home_module": "sales"})
+    after = api("GET", "system/me")
+    assert after["home_module"] == "sales"
+    for key in ("allowed_actions", "allowed_modules"):
+        assert set(after[key]) == set(before[key])
+    api("PUT", "system/roles/admin", data={"home_module": "invalid"}, expected=400)
+    api("PUT", "system/roles/admin", "buyer", {"home_module": "inventory"}, 403)
+
+
+def test_employee_password_trimmed_boundary_on_create_and_reset():
+    data = dict(username="boundary", display_name="边界", role="operator")
+    api("POST", "system/users", data=dict(data, password="   12345  "), expected=422)
+    row = api("POST", "system/users", data=data)
+    for bad in ["", "      ", "  12345 ", "a" * 129]:
+        api("PATCH", "system/users/" + row["id"], data={"password": bad}, expected=422)
+    login("boundary")
+    api("PATCH", "system/users/" + row["id"], data={"password": "  abc123  "})
+    login("boundary", "abc123")
+    assert "abc123" not in str(api("GET", "system/audit-logs"))

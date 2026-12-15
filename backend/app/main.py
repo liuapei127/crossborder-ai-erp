@@ -4,37 +4,34 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import func, select
 
 from app.ai.gateway import router as ai_router
+from app.ai.memory import redis_status
 from app.ai.rag.hybrid_rag import hybrid_rag
-from app.ai.rag.router import router as knowledge_router
 from app.ai.rag.library import total_chunks
+from app.ai.rag.router import router as knowledge_router
 from app.core.config import settings
-from app.core.database import SessionLocal, init_db
+from app.core.database import SessionLocal, engine, init_db
 from app.domains.catalog.router import router as catalog_router
 from app.domains.finance_rma.router import router as finance_router
 from app.domains.inventory.router import router as inventory_router
 from app.domains.procurement.router import router as procurement_router
 from app.domains.sales_ads.router import router as sales_ads_router
+from app.domains.system.coordination import router as coordination_router
 from app.domains.system.goals import router as goals_router
 from app.domains.system.router import router as system_router
-from app.models.entities import SKU
-from app.seed import reset_and_seed, upgrade_demo
+from app.seed import demo_reset_allowed
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # Startup only creates missing tables. It never seeds or edits existing data.
     init_db()
-    # Auto-seed on first startup if database is empty
-    with SessionLocal() as db:
-        sku_count = db.execute(select(func.count(SKU.id))).scalar() or 0
-        if sku_count == 0:
-            reset_and_seed(db)
-        else:
-            upgrade_demo(db)
     hybrid_rag.ensure_indexed()
-    yield
+    try:
+        yield
+    finally:
+        hybrid_rag.close()
 
 
 app = FastAPI(
@@ -46,7 +43,13 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "*"],
+    allow_origins=[
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "*",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -54,6 +57,7 @@ app.add_middleware(
 
 app.include_router(system_router)
 app.include_router(goals_router)
+app.include_router(coordination_router)
 app.include_router(catalog_router)
 app.include_router(sales_ads_router)
 app.include_router(inventory_router)
@@ -65,12 +69,19 @@ app.include_router(knowledge_router)
 
 @app.get("/api/health", tags=["系统基础"])
 def health():
+    with SessionLocal() as db:
+        can_reset = demo_reset_allowed(db)
     return {
         "status": "ok",
+        "database_backend": engine.dialect.name,
+        "database_target": settings.database_target,
+        "demo_reset_allowed": can_reset,
         "demo": settings.demo_mode,
         "app_env": settings.app_env,
         "qwen_enabled": settings.qwen_enabled,
         "llm_model": settings.llm_model if settings.qwen_enabled else "deterministic-fallback",
         "rag_chunks": total_chunks(),
         "rag_backend": hybrid_rag.status(),
+        "copilot_session_memory": True,
+        "redis_backend": redis_status(),
     }

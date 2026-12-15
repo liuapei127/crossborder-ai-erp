@@ -20,6 +20,7 @@ export function CopilotDrawer({
   onClose: () => void;
   initialPrompt?: string | null;
 }) {
+  const [sessionId] = useState(() => crypto.randomUUID());
   const [question, setQuestion] = useState(PRESET_QUESTIONS[0]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -44,7 +45,7 @@ export function CopilotDrawer({
     try {
       const resp = await apiFetch<AIScenarioResponse>("/api/ai/chat", {
         method: "POST",
-        body: JSON.stringify({ question: query }),
+        body: JSON.stringify({ question: query, session_id: sessionId }),
       });
       setResult(resp);
     } catch (e) {

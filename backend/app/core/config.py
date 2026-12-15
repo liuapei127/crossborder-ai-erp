@@ -53,6 +53,9 @@ class Settings(BaseSettings):
             return "crossborder_erp_test"
         return "crossborder_erp_demo" if self.database_target == "demo" else "crossborder_erp"
 
+    redis_url: str = Field(default="", repr=False)
+    redis_memory_ttl_seconds: int = 7200
+
     # Optional Observability
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""

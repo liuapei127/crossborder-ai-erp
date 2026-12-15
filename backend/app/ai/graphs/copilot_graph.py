@@ -17,7 +17,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.ai.llm import invoke_qwen_text
-from app.ai.rag.hybrid_rag import hybrid_rag
+from app.ai.memory import (
+    append_session_turn,
+    extract_recent_sku,
+    format_history_for_prompt,
+    get_session_history,
+)
+from app.ai.rag.hybrid_rag import POLICY_TOPICS, hybrid_rag
 from app.ai.registry import agent_registry, tool_registry
 from app.ai.schemas import AIScenarioResponse, EvidenceItem, FindingItem, GraphStepTrace, RecommendationItem
 from app.core.security import UserContext
@@ -27,6 +33,8 @@ from app.models.entities import Listing, SKU
 class CopilotState(TypedDict, total=False):
     question: str
     sku_code: str | None
+    session_id: str | None
+    history: list[dict[str, Any]]
     store_hint: str | None
     intent: Literal["knowledge_rag", "erp_cross_domain", "permission_denied"]
     permission_error: str | None
@@ -78,13 +86,59 @@ def _permission_error(db: Session, user: UserContext, q: str, sku: str | None) -
     return None
 
 
+_STOCK = re.compile(r'库存|在途|在路上|到货|到仓|断货|缺货|可售|库龄|滞销|补货|覆盖天数|(?:卖|撑|维持|够用|覆盖)(?:几天|多久|多少天)|能否赶上|来得及')
+
+
+def _stock_facts(row: dict, focus: str) -> str:
+    def quantity(key, unit):
+        value = row.get(key)
+        return f'{value} {unit}' if value is not None else '未知'
+
+    fields = {
+        'available': '可用库存 ' + quantity('available', '件'),
+        'cover': '现货覆盖 ' + quantity('cover_days', '天'),
+        'inbound': '在途 ' + quantity('inbound', '件'),
+    }
+    if row.get('inbound'):
+        fields['inbound'] += f"（预计到仓：{row.get('inbound_eta') or '未知'}）"
+    if focus in fields:
+        fields = {focus: fields[focus], **fields}
+    return '，'.join(fields.values())
+
+
+def _stock_summary(inv: dict, focus: str) -> str:
+    lines = [f"【演示数据】分仓库存（截至 {inv.get('as_of') or '未知'}）"]
+    if not inv['items']:
+        return lines[0] + '：未查到可用的库存记录，无法确认在途数量或覆盖天数。'
+    for row in inv['items']:
+        pool = {'A_LOCAL': '国内中转仓', 'B_FBA': 'FBA 仓'}.get(row.get('stock_pool'), '')
+        lines.append(f"- {row['sku_code']} · {row['warehouse_code']} {pool}：{_stock_facts(row, focus)}。")
+    lines.append('现货覆盖按各仓可用量和日均销量估算，不含在途。国内中转库存不计入 FBA 可售量。')
+    if any(row.get('inbound') for row in inv['items']):
+        lines.append('在途总量与预计售罄前能入库的数量不同，请核对到仓及上架时间。')
+    return '\n'.join(lines)
+
+
 def build_copilot_graph(db: Session, user: UserContext):
     def classify_intent(state: CopilotState) -> CopilotState:
         q = state["question"]
         q_lower = q.lower()
-        sku = (state.get("sku_code") or _extract_sku(q) or "").upper() or None
+        explicit_sku = (state.get("sku_code") or _extract_sku(q) or "").upper() or None
+        history = state.get("history") or []
         trace = list(state.get("graph_trace", []))
 
+        definition = re.search(r"是什么|什么意思|定义|公式|口径|怎么算|流程|区别|^[A-Za-z]{2,}\s*[？?]?$", q.strip())
+        live = re.search(r"今天|昨日|昨天|本周|上周|本月|最近|近\s*\d+|当前|[英美]国?站|实际|趋势|异常|下降|上升|是多少", q)
+        is_policy = bool(POLICY_TOPICS.search(q) or re.search(r'制度|政策', q))
+        is_pure_knowledge = bool((definition or re.search(r"手册|知识库|指南|SOP|操作步骤|怎么处理", q, re.I) or is_policy) and not explicit_sku and not live)
+
+        sku = explicit_sku
+        inherited_sku = None
+        global_query = re.search(r"全局|全部|所有|全店|全站|其他商品|其它商品", q)
+        if not sku and not is_pure_knowledge and history and not global_query:
+            if _STOCK.search(q) or re.search(r"它|这个|这款|该|那|呢|利润|广告|退货|延误|多少|为什么|怎么样", q):
+                inherited_sku = extract_recent_sku(history)
+                sku = inherited_sku
         denial = _permission_error(db, user, q, sku)
         if denial:
             msg = f"【演示数据】权限拒绝（403）：{denial}"
@@ -98,11 +152,11 @@ def build_copilot_graph(db: Session, user: UserContext):
         is_rag = any(k in q_lower for k in rag_keywords) and not bool(sku)
 
         intent: Literal["knowledge_rag", "erp_cross_domain"] = "knowledge_rag" if (is_rag and not is_erp) else "erp_cross_domain"
-        # Pure policy question not in ERP data (e.g. "公司差旅报销标准是什么？")
-        if any(k in q for k in ["差旅", "报销", "年假", "考勤", "晋升", "制度", "政策"]):
+        if is_pure_knowledge or (is_policy and not explicit_sku):
             intent = "knowledge_rag"
 
-        trace.append({"node": "classify_intent", "status": "ok", "summary": f"路由至 {intent}（识别 SKU={sku or '全局'}）"})
+        mem_note = f" · 继承短期记忆 {inherited_sku}" if inherited_sku else ""
+        trace.append({"node": "classify_intent", "status": "ok", "summary": f"路由至 {intent}（识别 SKU={sku or '全局'}{mem_note}）"})
         return {"intent": intent, "sku_code": sku, "graph_trace": trace}
 
     def run_hybrid_rag(state: CopilotState) -> CopilotState:
@@ -134,9 +188,10 @@ def build_copilot_graph(db: Session, user: UserContext):
 
         # Determine which whitelisted domain tools to invoke
         called_tools: list[str] = []
-        if any(k in q for k in ["利润", "下降", "财务", "归因", "成本"]) or sku == "SKU-A100":
+        stock_question = bool(_STOCK.search(q))
+        if any(k in q for k in ["利润", "财务", "归因", "成本"]) or ('下降' in q and not stock_question):
             called_tools.extend(["get_profit_breakdown", "get_ad_metrics", "get_return_insights"])
-        if any(k in q for k in ["库存", "断货", "补货", "滞销", "库龄", "sku-"]):
+        if stock_question or 'sku-' in q:
             called_tools.append("get_sku_inventory")
         if any(k in q for k in ["广告", "acos", "roas"]):
             called_tools.append("get_ad_metrics")
@@ -200,7 +255,7 @@ def build_copilot_graph(db: Session, user: UserContext):
 
         if "get_sku_inventory" in outputs:
             inv = outputs["get_sku_inventory"]
-            for it in inv.get("items", [])[:4]:
+            for it in inv.get("items", []):
                 evidence.append({
                     "source_type": "domain_tool",
                     "source_id": "get_sku_inventory",
@@ -208,7 +263,15 @@ def build_copilot_graph(db: Session, user: UserContext):
                     "value": it["available"],
                     "unit": "件",
                     "time_range": inv.get("as_of"),
-                    "calculation_note": f"覆盖 {it['cover_days']} 天, 在途={it['inbound']}, 库龄={it['avg_age_days']}天",
+                    "calculation_note": _stock_facts(it, 'cover') + f"，库龄 {it['avg_age_days']} 天",
+                })
+                evidence.append({
+                    'source_type': 'domain_tool', 'source_id': 'get_sku_inventory',
+                    'metric': f"{it['sku_code']}@{it['warehouse_code']} 在途数量",
+                    'value': it.get('inbound') if it.get('inbound') is not None else '未知',
+                    'unit': '件' if it.get('inbound') is not None else None,
+                    'time_range': inv.get('as_of'),
+                    'calculation_note': '在途总量，不等于售罄前预计入库量。',
                 })
                 if it["risk_tag"] == "stockout_critical":
                     findings.append({
@@ -298,9 +361,49 @@ def build_copilot_graph(db: Session, user: UserContext):
         else:
             fallback = f"【演示数据】已通过白名单工具 {list(outputs.keys())} 完成权限内数据检索，未发现严重异常，详情请查看下方结构化证据表。"
 
+        # Only contiguous user questions about the same SKU can clarify an ERP turn.
+        recent = []
+        if state.get('sku_code'):
+            for item in reversed(state.get('history') or []):
+                if item.get('sku_code') != state['sku_code']:
+                    break
+                if item.get('role') == 'user':
+                    recent.append(item)
+        history_text = format_history_for_prompt(recent[::-1])
+        prompt_parts = []
+        if state.get("session_id"):
+            prompt_parts.append(
+                "这是连续对话。先用一两句话直接回答当前问题，再按需给出依据。"
+                "除非用户要求详细分析，不要重复上一轮报告。历史仅用来理解指代，数字以本轮工具结果为准。"
+            )
+        if history_text:
+            prompt_parts.append(f"近期对话上下文：\n{history_text}")
+        prompt_parts.append(f"用户问题：{state['question']}\n工具返回事实：{outputs}")
+
+        # The model chooses emphasis only. Never infer inbound from ad projections.
+        if set(outputs) == {'get_sku_inventory'} and _STOCK.search(state['question']) and not re.search(
+            r'补货建议|补多少|滞销|库龄|为什么|原因', state['question']
+        ):
+            focus, model_used = invoke_qwen_text(
+                '只判断当前库存问题的重点。查可用量返回 available，问还能卖多久返回 cover，'
+                '问在途或预计到仓返回 inbound。只返回一个英文单词，不生成业务结论。',
+                '\n\n'.join(prompt_parts), fast=False, fallback_text='available',
+            )
+            focus = focus.strip().lower()
+            if focus not in {'available', 'cover', 'inbound'}:
+                focus = 'available'
+                model_used = 'inventory-facts-fallback'
+            trace.append({'node': 'synthesize_answer', 'status': 'ok',
+                          'summary': f'按本轮分仓库存生成回答，重点={focus}'})
+            return {'summary': _stock_summary(outputs['get_sku_inventory'], focus),
+                    'model_used': model_used, 'confidence': 0.9 if outputs['get_sku_inventory']['items'] else 0,
+                    'graph_trace': trace, 'limitations': ['在途不计入当前可售库存']}
+        prompt_parts.append('在途总量以 get_sku_inventory 的 inbound 为准。timely_inbound 仅是预计售罄前可入库的数量，'
+                            '为零不能推断没有在途或没有补货计划；未查到库存时不得推断在途数量。')
+
         summary, model_used = invoke_qwen_text(
             "你是跨境电商 AI ERP 全局 Copilot。你只能引用工具返回的数据做跨模块归因，绝不编造数字，不把贡献利润说成净利润，不跨币种相加，开头注明【演示数据】。",
-            f"用户问题：{state['question']}\n工具返回事实：{outputs}",
+            "\n\n".join(prompt_parts),
             fast=False,
             fallback_text=fallback,
         )
@@ -353,10 +456,21 @@ def build_copilot_graph(db: Session, user: UserContext):
 )
 def run_agent_10(db: Session, user: UserContext, params: dict) -> AIScenarioResponse:
     question = (params.get("question") or "为什么 SKU-A100 近期贡献利润下降？").strip()
+    session_id = params.get("session_id")
+    history = get_session_history(user.user_id, user.role, session_id) if session_id else []
     graph = build_copilot_graph(db, user)
-    final_state: CopilotState = graph.invoke({"question": question, "sku_code": params.get("sku_code"), "graph_trace": []})
+    final_state: CopilotState = graph.invoke({
+        "question": question,
+        "sku_code": params.get("sku_code"),
+        "session_id": session_id,
+        "history": history,
+        "graph_trace": [],
+    })
 
     is_denied = final_state.get("intent") == "permission_denied"
+    if session_id and not is_denied:
+        append_session_turn(user.user_id, user.role, session_id, question=question,
+                            answer='', sku_code=final_state.get('sku_code'))
     return AIScenarioResponse(
         success=not is_denied,
         scenario="global_copilot",

@@ -49,6 +49,7 @@ router = APIRouter(prefix="/api/ai", tags=["统一 AI Gateway · LangChain / Lan
 
 class ScenarioRunRequest(BaseModel):
     sku_code: str | None = None
+    session_id: str | None = Field(default=None, max_length=64)
     question: str | None = None
     store_id: str | None = None
     target_cover_days: int = 30
@@ -62,6 +63,7 @@ class ScenarioRunRequest(BaseModel):
 class ChatRequest(BaseModel):
     question: str = Field(min_length=1)
     sku_code: str | None = None
+    session_id: str | None = Field(default=None, max_length=64)
 
 
 class DraftDecisionRequest(BaseModel):
@@ -188,7 +190,7 @@ def ai_copilot_chat(
 ):
     return run_ai_scenario(
         "global_copilot",
-        ScenarioRunRequest(question=body.question, sku_code=body.sku_code),
+        ScenarioRunRequest(question=body.question, sku_code=body.sku_code, session_id=body.session_id),
         db=db,
         user=user,
     )

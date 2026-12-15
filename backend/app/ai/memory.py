@@ -1,0 +1,157 @@
+"""Short-term Copilot session memory backed by Redis (with in-memory fallback)."""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from typing import Any
+
+import redis
+
+from app.core.config import settings
+
+_lock = threading.Lock()
+_memory_sessions: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_redis_client: redis.Redis | None = None
+_redis_url_cached: str = ""
+
+
+def _get_redis() -> redis.Redis | None:
+    global _redis_client, _redis_url_cached
+    url = (settings.redis_url or "").strip()
+    if not url:
+        return None
+    if _redis_client is not None and _redis_url_cached == url:
+        return _redis_client
+    with _lock:
+        if _redis_client is None or _redis_url_cached != url:
+            _redis_client = redis.Redis.from_url(
+                url,
+                decode_responses=True,
+                socket_connect_timeout=0.5,
+                socket_timeout=0.5,
+            )
+            _redis_url_cached = url
+        return _redis_client
+
+
+def reset_memory_cache() -> None:
+    """Clear in-memory fallback state and cached Redis client (used in tests)."""
+    global _redis_client, _redis_url_cached
+    with _lock:
+        _memory_sessions.clear()
+        _redis_client = None
+        _redis_url_cached = ""
+
+
+def redis_status() -> str:
+    """Return active short-term memory backend: 'redis', 'memory', or 'memory-fallback'."""
+    if not (settings.redis_url or "").strip():
+        return "memory"
+    client = _get_redis()
+    if client is None:
+        return "memory-fallback"
+    try:
+        if client.ping():
+            return "redis"
+    except Exception:
+        pass
+    return "memory-fallback"
+
+
+def _session_key(user_id: str, role: str, session_id: str) -> str:
+    clean_session = session_id.strip()[:64] or "default"
+    return f"erp:{settings.app_env}:copilot:mem:{user_id}:{role}:{clean_session}"
+
+
+def get_session_history(user_id: str, role: str, session_id: str) -> list[dict[str, Any]]:
+    """Fetch short-term conversation turns for the given user, role, and session."""
+    if not session_id or not session_id.strip():
+        return []
+    key = _session_key(user_id, role, session_id)
+    client = _get_redis()
+    if client is not None:
+        try:
+            raw = client.get(key)
+            return json.loads(raw) if raw else []
+        except Exception:
+            pass
+    with _lock:
+        entry = _memory_sessions.get(key)
+        if not entry:
+            return []
+        expires_at, history = entry
+        if time.time() > expires_at:
+            _memory_sessions.pop(key, None)
+            return []
+        return list(history)
+
+
+def append_session_turn(
+    user_id: str,
+    role: str,
+    session_id: str,
+    *,
+    question: str,
+    answer: str,
+    sku_code: str | None = None,
+    max_turns: int = 6,
+    topic: str = '',
+    document_version: str = '',
+) -> list[dict[str, Any]]:
+    """Append a user+assistant turn pair and keep the most recent max_turns pairs."""
+    if not session_id or not session_id.strip():
+        return []
+    key = _session_key(user_id, role, session_id)
+    ttl = max(60, settings.redis_memory_ttl_seconds)
+    history = get_session_history(user_id, role, session_id)
+    context = {"sku_code": sku_code}
+    if topic:
+        context.update(topic=topic[:300], document_version=document_version)
+    history.append({"role": "user", "content": question[:500], **context})
+    # Never reuse generated answers as facts or retain knowledge excerpts.
+    history.append({"role": "assistant", "content": '' if topic else answer[:800], **context})
+    history = history[-(max_turns * 2):]
+
+    client = _get_redis()
+    if client is not None:
+        try:
+            client.setex(key, ttl, json.dumps(history, ensure_ascii=False))
+            return history
+        except Exception:
+            pass
+    with _lock:
+        _memory_sessions[key] = (time.time() + ttl, list(history))
+    return history
+
+
+def clear_session_history(user_id: str, role: str, session_id: str) -> None:
+    """Delete short-term conversation history for a session."""
+    if not session_id or not session_id.strip():
+        return
+    key = _session_key(user_id, role, session_id)
+    client = _get_redis()
+    if client is not None:
+        try:
+            client.delete(key)
+        except Exception:
+            pass
+    with _lock:
+        _memory_sessions.pop(key, None)
+
+
+def extract_recent_sku(history: list[dict[str, Any]]) -> str | None:
+    """A global query or topic switch ends the preceding SKU context."""
+    sku = history[-1].get('sku_code') if history else None
+    return str(sku).upper() if sku else None
+
+
+def format_history_for_prompt(history: list[dict[str, Any]], max_items: int = 6) -> str:
+    """Format recent turns into a compact context block for LLM synthesis."""
+    if not history:
+        return ""
+    lines = []
+    for item in history[-max_items:]:
+        speaker = "用户" if item.get("role") == "user" else "Copilot"
+        lines.append(f"{speaker}: {item.get('content', '')}")
+    return "\n".join(lines)

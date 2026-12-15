@@ -30,6 +30,7 @@ def get_qwen_chat_model(*, fast: bool = False, temperature: float = 0.2) -> Chat
         temperature=temperature,
         timeout=settings.llm_timeout_seconds,
         max_retries=1,
+        extra_body={"enable_thinking": settings.llm_enable_thinking},
     )
 
 

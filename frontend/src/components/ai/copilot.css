@@ -1,0 +1,182 @@
+.copilot-dialog {
+  --chat-border: #dce3f2;
+  --chat-accent: #5149cf;
+  --chat-muted: #647492;
+  background: #f5f7fc;
+}
+.copilot-dialog > header .cp-new {
+  margin-left: auto;
+  display: inline-flex;
+  justify-content: center;
+  gap: 7px;
+  padding-inline: 12px;
+  flex-shrink: 0;
+  color: var(--chat-accent);
+  background: white;
+  border: 1px solid #cdd7ef;
+  font-weight: 600;
+}
+.copilot-dialog > header .cp-new:disabled { color: var(--chat-muted); opacity: .7; }
+.copilot-dialog button:enabled { cursor: pointer; }
+.copilot-dialog button:focus-visible { outline: 2px solid var(--chat-accent); outline-offset: 2px; }
+.v-overlay .copilot-dialog > .v-dialog-body {
+  position: relative;
+  padding: 0;
+  background: #f5f7fc;
+  border-block: 1px solid var(--chat-border);
+}
+
+.cp-starters {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 100%;
+  max-width: 820px;
+  margin-inline: auto;
+  padding: 28px 20px;
+}
+.cp-mark {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  color: var(--chat-accent);
+  background: white;
+  border: 1px solid var(--chat-border);
+  border-radius: 15px;
+  box-shadow: 0 4px 12px #3944790a;
+}
+.cp-starters h3 { font-weight: 650; font-size: 21px; margin: 12px 0 4px; }
+.cp-starters p { color: var(--chat-muted); text-align: center; }
+.cp-examples {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 24px;
+  width: 100%;
+}
+.cp-examples button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  padding: 16px;
+  border: 1px solid var(--chat-border);
+  background: white;
+  border-radius: 12px;
+  font-size: 14px;
+  transition: border-color .15s, background-color .15s;
+}
+.cp-examples button:hover { border-color: #a6a9eb; background: #fcfcff; }
+.cp-examples svg { flex-shrink: 0; color: var(--chat-accent); }
+.cp-examples svg:last-child { margin-left: auto; color: var(--chat-muted); }
+
+.cp-log {
+  height: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  position: relative;
+  padding: 20px 28px;
+  scrollbar-gutter: stable;
+}
+.cp-turn { display: flex; flex-direction: column; gap: 16px; max-width: 1060px; margin: auto; }
+.cp-turn + .cp-turn { margin-top: 24px; }
+.cp-byline {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0 2px 6px;
+  line-height: 18px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.cp-byline svg { color: var(--chat-accent); }
+.cp-user .cp-byline > :is(time, span) { color: var(--chat-muted); font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.cp-user { max-width: 78%; align-self: flex-end; }
+.cp-user .cp-byline { justify-content: flex-end; }
+.cp-user p {
+  padding: 11px 16px;
+  background: var(--chat-accent);
+  color: white;
+  font-size: 14px;
+  line-height: 1.65;
+  border-radius: 14px 4px 14px 14px;
+  white-space: pre-wrap;
+}
+.cp-bubble {
+  width: fit-content;
+  scroll-margin-top: 36px;
+  max-width: min(94%, 920px);
+  padding: 14px 18px;
+  background: white;
+  border: 1px solid var(--chat-border);
+  box-shadow: 0 1px 2px #1b326905;
+  border-radius: 4px 14px 14px;
+}
+.cp-bubble[data-folded=true] { max-height: 164px; overflow: clip; position: relative; }
+.cp-bubble[data-folded=true]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: 36px;
+  background: linear-gradient(transparent, white);
+  pointer-events: none;
+}
+.cp-bubble > div { font-size: 14px; color: #283857; line-height: 1.75; }
+.cp-pending, .cp-failed { display: flex; align-items: center; gap: 10px; color: var(--chat-muted); }
+.cp-failed { flex-wrap: wrap; color: #a12d42; border-color: #f5c9d0; }
+.cp-failed button { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
+.cp-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 5px 0 0 -5px; }
+.copilot-dialog .cp-tools button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  scroll-margin-top: 12px;
+  padding: 5px 8px;
+  min-height: 32px;
+  border-radius: 7px;
+  background: transparent;
+  border: 0;
+  color: #566785;
+  font-size: 12px;
+  font-weight: 500;
+}
+.copilot-dialog .cp-tools button:is(:hover, [aria-expanded=true]) {
+  color: var(--chat-accent);
+  background: #e8ecfc;
+}
+.cp-tools button[aria-expanded=true] .lucide-chevron-down { transform: rotate(180deg); }
+.cp-tools button span { font-variant-numeric: tabular-nums; font-weight: 600; }
+.copilot-panel { margin-top: 8px; }
+.cp-latest {
+  position: absolute;
+  right: 24px;
+  bottom: 12px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  padding: 7px 12px;
+  border-radius: 20px;
+  background: white;
+  color: var(--chat-accent);
+  box-shadow: 0 3px 12px #2d34661a;
+  border: 1px solid var(--chat-border);
+}
+.cp-latest:hover { border-color: var(--chat-accent); }
+
+@media (max-width: 700px) {
+  .cp-log { padding: 14px; scrollbar-gutter: auto; }
+  .cp-user { max-width: 90%; }
+  .cp-bubble { max-width: 100%; padding: 12px; }
+  .cp-starters { padding: 20px 14px; }
+  .cp-starters h3 { font-size: 18px; }
+  .cp-examples { grid-template-columns: 1fr; margin-top: 18px; gap: 8px; }
+  .cp-examples button { font-size: 13px; padding: 12px; }
+  .cp-latest { right: 12px; }
+  .copilot-dialog > header .cp-new { padding-inline: 8px; }
+  .copilot-dialog > header .cp-new span { display: none; }
+  .copilot-dialog .ai-evidence-table > table { min-width: 560px; }
+  .cp-reply .copilot-panel .v-card-body { padding: 12px; }
+}

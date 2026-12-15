@@ -39,9 +39,11 @@ export function App() {
   const [deepLink, setDeepLink] = useState<DeepLinkTarget | null>(null);
 
   const [qwenStatus, setQwenStatus] = useState({
+    demo_reset_allowed: false,
     qwen_enabled: false,
     llm_model: "deterministic-fallback",
     rag_chunks: 0,
+    copilot_session_memory: false,
   });
 
   const refreshIdentity = useCallback(async (navigateHome = false, nextProfile?: UserProfile) => {
@@ -72,7 +74,7 @@ export function App() {
 
   useEffect(() => {
     void refreshIdentity(false);
-    apiFetch<{ qwen_enabled: boolean; llm_model: string; rag_chunks: number }>("/api/health")
+    apiFetch<typeof qwenStatus>("/api/health")
       .then(setQwenStatus)
       .catch(console.error);
   }, [refreshIdentity]);
@@ -226,7 +228,9 @@ export function App() {
       />
 
       <CopilotDrawer
+        profile={profile}
         open={copilotOpen}
+        hasServerMemory={qwenStatus.copilot_session_memory}
         onClose={() => setCopilotOpen(false)}
         initialPrompt={copilotPrompt}
       />

@@ -1,6 +1,7 @@
-"""Short-term Copilot session memory backed by Redis (with in-memory fallback)."""
+"""Short-term Copilot session memory and AI rate limiting backed by Redis (with in-memory fallback)."""
 from __future__ import annotations
 
+from collections import defaultdict
 import json
 import threading
 import time
@@ -12,6 +13,7 @@ from app.core.config import settings
 
 _lock = threading.Lock()
 _memory_sessions: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_memory_rate_windows: dict[str, tuple[float, int]] = defaultdict(lambda: (0.0, 0))
 _redis_client: redis.Redis | None = None
 _redis_url_cached: str = ""
 
@@ -40,6 +42,7 @@ def reset_memory_cache() -> None:
     global _redis_client, _redis_url_cached
     with _lock:
         _memory_sessions.clear()
+        _memory_rate_windows.clear()
         _redis_client = None
         _redis_url_cached = ""
 
@@ -155,3 +158,39 @@ def format_history_for_prompt(history: list[dict[str, Any]], max_items: int = 6)
         speaker = "用户" if item.get("role") == "user" else "Copilot"
         lines.append(f"{speaker}: {item.get('content', '')}")
     return "\n".join(lines)
+
+
+def check_rate_limit(
+    user_id: str,
+    *,
+    limit: int | None = None,
+    window_seconds: int = 60,
+) -> tuple[bool, int]:
+    """Fixed-window per-user AI rate limiter; returns (allowed, remaining)."""
+    max_requests = settings.ai_rate_limit_per_minute if limit is None else limit
+    if max_requests <= 0:
+        return True, 0
+    key = f"erp:{settings.app_env}:ai:ratelimit:{user_id}"
+    client = _get_redis()
+    if client is not None:
+        try:
+            pipe = client.pipeline()
+            pipe.incr(key)
+            pipe.ttl(key)
+            count, ttl = pipe.execute()
+            if ttl is None or ttl < 0:
+                client.expire(key, window_seconds)
+            remaining = max(0, max_requests - int(count))
+            return int(count) <= max_requests, remaining
+        except Exception:
+            pass
+    now = time.time()
+    with _lock:
+        window_end, count = _memory_rate_windows[key]
+        if now >= window_end:
+            window_end = now + window_seconds
+            count = 0
+        count += 1
+        _memory_rate_windows[key] = (window_end, count)
+        remaining = max(0, max_requests - count)
+        return count <= max_requests, remaining

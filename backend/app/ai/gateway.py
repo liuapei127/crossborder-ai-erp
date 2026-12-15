@@ -27,6 +27,7 @@ from app.ai.agents import register_all_agents_and_tools
 from app.ai.graphs import register_all_graphs
 from app.ai.graphs.copilot_graph import sku_in_scope
 from app.ai.graphs.replenishment_graph import resume_replenishment_graph
+from app.ai.memory import check_rate_limit, clear_session_history
 from app.ai.rag.hybrid_rag import hybrid_rag
 from app.ai.rag.library import catalog, current, search_library, visible
 from app.ai.registry import agent_registry, tool_registry
@@ -35,7 +36,9 @@ from app.core.audit import write_audit_log
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import UserContext, get_current_user
-from app.domains.procurement.service import create_purchase_order, require_recommendation_access
+from app.domains.procurement.service import (
+    PurchaseUnitCost, create_purchase_order, require_recommendation_access, validate_unit_cost,
+)
 from app.models.entities import (
     AIActionDraft, AIAnalysis, AdCampaign, AdDaypartingPolicy, AdKeywordFact, HandoffTodo, Store, utcnow,
 )
@@ -49,7 +52,6 @@ router = APIRouter(prefix="/api/ai", tags=["统一 AI Gateway · LangChain / Lan
 
 class ScenarioRunRequest(BaseModel):
     sku_code: str | None = None
-    session_id: str | None = Field(default=None, max_length=64)
     question: str | None = None
     store_id: str | None = None
     target_cover_days: int = 30
@@ -57,6 +59,7 @@ class ScenarioRunRequest(BaseModel):
     transit_days: int = 0  # validated by the deterministic service (0..90 -> HTTP 400)
     warehouse_id: str | None = None
     recommendation_id: str | None = None
+    session_id: str | None = None
     extra: dict = Field(default_factory=dict)
 
 
@@ -67,12 +70,12 @@ class ChatRequest(BaseModel):
 
 
 class DraftDecisionRequest(BaseModel):
-    approved: bool = True
+    approved: bool = Field(strict=True)
     note: str = ""
     ordered_qty: int | None = Field(default=None, gt=0)
     supplier_id: str | None = None
     warehouse_id: str | None = None
-    unit_cost: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    unit_cost: PurchaseUnitCost | None = None
 
 
 def _record_trace(
@@ -142,6 +145,10 @@ def run_ai_scenario(
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    allowed, _remaining = check_rate_limit(user.user_id)
+    if not allowed:
+        raise HTTPException(status_code=429, detail="AI 请求过于频繁，请稍后再试")
+
     t0 = time.perf_counter()
     params = body.model_dump(exclude_none=True)
     # Keep omission distinct from an explicit 0 so a linked REP can supply its saved transit time.
@@ -204,6 +211,15 @@ def ai_copilot_chat(
     )
 
 
+@router.delete("/chat/session/{session_id}")
+def clear_copilot_session(
+    session_id: str,
+    user: UserContext = Depends(get_current_user),
+):
+    clear_session_history(user.user_id, user.role, session_id)
+    return {"demo": True, "cleared": True, "session_id": session_id}
+
+
 @router.get("/knowledge/search")
 def search_knowledge(
     q: str = Query(min_length=1, max_length=1000),
@@ -260,12 +276,22 @@ def list_ai_drafts(
     }
 
 
+def _draft_approver(user: UserContext = Depends(get_current_user)) -> UserContext:
+    # Check permission before validating the submitted decision, including revoked roles.
+    try:
+        user.require_roles(["admin", "buyer", "approver"])
+        user.require_action("purchase" if user.role == "buyer" else "final")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return user
+
+
 @router.post("/drafts/{draft_id}/approve")
 def approve_or_reject_draft(
     draft_id: str,
     body: DraftDecisionRequest,
     db: Session = Depends(get_db),
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(_draft_approver),
 ):
     """
     人工审批 AI 草稿：
@@ -274,12 +300,6 @@ def approve_or_reject_draft(
     3. 恢复 LangGraph HITL `interrupt()` 线程 (`Command(resume=...)`)
     4. 若批准，创建正式 PO 或执行广告调整，并写审计日志
     """
-    try:
-        user.require_roles(["admin", "buyer", "approver"])
-        user.require_action("purchase" if user.role == "buyer" else "final")
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-
     draft = db.get(AIActionDraft, draft_id)
     if not draft:
         raise HTTPException(status_code=404, detail=f"草稿不存在: {draft_id}")
@@ -294,25 +314,28 @@ def approve_or_reject_draft(
         exp = exp.replace(tzinfo=timezone.utc)
     original = json.loads(draft.payload_json)
     payload = original.copy()
-    if draft.action_type == "create_purchase_order":
-        payload.update(body.model_dump(include={"ordered_qty", "supplier_id", "warehouse_id", "unit_cost"}, exclude_none=True))
-        payload["estimated_amount"] = float((Decimal(str(payload["unit_cost"])) *
-                                             Decimal(payload["ordered_qty"])).quantize(Decimal("0.01")))
+    decision = "expired" if exp < now else ("executed" if body.approved else "rejected")
     try:
+        if draft.action_type == "create_purchase_order" and decision == "executed":
+            payload.update(body.model_dump(include={"ordered_qty", "supplier_id", "warehouse_id", "unit_cost"},
+                                           exclude_none=True))
         if draft.action_type == "create_purchase_order" or payload.get("warehouse_id"):
             user.require_warehouse_access(payload.get("warehouse_id", "wh-sz-cn"))
         if payload.get("store_id"):
             user.require_store_access(payload["store_id"])
-        rec = require_recommendation_access(db, user, original["source_recommendation_id"]) if original.get("source_recommendation_id") else None
-        if rec and (rec.status != "draft_created" or rec.linked_draft_id != draft.id):
-            raise ValueError("补货建议与当前待审批草稿状态不一致")
+        rec_id = original.get("source_recommendation_id")
+        rec = require_recommendation_access(db, user, rec_id, for_update=True) if rec_id else None
+        if rec and (rec.status != "draft_created" or rec.linked_draft_id != draft.id or rec.linked_po_id):
+            if decision == "executed":
+                raise ValueError("补货建议与当前待审批草稿状态不一致，请驳回旧草稿")
+            # A legacy orphan may be rejected/expired but must not reopen someone else's order.
+            rec = None
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # 条件更新与业务写入共用同一事务，避免两人同时决策时重复执行。
-    decision = "expired" if exp < now else ("executed" if body.approved else "rejected")
     claimed = db.execute(
         update(AIActionDraft)
         .where(AIActionDraft.id == draft.id, AIActionDraft.status == "pending_approval")
@@ -364,10 +387,13 @@ def approve_or_reject_draft(
     executed_po_id = None
     if draft.action_type == "create_purchase_order":
         try:
+            cost = validate_unit_cost(payload.get("unit_cost"))
+            payload["unit_cost"] = float(cost)
+            payload["estimated_amount"] = float(cost * payload["ordered_qty"])
             po = create_purchase_order(
                 db, user=user, supplier_id=payload["supplier_id"],
                 warehouse_id=payload.get("warehouse_id", "wh-sz-cn"), sku_id=payload["sku_id"],
-                ordered_qty=int(payload["ordered_qty"]), unit_cost=Decimal(str(payload["unit_cost"])),
+                ordered_qty=int(payload["ordered_qty"]), unit_cost=cost,
                 currency=payload.get("currency", "USD"), status="approved", source_draft_id=draft.id,
                 source_recommendation_id=payload.get("source_recommendation_id"), note=body.note)
         except PermissionError as exc:
@@ -396,10 +422,13 @@ def approve_or_reject_draft(
             raise HTTPException(409, "广告预算已变更，请驳回旧草稿并重新提交")
         executed_ref_id = camp.id
     elif draft.action_type == "ad_negative_keywords":
-        kw_ids = list(dict.fromkeys(payload.get("keyword_ids") or []))
-        kws = [db.get(AdKeywordFact, kid) for kid in kw_ids]
-        if not kws or any(k is None for k in kws):
+        kw_ids = set(payload.get("keyword_ids") or [])
+        kws = db.scalars(select(AdKeywordFact).where(AdKeywordFact.id.in_(kw_ids))
+                         .order_by(AdKeywordFact.id).with_for_update()).all()
+        if not kws or len(kws) != len(kw_ids):
             raise HTTPException(status_code=404, detail="关键词记录不存在")
+        if any(k.status != "enabled" for k in kws):
+            raise HTTPException(409, "关键词已否词或已停用，请驳回旧草稿后重新选择")
         if any(k.store_id != payload["store_id"] or k.clicks < 10 for k in kws):
             raise HTTPException(409, "关键词店铺或样本量已变更，请重新提交")
         for kw in kws:

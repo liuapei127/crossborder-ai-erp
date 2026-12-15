@@ -141,7 +141,10 @@ def test_release_hold_links_return_and_closes_task(explicit):
     b = balance()
     assert (b["inspection_hold"], b["on_hand"], b["available"]) == (1, 10, 8)
     with SessionLocal() as db:
-        assert db.scalar(select(HandoffTodo.status).where(HandoffTodo.ref_id == "RMA-20261211-006")) == "done"
+        tasks = db.execute(select(HandoffTodo.target_role, HandoffTodo.status).where(
+            HandoffTodo.ref_id == "RMA-20261211-006")).all()
+        assert ("warehouse", "done") in tasks
+        assert ("finance", "open") in tasks
         assert db.get(ReturnOrder, "ret-sz-006").qc_sellable_qty == 1
 
 

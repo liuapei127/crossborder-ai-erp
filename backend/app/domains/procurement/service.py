@@ -325,7 +325,9 @@ def _po(db, user, po_id, *, for_update=True):
 
 def _validate_master(db, user, supplier_id, warehouse_id):
     user.require_warehouse_access(warehouse_id)
-    supplier = db.get(Supplier, supplier_id)
+    supplier = db.get(Supplier, supplier_id, with_for_update={"read": True}, populate_existing=True)
+    if supplier and supplier.status != "active":
+        raise ValueError("供应商已停用，请更换供应商")
     if not supplier:
         raise ValueError(f"供应商不存在: {supplier_id}")
     if not db.get(Warehouse, warehouse_id):
@@ -491,6 +493,7 @@ def _transition(db, user, po_id, allowed, target, roles, note, require_reason=Fa
     if require_reason and not note.strip():
         raise ValueError("原因必填")
     if target in ("submitted", "approved"):
+        _validate_master(db, user, po.supplier_id, po.warehouse_id)
         if not (po.note or "").strip() and _requires_stock_reason(db, po):
             raise ValueError("请先填写人工备货原因")
         _validate_existing_items(db, po)

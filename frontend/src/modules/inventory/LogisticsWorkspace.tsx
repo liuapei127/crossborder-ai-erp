@@ -3,7 +3,8 @@ import { FreightDialog, ShipmentPlanDialog } from "./LogisticsDialogs";
 import { Tracking } from "./Tracking";
 import { DataState, Overview, Head, actor, Metrics, Bars } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Lock, RefreshCw, Send, Truck } from "lucide-react";
+import { CheckCircle2, RefreshCw, Truck } from "lucide-react";
+import { TransferActions } from "./TransferActions";
 import {
   apiFetch,
   fmtMoney,
@@ -94,21 +95,6 @@ export function LogisticsWorkspace({
     }
   }
 
-  async function handleQuickPlan(planId: string, action: "approve-lock" | "ship") {
-    setErr(null);
-    setNotice(null);
-    try {
-      const res = await apiFetch<any>(`/api/inventory/fba-plans/${planId}/${action}`, { method: "POST" });
-      setNotice(
-        action === "approve-lock"
-          ? `调拨计划 ${res.plan_no} 已审批锁库`
-          : `调拨计划 ${res.plan_no} 已打包发运（头程货件 ${res.shipment_no}）`,
-      );
-      await loadAll();
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
-    }
-  }
 
   const shipments: any[] = overview?.shipments || [];
   const pendingPlans: any[] = overview?.pending_plans || [];
@@ -122,7 +108,7 @@ export function LogisticsWorkspace({
   const [units,setUnits]=useState(1);
   const [billTarget, setBillTarget] = useState<string | null>(null);
   const [planOpen,showPlan]=useState(false);
-  const canDraft=canViewMoney&&profile?.allowed_modules.includes("inventory")&&(canStock||profile.allowed_actions.includes("purchase"));
+  const canDraft=profile?.allowed_modules.includes("inventory")&&(canStock||profile.allowed_actions.includes("purchase"));
   const [shipmentId,pickShipment]=useState("");
   const [rateSku,pickRateSku]=useState("");
   const rateCodes=Array.from(new Set(bills.map(b=>b.sku_code)));
@@ -272,22 +258,9 @@ export function LogisticsWorkspace({
                       {p.items.map((i: any) => `${i.sku_code} × ${i.planned_qty} 件${i.shortage_qty > 0 ? "（缺 "+i.shortage_qty+" 件）" : ""}`).join(", ")}
                     </div>
                   </div>
-                  {canStock && (
-                    <div className="flex items-center gap-1.5">
-                      {p.status === "draft" && (
-                        <Button size="sm" variant="outline" onClick={() => void handleQuickPlan(p.id, "approve-lock")}>
-                          <Lock className="h-3.5 w-3.5" />
-                          审批锁库
-                        </Button>
-                      )}
-                      {p.status === "approved" && (
-                        <Button size="sm" onClick={() => void handleQuickPlan(p.id, "ship")}>
-                          <Send className="h-3.5 w-3.5" />
-                          打包发运
-                        </Button>
-                      )}
-                    </div>
-                  )}
+                  <div className="flex flex-wrap gap-2">
+                    <TransferActions plan={p} saved={msg=>{setNotice(msg);void loadAll();}}/>
+                  </div>
                 </div>
               ))
             )}

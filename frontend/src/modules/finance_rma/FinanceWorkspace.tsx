@@ -34,6 +34,11 @@ import {
 import { AIPanel } from "@/components/ai/AIPanel";
 
 type FinTab = "profit" | "orders" | "settlements" | "payments" | "ledger" | "invoices" | "fx";
+const emptyRequest = { purpose: "purchase", po_id: "", supplier_id: "", amount: "", note: "" };
+const cashLabels: Record<string, string> = {
+  settlement_receipt: "平台回款", ad_billing: "广告扣费", supplier_payment: "供应商付款",
+  customer_refund: "客户退款", freight_payment: "运费",
+};
 
 export function FinanceWorkspace({
   userVersion,
@@ -66,9 +71,15 @@ export function FinanceWorkspace({
   const [err, setErr] = useState<string | null>(null);
 
   const [newPayOpen, setNewPayOpen] = useState(false);
-  const [payForm, setPayForm] = useState({ supplier_id: "sup-sz-metal", amount: "450.00", currency: "USD", note: "采购尾款申请" });
+  const [payForm, setPayForm] = useState(emptyRequest);
+  const [payableOrders, setPayableOrders] = useState<any[]>([]);
+  const [cashLedger, setCashLedger] = useState<any>(null);
+  const [payError, setPayError] = useState("");
+  const [payBusy, setPayBusy] = useState(false);
+  const [extraIds, setExtraIds] = useState<string[]>([]);
+  const [bankAmount, setBankAmount] = useState("");
   const [payingReq, setPayingReq] = useState<any | null>(null);
-  const [bankRef, setBankRef] = useState("BANK-WIRE-20261211-01");
+  const [bankRef, setBankRef] = useState("");
 
   const [newInvOpen, setNewInvOpen] = useState(false);
   const [invOrderId, setInvOrderId] = useState("");
@@ -87,12 +98,13 @@ export function FinanceWorkspace({
     setLoading(true);
     setErr(null);
     try {
-      const [pRes, opRes, sRes, prRes, lRes, iRes, fxRes, supRes, ordRes] = await Promise.all([
+      const [pRes, opRes, sRes, prRes, lRes, cashRes, iRes, fxRes, supRes, ordRes] = await Promise.all([
         apiFetch<any>("/api/finance-rma/profit?days=7"),
         apiFetch<any>("/api/finance-rma/order-profits"),
         apiFetch<{ items: any[] }>("/api/finance-rma/settlements"),
-        apiFetch<{ items: any[] }>("/api/finance-rma/payment-requests"),
+        apiFetch<{ items: any[]; payable_orders?: any[] }>("/api/finance-rma/payment-requests"),
         apiFetch<any>("/api/finance-rma/ledger"),
+        apiFetch<any>("/api/finance-rma/cash-ledger"),
         apiFetch<{ disclaimer?: string; items: any[] }>("/api/finance-rma/invoices"),
         apiFetch<{ items: any[] }>("/api/finance-rma/fx-rates"),
         apiFetch<{ items: any[] }>("/api/procurement/suppliers").catch(() => ({ items: [] })),
@@ -104,6 +116,8 @@ export function FinanceWorkspace({
       setOrderProfits(opRes);
       setSettlements(sRes.items || []);
       setPayments(prRes.items || []);
+      setPayableOrders(prRes.payable_orders || []);
+      setCashLedger(cashRes);
       setLedger(lRes);
       setInvoices(iRes);
       setFxRates(fxRes.items || []);
@@ -163,24 +177,32 @@ export function FinanceWorkspace({
     }
   }
 
+  const byOrder = payForm.purpose === "purchase";
+  const po = payableOrders.find(o => o.id === payForm.po_id);
+  const supplier = suppliers.find(s => s.id === (byOrder ? po?.supplier_id : payForm.supplier_id));
+  const amount = Number(payForm.amount);
+  const validRequest = /^\d+(\.\d{1,2})?$/.test(payForm.amount) && amount > 0 &&
+    (byOrder ? po && amount <= Number(po.remaining) : supplier?.status === "active" && payForm.note.trim().length > 0);
+
   async function handleCreatePaymentReq() {
-    setErr(null);
-    setNotice(null);
+    if (!validRequest || payBusy) return;
+    setPayBusy(true);
+    setPayError("");
     try {
       const res = await apiFetch<any>("/api/finance-rma/payment-requests", {
         method: "POST",
         body: JSON.stringify({
-          supplier_id: payForm.supplier_id,
-          amount: Number(payForm.amount),
-          currency: payForm.currency,
-          note: payForm.note,
+          purpose: payForm.purpose, amount, note: payForm.note.trim(),
+          ...(byOrder ? { po_id: po.id } : { supplier_id: supplier.id, currency: supplier.currency }),
         }),
       });
       setNewPayOpen(false);
-      setNotice(`已发起请款单 ${res.req_no}，已自动推送老板终审交接箱`);
+      setNotice(`已发起请款单 ${res.req_no}，已推送老板终审`);
       await loadAll();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      setPayError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPayBusy(false);
     }
   }
 
@@ -203,20 +225,29 @@ export function FinanceWorkspace({
     }
   }
 
+  const mergeable = payments.filter(p => p.status === "approved_pending_payment" && p.id !== payingReq?.id &&
+    p.supplier_id === payingReq?.supplier_id && p.currency === payingReq?.currency);
+  const totalCents = [payingReq, ...mergeable.filter(p => extraIds.includes(p.id))]
+    .reduce((sum, p) => sum + Math.round(Number(p?.amount || 0) * 100), 0);
+  const validWire = !!bankRef.trim() && /^\d+(\.\d{1,2})?$/.test(bankAmount) &&
+    Math.round(Number(bankAmount) * 100) === totalCents && totalCents > 0;
+
   async function handlePaySubmit() {
-    if (!payingReq) return;
-    setErr(null);
-    setNotice(null);
+    if (!payingReq || !validWire || payBusy) return;
+    setPayBusy(true);
+    setPayError("");
     try {
       const res = await apiFetch<any>(`/api/finance-rma/payment-requests/${payingReq.id}/pay`, {
         method: "POST",
-        body: JSON.stringify({ payment_ref: bankRef.trim() }),
+        body: JSON.stringify({ payment_ref: bankRef.trim(), additional_ids: extraIds, total_amount: Number(bankAmount) }),
       });
       setPayingReq(null);
-      setNotice(`请款单 ${res.req_no} 已登记付款水单 (${res.payment_ref})，记入资金流水总账`);
+      setNotice(`已登记回执 ${res.payment_ref}，共 ${res.paid_count} 笔，支出 ${fmtMoney(res.paid_total, payingReq.currency)}`);
       await loadAll();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      setPayError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPayBusy(false);
     }
   }
 
@@ -290,8 +321,11 @@ export function FinanceWorkspace({
   const focus=rows.find(d=>d.sku_code==="SKU-A100")||rows[0];
   const amounts=[totals?.contribution_profit,totals?.revenue,totals?.ad_spend];
   const parts=["profit_delta","revenue_delta","ad_spend_delta"].map(key=>rows.reduce((a,d)=>a+d[key],0));
-  const cash=ledger?.totals_by_currency?.[site];
-  const inflow=cash?.revenue??0,outflow=(cash?.refund??0)+(cash?.payments??0);
+  const cash = cashLedger?.totals_by_currency?.[site];
+  const inflow = Number(cash?.inflow ?? 0), outflow = Number(cash?.outflow ?? 0);
+  const net = Number(cash?.net_cash_flow ?? 0);
+  const cashTotals = Object.entries(cashLedger?.totals_by_currency ?? {}) as [string, any][];
+  const receivables = settlements.filter(s => s.batch_type === "platform_settlement");
   const ranked=focus?[focus.revenue_delta,-focus.ad_spend_delta,-focus.refund_delta,focus.profit_delta]:[];
   const bridge=["收入变化","广告变化","退款变化","净变动"];
   if (!ready) return <DataState title="财务中心" loading={loading} error={err} retry={loadAll}/>;
@@ -302,7 +336,7 @@ export function FinanceWorkspace({
               <p>1. 贡献利润 = 销售净收入 - COGS - 平台费用 - 广告费用 - 退款（严禁等同于最终净利润）。</p>
               <p>2. 未计入项：头程物流费、FBA 长期仓储费、公司人工管理费、税费与汇兑损益。</p>
               <p>3. 严禁跨币种直接相加；请款遵循职责分离：老板终审批准，财务专员登记水单付款。</p>
-        <p>资金净流量以账本销售收入减已记退款及付款计算，按原币展示。利润桥净变动含采购和平台费用变动。</p>
+        <p>资金净流量按原币汇总实际回款、广告扣费、退款与付款。利润桥展示经营损益变动。</p>
       </>} more={<>
           {profit && (
             <CsvExportButton
@@ -335,7 +369,7 @@ export function FinanceWorkspace({
 
       {tab!=="profit"&&<div className="d-grid f-metrics">
         <button onClick={()=>setTab("profit")}>历史快照贡献利润（7d）<strong>{sites.map(c=>fmtMoney(profit.totals_by_currency[c].contribution_profit,c)).join(" / ")||"—"}</strong><small>各币种独立快照，按交易原币核算</small></button>
-        <button onClick={()=>setTab("ledger")}>本轮资金流水净额<strong>{Object.entries(ledger?.totals_by_currency||{}).map(([c,t]:[string,any])=>fmtMoney(t.revenue-t.refund-t.payments,c)).join(" / ")||"—"}</strong><small>实时汇聚收款、退款与付款（分币种）</small></button>
+        <button onClick={()=>setTab("ledger")}>本轮资金流水净额<strong>{cashTotals.map(([c,t])=>fmtMoney(t.net_cash_flow,c)).join(" / ") || "暂无实际收付"}</strong><small>已入账收支，按币种汇总</small></button>
         <button onClick={()=>setTab("settlements")}>待核结算差异行<strong>{pendingSettlements} 条</strong><small>{settlements.filter(t=>t.status!=="reconciled").map(t=>fmtMoney(t.diff_amount,t.currency)).join(" · ")||"暂无待核差异"}</small></button>
         <button onClick={()=>setTab("payments")}>待审请款 / 待付数<strong>{pendingPayCount} 笔</strong><small>终审与付款分离，登记水单后确认支付</small></button>
       </div>}
@@ -369,9 +403,9 @@ export function FinanceWorkspace({
             <Metrics items={["贡献利润","销售收入","广告花费","资金净流量"].map((label,i)=>{
               const diff=parts[i],base=amounts[i]-diff;
               const weights=[[15,12,17,16,12,13,15],[12,14,13,15,15,16,15],[11,14,15,13,14,17,16]];
-              return {label,color:[1,0,2,4][i],value:fmtMoney(i===3?(cash?inflow-outflow:null):amounts[i],site),
+              return {label,color:[1,0,2,4][i],value:fmtMoney(i===3?net:amounts[i],site),
                 sub:i===3?"本轮已入账":<Delta value={base>0?diff/base*100:null} bad={i===2}/>,
-                data:i===3?[0,inflow,inflow-outflow]:weights[i].map(w=>w*amounts[i]/100),hint:i===3?"已记销售减退款和付款":"周额按日模拟分摊"};
+                data:i===3?[0,inflow,net]:weights[i].map(w=>w*amounts[i]/100),hint:i===3?"实际入账减出账":"周额按日模拟分摊"};
             })}/>
             <div className="vzPair">
               <ChartCard title={(focus?.sku_code||"SKU")+" · 贡献利润桥"} sub={site+" · 近 7 天对比前 7 天 · 仅含已披露变动"}>
@@ -383,7 +417,7 @@ export function FinanceWorkspace({
                 actions={<Switch options={["资金收支","费用结构"]} value={mode} onChange={setMode}/>}>
                 {mode==="资金收支"?<Plot kind="cash" labels={["回款入账","付款出账","净流量"]} palette={[1,3,0]}
                   rows={cash?["回款入账","付款出账","净流量"].map((name,i)=>{
-                    const n=[inflow,-outflow,inflow-outflow][i];
+                    const n=[inflow,-outflow,net][i];
                     return {name,v:[n],color:[1,3,0][i],hint:name+" · "+fmtMoney(n,site)};
                   }):[]}/>:<Ring center={site} caption="费用结构" items={["采购成本","平台费用","广告支出","退款"].map((label,i)=>({label,value:totals[["cogs","platform_fee","ad_spend","refund"][i]]}))}/>}
               </ChartCard>
@@ -525,7 +559,7 @@ export function FinanceWorkspace({
                   <tr key={s.id} className="hover:bg-slate-50/70">
                     <td className="px-4 py-3">
                       <CopyCode text={s.batch_no} />
-                      <div className="mt-0.5 text-[11px] text-[#64748B]">{s.batch_type}</div>
+                      <div className="mt-0.5 text-[11px] text-[#64748B]">{s.batch_type === "ad_billing" ? "广告扣费" : "平台回款"}</div>
                     </td>
                     <td className="px-4 py-3">{s.period_label}</td>
                     <td className="px-4 py-3 text-right tabular-nums">{fmtMoney(s.expected_amount, s.currency)}</td>
@@ -542,7 +576,7 @@ export function FinanceWorkspace({
                     </td>
                     {canBook && (
                       <td className="px-4 py-3 text-right">
-                        {s.status !== "reconciled" && (
+                        {s.status !== "reconciled" && (s.batch_type !== "ad_billing" || !profile || ["finance", "admin"].includes(profile.role)) && (
                           <Button size="sm" onClick={() => void handleConfirmSettlement(s.id)}>
                             确认对账平账
                           </Button>
@@ -558,8 +592,8 @@ export function FinanceWorkspace({
       )}
 
       {tab==="payments"&&<>
-        <div className="d-chips">{["应收管理（平台回款）","应付管理（采购与争议挂起）","请款池（审批与实际付款分离）"].map((t,i)=><button key={t} aria-pressed={i===payPane} onClick={()=>setPayPane(i)}>{t} · {i===0?settlements.length:i===1?pendingPayCount:payments.length}</button>)}</div>
-        {payPane===0?<Card><CardHeader>应收管理 · 平台回款</CardHeader><ResponsiveTable><thead><tr><th>批次</th><th>系统应收</th><th>实结</th><th>差异</th><th>操作</th></tr></thead><tbody>{settlements.map(s=><tr key={s.id}><td>{s.batch_no}</td><td>{fmtMoney(s.expected_amount,s.currency)}</td><td>{fmtMoney(s.settled_amount,s.currency)}</td><td>{fmtMoney(s.diff_amount,s.currency)}</td><td><button className="v-link" onClick={()=>setTab("settlements")}>平台对账</button></td></tr>)}</tbody></ResponsiveTable></Card>:
+        <div className="d-chips">{["应收管理（平台回款）","应付管理（采购与争议挂起）","请款池（审批与实际付款分离）"].map((t,i)=><button key={t} aria-pressed={i===payPane} onClick={()=>setPayPane(i)}>{t} · {i===0?receivables.length:i===1?pendingPayCount:payments.length}</button>)}</div>
+        {payPane===0?<Card><CardHeader>应收管理 · 平台回款</CardHeader><ResponsiveTable><thead><tr><th>批次</th><th>系统应收</th><th>实结</th><th>差异</th><th>操作</th></tr></thead><tbody>{receivables.map(s=><tr key={s.id}><td>{s.batch_no}</td><td>{fmtMoney(s.expected_amount,s.currency)}</td><td>{fmtMoney(s.settled_amount,s.currency)}</td><td>{fmtMoney(s.diff_amount,s.currency)}</td><td><button className="v-link" onClick={()=>setTab("settlements")}>平台对账</button></td></tr>)}</tbody></ResponsiveTable></Card>:
         <div className="d-note">应付独立核算　请款分币种列示，老板终审与财务实际付款分离。审批完成后，财务核对银行水单再入账。</div>}
       </>}
       {tab === "payments" && payPane!==0 && (
@@ -572,7 +606,7 @@ export function FinanceWorkspace({
               </div>
             </div>
             {canBook && (
-              <Button size="sm" onClick={() => setNewPayOpen(true)}>
+              <Button size="sm" onClick={() => { setPayForm(emptyRequest); setPayError(""); setNewPayOpen(true); }}>
                 <Plus className="h-3.5 w-3.5" />
                 发起供应商请款
               </Button>
@@ -641,7 +675,10 @@ export function FinanceWorkspace({
                             size="sm"
                             onClick={() => {
                               setPayingReq(p);
-                              setBankRef(`WIRE-${p.req_no}-${Date.now().toString().slice(-4)}`);
+                              setPayError("");
+                              setBankRef("");
+                              setExtraIds([]);
+                              setBankAmount(Number(p.amount).toFixed(2));
                             }}
                           >
                             登记付款水单
@@ -657,73 +694,34 @@ export function FinanceWorkspace({
         </Card>
       )}
 
-      {tab === "ledger" && ledger && (
-        <div className="space-y-4">
-          <div className="grid gap-4 md:grid-cols-2">
-            {Object.entries((ledger.totals_by_currency || {}) as Record<string, any>).map(([curr, t]) => (
-              <Card key={curr}>
-                <CardHeader className="flex items-center justify-between">
-                <span>{curr} 资金流水汇总</span>
-                  <FileSpreadsheet className="h-4 w-4 text-indigo-600" />
-                </CardHeader>
-                <CardContent className="grid grid-cols-3 gap-2.5 text-xs tabular-nums">
-                  <div className="rounded-lg bg-slate-50 p-2.5">
-                    <div className="text-[#64748B]">销售收入</div>
-                    <div className="mt-1 font-bold text-[#171826]">{Number(t.revenue).toFixed(2)}</div>
-                  </div>
-                  <div className="rounded-lg bg-slate-50 p-2.5">
-                    <div className="text-[#64748B]">广告 + 平台费</div>
-                    <div className="mt-1 font-bold text-amber-700">
-                      {(Number(t.ad_spend) + Number(t.platform_fee)).toFixed(2)}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-slate-50 p-2.5">
-                    <div className="text-[#64748B]">已退 / 采购已付</div>
-                    <div className="mt-1 font-bold text-rose-600">
-                      {Number(t.refund).toFixed(2)} / {Number(t.payments).toFixed(2)}
-                    </div>
-                  </div>
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-
-          <Card>
-            <CardHeader>
-              <span className="text-sm font-semibold text-[#171826]">最近资金与财务过账流水</span>
-            </CardHeader>
-            <CardContent className="overflow-x-auto p-0">
-              <ResponsiveTable className="w-full text-left text-xs">
-                <thead className="bg-slate-50 text-[#64748B]">
-                  <tr>
-                    <th className="px-4 py-2.5">日期</th>
-                    <th className="px-4 py-2.5">流水类型</th>
-                    <th className="px-4 py-2.5">关联来源</th>
-                    <th className="px-4 py-2.5 text-right">金额 (原币)</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {(ledger.transactions || []).slice(0, 30).map((tx: any) => (
-                    <tr key={tx.id}>
-                      <td className="px-4 py-2.5 tabular-nums">{tx.txn_date}</td>
-                      <td className="px-4 py-2.5">
-                        <Badge tone={tx.txn_type === "refund" ? "rose" : tx.txn_type === "revenue" ? "emerald" : "slate"}>
-                          {tx.txn_type}
-                        </Badge>
-                      </td>
-                      <td className="px-4 py-2.5 font-mono text-[#64748B]">
-                        {tx.ref_type}:{tx.ref_id}
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-semibold tabular-nums">
-                        {fmtMoney(Number(tx.amount), tx.currency)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
+      {tab === "ledger" && cashLedger && (
+        <Card>
+          <CardHeader>实际资金流水 · 按原币核算</CardHeader>
+          <CardContent>
+            <div className="d-note">{cashLedger.notice}</div>
+            {!cashTotals.length ? <p className="p-4">暂无实际收付</p> : <>
+              <ResponsiveTable>
+                <thead><tr><th>币种</th><th>入账</th><th>出账</th><th>资金净流量</th></tr></thead>
+                <tbody>{cashTotals.map(([c, t]) => <tr key={c}>
+                  <td>{c}</td><td>{fmtMoney(t.inflow, c)}</td><td>{fmtMoney(t.outflow, c)}</td>
+                  <td className="font-semibold">{fmtMoney(t.net_cash_flow, c)}</td>
+                </tr>)}</tbody>
               </ResponsiveTable>
-            </CardContent>
-          </Card>
-        </div>
+              <ResponsiveTable>
+                <thead><tr><th>入账日</th><th>流水号</th><th>类别</th><th>关联单据</th>
+                  <th>对方</th><th>银行回执</th><th>收支金额</th></tr></thead>
+                <tbody>{cashLedger.items.map((tx: any) => <tr key={tx.id}>
+                  <td>{tx.entry_date}</td><td><CopyCode text={tx.entry_no} /></td>
+                  <td>{cashLabels[tx.category] ?? tx.category}</td><td>{tx.ref_id}</td>
+                  <td>{tx.counterparty || "—"}</td><td>{tx.payment_ref || "—"}</td>
+                  <td className={tx.direction === "outflow" ? "text-rose-700" : "text-emerald-700"}>
+                    {tx.direction === "outflow" ? "−" : "+"}{fmtMoney(tx.amount, tx.currency)}
+                  </td>
+                </tr>)}</tbody>
+              </ResponsiveTable>
+            </>}
+          </CardContent>
+        </Card>
       )}
 
       {tab==="invoices"&&<>
@@ -852,84 +850,90 @@ export function FinanceWorkspace({
 
       {/* Modals */}
       {newPayOpen && (
-        <AccessibleModal footer={<>
-<Button variant="outline" onClick={() => setNewPayOpen(false)}>
-                取消
-              </Button>
-              <Button onClick={() => void handleCreatePaymentReq()}>提交老板终审</Button>
-          </>} title="发起供应商应付请款申请" onClose={() => setNewPayOpen(false)} maxWidth="max-w-md">
-          <div className="space-y-3 text-xs">
-            <label className="block space-y-1">
-              <span className="font-medium text-slate-700">收款供应商</span>
-              <select
-                value={payForm.supplier_id}
-                onChange={(e) => setPayForm({ ...payForm, supplier_id: e.target.value })}
-                className={`${erpSelectClass} w-full`}
-              >
-                {suppliers.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name} ({s.currency})
-                  </option>
-                ))}
+        <AccessibleModal title="发起供应商请款" onClose={() => { if (!payBusy) setNewPayOpen(false); }}
+          maxWidth="max-w-md" footer={<>
+            <Button variant="outline" disabled={payBusy} onClick={() => setNewPayOpen(false)}>取消</Button>
+            <Button disabled={payBusy || !validRequest} onClick={() => void handleCreatePaymentReq()}>提交老板终审</Button>
+          </>}>
+          <div className="space-y-3 text-sm">
+            <label className="block">请款用途
+              <select className={erpSelectClass} value={payForm.purpose} onChange={e => {
+                setPayForm({ ...emptyRequest, purpose: e.target.value }); setPayError("");
+              }}>
+                <option value="purchase">按采购单请款</option>
+                <option value="advance">独立预付款</option>
+                <option value="other">其他独立款项</option>
               </select>
             </label>
-            <div className="grid grid-cols-2 gap-2">
-              <label className="space-y-1">
-                <span className="font-medium text-slate-700">请款金额 *</span>
-                <input
-                  type="number"
-                  step="0.01"
-                  value={payForm.amount}
-                  onChange={(e) => setPayForm({ ...payForm, amount: e.target.value })}
-                  className={erpInputClass}
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="font-medium text-slate-700">币种</span>
-                <select
-                  value={payForm.currency}
-                  onChange={(e) => setPayForm({ ...payForm, currency: e.target.value })}
-                  className={`${erpSelectClass} w-full`}
-                >
-                  <option value="USD">USD</option>
-                  <option value="GBP">GBP</option>
+            {byOrder ? <>
+              <label className="block">关联采购单
+                <select className={erpSelectClass} value={payForm.po_id}
+                  onChange={e => setPayForm({ ...payForm, po_id: e.target.value, amount: "" })}>
+                  <option value="">{payableOrders.length ? "请选择采购单" : "暂无可请款采购单"}</option>
+                  {payableOrders.map(o => <option key={o.id} value={o.id}>
+                    {o.po_no} · 可请款 {fmtMoney(o.remaining, o.currency)}
+                  </option>)}
                 </select>
               </label>
-            </div>
-            <label className="block space-y-1">
-              <span className="font-medium text-slate-700">请款说明</span>
-              <input
-                value={payForm.note}
-                onChange={(e) => setPayForm({ ...payForm, note: e.target.value })}
-                className={erpInputClass}
-              />
+              {po && <p className="d-note">{supplier?.name || po.supplier_id} · 剩余可请款 {fmtMoney(po.remaining, po.currency)}</p>}
+            </> : <>
+              <label className="block">收款供应商
+                <select className={erpSelectClass} value={payForm.supplier_id}
+                  onChange={e => setPayForm({ ...payForm, supplier_id: e.target.value, amount: "" })}>
+                  <option value="">请选择供应商</option>
+                  {suppliers.filter(s => s.status === "active").map(s =>
+                    <option key={s.id} value={s.id}>{s.name} ({s.currency})</option>)}
+                </select>
+              </label>
+              <p className="d-note">独立款项须说明原因并提交老板终审。采购单货款请关联原单。</p>
+            </>}
+            <label className="block">请款金额 {byOrder ? po?.currency : supplier?.currency}
+              <input type="number" min="0.01" step="0.01" max={byOrder ? po?.remaining : undefined}
+                value={payForm.amount} onChange={e => setPayForm({ ...payForm, amount: e.target.value })}
+                className={erpInputClass} />
             </label>
-            </div>
+            {po && amount > Number(po.remaining) && <p role="alert" className="text-rose-700">金额超过采购单可请款余额</p>}
+            <label className="block">用途说明 {byOrder ? "（选填）" : "（必填）"}
+              <input className={erpInputClass} maxLength={240} value={payForm.note}
+                onChange={e => setPayForm({ ...payForm, note: e.target.value })} />
+            </label>
+            {payError && <p role="alert" className="text-rose-700">{payError}</p>}
+          </div>
         </AccessibleModal>
       )}
 
       {payingReq && (
-        <AccessibleModal footer={<>
-<Button variant="outline" onClick={() => setPayingReq(null)}>
-                取消
-              </Button>
-              <Button onClick={() => void handlePaySubmit()}>确认付款过账</Button>
-          </>}
-          title={`登记付款银行水单 · ${payingReq.req_no}`}
-          subtitle={`金额 ${fmtMoney(payingReq.amount, payingReq.currency)} · 收款方 ${payingReq.supplier_name}`}
-          onClose={() => setPayingReq(null)}
-          maxWidth="max-w-md"
-        >
-          <div className="space-y-3 text-xs">
-            <label className="block space-y-1">
-              <span className="font-medium text-slate-700">银行付款回执号 (payment_ref) *</span>
-              <input
-                value={bankRef}
-                onChange={(e) => setBankRef(e.target.value)}
-                className={`${erpInputClass} font-mono`}
-              />
+        <AccessibleModal title={`登记付款银行水单 · ${payingReq.req_no}`}
+          subtitle={`${payingReq.supplier_name} · 本单 ${fmtMoney(payingReq.amount, payingReq.currency)}`}
+          onClose={() => { if (!payBusy) setPayingReq(null); }} maxWidth="max-w-md" footer={<>
+            <Button variant="outline" disabled={payBusy} onClick={() => setPayingReq(null)}>取消</Button>
+            <Button disabled={payBusy || !validWire} onClick={() => void handlePaySubmit()}>确认付款过账</Button>
+          </>}>
+          <div className="space-y-3 text-sm">
+            {mergeable.length > 0 && <fieldset>
+              <legend>合并同一笔转账中的其他请款（可选）</legend>
+              {mergeable.map(p => <label key={p.id} className="flex items-center gap-2 py-1">
+                <input type="checkbox" checked={extraIds.includes(p.id)}
+                  disabled={extraIds.length >= 49 && !extraIds.includes(p.id)}
+                  onChange={e => {
+                    setExtraIds(e.target.checked ? [...extraIds, p.id] : extraIds.filter(id => id !== p.id));
+                    setBankAmount("");
+                  }} />
+                {p.req_no} · {p.po_no || "独立请款"} · {fmtMoney(p.amount, p.currency)}
+              </label>)}
+            </fieldset>}
+            <p className="d-note">共 {1 + extraIds.length} 笔，应付 {fmtMoney(totalCents / 100, payingReq.currency)}。每张回执仅登记一次。</p>
+            <label className="block">银行付款回执号
+              <input value={bankRef} maxLength={80} onChange={e => setBankRef(e.target.value)} className={erpInputClass}/>
             </label>
-            </div>
+            <label className="block">回执总金额 {payingReq.currency}
+              <input type="number" min="0.01" step="0.01" value={bankAmount}
+                onChange={e => setBankAmount(e.target.value)} className={erpInputClass}/>
+            </label>
+            {bankAmount && Math.round(Number(bankAmount) * 100) !== totalCents &&
+              <p role="alert" className="text-rose-700">回执金额与所选请款合计不符</p>}
+            {payError && <p role="alert" className="text-rose-700">{payError}</p>}
+          </div>
         </AccessibleModal>
       )}
 

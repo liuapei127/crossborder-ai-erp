@@ -46,7 +46,6 @@ export function SalesWorkspace({
 
   const [orders, setOrders] = useState<Order[]>([]);
   const [stores, setStores] = useState<any[]>([]);
-  const [skus, setSkus] = useState<any[]>([]);
   const [warehouses, setWarehouses] = useState<any[]>([]);
 
   const [q, setQ] = useState(deepLink?.module === "sales" ? deepLink.refId ?? "" : "");
@@ -81,7 +80,7 @@ export function SalesWorkspace({
     paid: true,
   });
 
-  const [pairingOrder, setPairingOrder] = useState<any | null>(null);
+  const [pairingOrder, setPairingOrder] = useState<Order | null>(null);
   const [pairForm, setPairForm] = useState({ sku_id: "", create_listing: true });
 
   const [freezingOrder, setFreezingOrder] = useState<any | null>(null);
@@ -112,16 +111,14 @@ export function SalesWorkspace({
     setLoading(true);
     setLoadError(null);
     try {
-      const [oRes, stRes, skuRes, whRes] = await Promise.all([
+      const [oRes, stRes, whRes] = await Promise.all([
         apiFetch<{ items: Order[] }>(`/api/sales-ads/orders?${query}`),
         apiFetch<{ items: any[] }>("/api/catalog/stores").catch(() => ({ items: [] })),
-        apiFetch<{ items: any[] }>("/api/catalog/skus").catch(() => ({ items: [] })),
         apiFetch<{ items: any[] }>("/api/inventory/warehouses").catch(() => ({ items: [] })),
       ]);
       if (loadId.current !== id) return;
       setOrders(oRes.items || []);
       setStores(stRes.items || []);
-      setSkus(skuRes.items || []);
       setWarehouses(whRes.items || []);
       setLoadedKey(query);
     } catch (e) {
@@ -225,7 +222,7 @@ export function SalesWorkspace({
   }
 
   async function handlePairMsku() {
-    if (!pairingOrder) return;
+    if (!pairingOrder?.pairing_skus?.some(s => s.id === pairForm.sku_id)) return;
     setErr(null);
     setNotice(null);
     try {
@@ -303,6 +300,10 @@ export function SalesWorkspace({
       setShipError("请选择可用仓库，并填写不超过待发数量的正整数。");
       return;
     }
+    if (!shipForm.carrier.trim()) {
+      setShipError("请填写承运商，重试时须与原运单一致。");
+      return;
+    }
     setShipBusy(true);
     setShipError("");
     setErr(null);
@@ -314,7 +315,7 @@ export function SalesWorkspace({
           order_item_id: shipForm.order_item_id,
           warehouse_id: shipForm.warehouse_id,
           ship_qty: Number(shipForm.ship_qty),
-          carrier: shipForm.carrier,
+          carrier: shipForm.carrier.trim(),
           request_key: shipForm.request_key.trim(),
         }),
       });
@@ -506,7 +507,7 @@ export function SalesWorkspace({
                         </Button>}
                         {stage === "mapping" && <Button size="sm" onClick={() => {
                           setPairingOrder(o);
-                          setPairForm({ sku_id: skus[0]?.id || "", create_listing: true });
+                          setPairForm({ sku_id: o.pairing_skus?.[0]?.id || "", create_listing: true });
                         }}><Link2 size={15}/>配对 SKU</Button>}
                         {stage === "unpaid" && o.items.length > 0 &&
                           <Button size="sm" variant="outline" onClick={() => void quickAction(o.id, "mark-paid")}>确认收款</Button>}
@@ -698,7 +699,7 @@ export function SalesWorkspace({
 <Button variant="outline" onClick={() => setPairingOrder(null)}>
                 取消
               </Button>
-              <Button onClick={() => void handlePairMsku()}>确认配对</Button>
+              <Button disabled={!pairForm.sku_id} onClick={() => void handlePairMsku()}>确认配对</Button>
           </>}
           title={`配对未知 MSKU · ${pairingOrder.order_no}`}
           subtitle={`原始平台 MSKU：${pairingOrder.msku_raw}`}
@@ -707,13 +708,14 @@ export function SalesWorkspace({
         >
           <div className="space-y-3 text-xs">
             <label className="block space-y-1">
-              <span className="font-medium text-slate-700">绑定至内部主档 SKU</span>
+              <span className="font-medium text-slate-700">绑定至本店已上架的 SKU</span>
               <select
                 value={pairForm.sku_id}
                 onChange={(e) => setPairForm({ ...pairForm, sku_id: e.target.value })}
                 className={`${erpSelectClass} w-full`}
               >
-                {skus.map((s) => (
+                {!pairingOrder.pairing_skus?.length && <option value="">请先到商品中心为该店铺上架商品</option>}
+                {pairingOrder.pairing_skus?.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.sku_code} · {s.title}
                   </option>

@@ -180,11 +180,32 @@ def plan_row(plan, codes, boxes=None, available=None):
     }
 
 
+def plan_actions(plan, user):
+    actions = []
+    if user.can_access_warehouse(plan.from_warehouse_id):
+        manage = user.can_do_action("stock") or user.can_do_action("purchase")
+        final = user.can_do_action("final")
+        if plan.status in ("draft", "rejected") and manage:
+            actions += ["revise", "submit"]
+        if (plan.status == "draft" and (manage or final)) or (plan.status == "submitted" and final):
+            actions.append("approve-lock")
+        if plan.status in ("draft", "submitted") and final:
+            actions.append("reject")
+        if plan.status in ("draft", "submitted", "rejected", "approved") and manage:
+            actions.append("cancel")
+        if plan.status == "approved" and user.can_do_action("stock"):
+            actions.append("ship")
+    if (plan.status in ("shipped", "partially_received") and user.can_do_action("stock")
+            and user.can_access_warehouse(plan.to_warehouse_id)):
+        actions.append("receive")
+    return actions
+
+
 def plans(db, user, pending=False):
     codes = sku_codes(db)
     stmt = select(FbaShipmentPlan).options(selectinload(FbaShipmentPlan.items))
     if pending:
-        stmt = stmt.where(FbaShipmentPlan.status.in_(("draft", "submitted", "approved")))
+        stmt = stmt.where(FbaShipmentPlan.status.in_(("draft", "submitted", "rejected", "approved")))
     rows = [p for p in db.scalars(stmt.order_by(FbaShipmentPlan.created_at.desc()))
             if user.can_access_warehouse(p.from_warehouse_id) or user.can_access_warehouse(p.to_warehouse_id)]
     boxes_by_plan: dict[str, list[dict]] = {}
@@ -197,7 +218,8 @@ def plans(db, user, pending=False):
                 "fnsku_labeled": b.fnsku_labeled, "note": b.note,
             })
     available = planning_availability(db, rows, user)
-    return [plan_row(p, codes, boxes_by_plan.get(p.id, []), available) for p in rows]
+    return [{**plan_row(p, codes, boxes_by_plan.get(p.id, []), available), "actions": plan_actions(p, user)}
+            for p in rows]
 
 
 def stocktake_row(snap: StocktakeSnapshot, codes):

@@ -17,10 +17,10 @@ button:focus-visible, summary:focus-visible, .ae-user:focus-within { outline:2px
 .ae-brand { flex:none; height:70px; border-bottom:1px solid #ffffff21; gap:11px; padding:0 19px; font-weight:680; font-size:17px; line-height:1.25; letter-spacing:-.4px }
 .ae-brand svg,.ae-side svg { flex:none }
 .ae-brand small { display:block; font:600 11px/1.25 "Segoe UI",sans-serif; letter-spacing:.6px; color:#b0bdd9; margin-top:4px }
-.ae-side nav { flex:1; overflow:auto; padding:4px 0 14px; scrollbar-color:#414d68 transparent; scrollbar-width:thin; scrollbar-gutter:stable }
-.ae-group { color:#9baac8; font-size:11px; font-weight:500; letter-spacing:.08em; padding:21px 24px 7px }
+.ae-side nav { flex:1; overflow:auto; padding:4px 0 14px; scrollbar-color:#414d68 transparent; scrollbar-width:thin }
+.ae-group { color:#9baac8; font-size:11px; font-weight:500; letter-spacing:.08em; padding:21px 26px 7px }
 .ae-side nav button {
-  padding:9px 12px; margin:3px 12px; gap:12px; width:calc(100% - 24px); min-height:42px; font-size:14px;
+  padding:9px 14px; margin:3px 12px; gap:12px; width:calc(100% - 24px); min-height:42px; font-size:14px;
   color:#d7dff0; border-radius:8px; line-height:1.45; transition:background .15s,color .15s;
 }
 .ae-side nav svg { width:20px; padding:0 1px; color:#b3c1e1 }
@@ -81,7 +81,6 @@ button:focus-visible, summary:focus-visible, .ae-user:focus-within { outline:2px
 .ae-mobile { display:none }
 @media(max-width:1340px) {
   .aether { --rail:196px; --gutter:18px }
-  .ae-side nav button { margin-inline:9px; padding-inline:11px; gap:9px; width:calc(100% - 18px) }
   .ae-left,.ae-right { gap:9px }
   .ae-top .ae-search { width:212px }
   .ae-search kbd { display:none }

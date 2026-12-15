@@ -11,7 +11,8 @@ export function POEditor({ meta, seed, plans = [], onClose, onSaved }: {
   meta: ProcurementMeta; seed: POEditorSeed; plans?: ReplenishmentPlanItem[]; onClose: () => void; onSaved: (po: PurchaseOrder) => void;
 }) {
   const po = seed.po, plan = seed.plan;
-  const [supplier, setSupplier] = useState(po?.supplier_id || plan?.supplier_id || "");
+  const activeSupplier = (id?: string | null) => meta.suppliers.find(s => s.id === id)?.id || "";
+  const [supplier, setSupplier] = useState(() => activeSupplier(po?.supplier_id || plan?.supplier_id));
   const [warehouse, setWarehouse] = useState(po?.warehouse_id || plan?.warehouse_id || (meta.warehouses.find(w => w.id === "wh-sz-cn") || meta.warehouses[0])?.id || "");
   const [currency, setCurrency] = useState(po?.currency || plan?.currency || "USD");
   const [expected, setExpected] = useState(po?.expected_date || "");
@@ -43,7 +44,7 @@ export function POEditor({ meta, seed, plans = [], onClose, onSaved }: {
   const numericLines = lines.map(i => ({ sku_id: i.sku_id, ordered_qty: Number(i.ordered_qty), unit_cost: Number(i.unit_cost) }));
   const total = numericLines.reduce((sum, i) => sum + i.ordered_qty * i.unit_cost, 0);
   const invalidCost = lines.some(line => line.unit_cost !== "" && !validPurchaseUnitCost(line.unit_cost));
-  const valid = (!manualStock || !!note.trim()) && !!supplier && !!warehouse && lines.length > 0 && lines.every((i, index) =>
+  const valid = (!manualStock || !!note.trim()) && !!activeSupplier(supplier) && !!warehouse && lines.length > 0 && lines.every((i, index) =>
     i.sku_id && /^\d+$/.test(i.ordered_qty) && Number.isSafeInteger(numericLines[index].ordered_qty) &&
     numericLines[index].ordered_qty > 0 && validPurchaseUnitCost(i.unit_cost) &&
     meta.skus.find(s => s.id === i.sku_id)?.currency === currency);
@@ -52,7 +53,7 @@ export function POEditor({ meta, seed, plans = [], onClose, onSaved }: {
     const sku = meta.skus.find(s => s.id === id);
     if (!sku) { edit(index, emptyLine()); return; }
     edit(index, { sku_id: id, unit_cost: String(sku.unit_cost), ordered_qty: String(sku.moq) });
-    if (!supplier) setSupplier(sku.default_supplier_id || "");
+    if (!activeSupplier(supplier)) setSupplier(activeSupplier(sku.default_supplier_id));
   }
   async function save(autoSubmit: boolean) {
     if (!valid) { setError("请检查采购数量和单价，单价最低 0.01，最多两位小数"); return; }
@@ -95,7 +96,7 @@ export function POEditor({ meta, seed, plans = [], onClose, onSaved }: {
       {slowMovingSKUs.length > 0 && <div role="note" className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900"><b>高库龄/滞销提醒：{slowMovingSKUs.join("、")}</b><p className="mt-1 text-xs">该商品库龄较长，请确认是否仍需下采购单，避免积压与长期仓储费。此提醒不阻止人工采购。</p></div>}
       <fieldset disabled={busy} className="space-y-5 disabled:opacity-60">
         <div className="grid gap-4 sm:grid-cols-2">
-          <label className="space-y-1 text-xs text-slate-600">供应商 *<select required aria-label="采购单供应商" className={inputClass} value={supplier} onChange={e => setSupplier(e.target.value)}><option value="">请选择供应商</option>{meta.suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</select></label>
+          <label className="space-y-1 text-xs text-slate-600">供应商 *<select required aria-label="采购单供应商" className={inputClass} value={activeSupplier(supplier)} onChange={e => setSupplier(e.target.value)}><option value="">请选择供应商</option>{meta.suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</select></label>
           <label className="space-y-1 text-xs text-slate-600">目标仓库 *<select required aria-label="采购单目标仓库" className={inputClass} value={warehouse} onChange={e => setWarehouse(e.target.value)}><option value="">请选择仓库</option>{meta.warehouses.map(w => <option key={w.id} value={w.id}>{w.code} · {w.name}</option>)}</select></label>
           <label className="space-y-1 text-xs text-slate-600">整单币种<select aria-label="采购单币种" disabled={!!po || fromRec || manualStock} className={inputClass} value={currency} onChange={e => changeCurrency(e.target.value)}>
             {[...new Set(meta.skus.map(s => s.currency))].map(c => <option key={c}>{c}</option>)}</select></label>

@@ -1,3 +1,4 @@
+import { TransferActions } from "../inventory/TransferActions";
 import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { KnowledgeCenter } from "./KnowledgeCenter";
 import { IndexDialog, BatchPanel } from "./WorkbenchTools";
@@ -92,6 +93,7 @@ export function AIWorkbenchPage({
   );
   const [registry, setRegistry] = useState<RegistryResp | null>(null);
   const [drafts, setDrafts] = useState<any[]>([]);
+  const [transfers, setTransfers] = useState<any[]>([]);
   const [submittedPos, setSubmittedPos] = useState<any[]>([]);
   const [paymentReqs, setPaymentReqs] = useState<any[]>([]);
   const [traces, setTraces] = useState<any[]>([]);
@@ -117,7 +119,7 @@ export function AIWorkbenchPage({
     setLoading(true);
     setErr(null);
     try {
-      const [regRes, drRes, trRes, poRes, payRes, coordRes] = await Promise.all([
+      const [regRes, drRes, trRes, poRes, payRes, coordRes, planRes] = await Promise.all([
         apiFetch<RegistryResp>("/api/ai/registry"),
         apiFetch<{ items: any[] }>("/api/ai/drafts"),
         apiFetch<{ items: any[] }>("/api/ai/traces?limit=25"),
@@ -126,11 +128,13 @@ export function AIWorkbenchPage({
           ? apiFetch<{ items: any[] }>("/api/finance-rma/payment-requests").catch(() => ({ items: [] }))
           : Promise.resolve({ items: [] }),
         apiFetch<{ items: any[]; can_create?: boolean }>("/api/system/coordination").catch(() => ({ items: [], can_create: false })),
+        canFinal ? apiFetch<{items:any[]}>("/api/inventory/fba-plans") : Promise.resolve({items:[]}),
       ]);
       setRegistry(regRes);
       setDrafts(drRes.items || []);
       setTraces(trRes.items || []);
       setSubmittedPos(poRes.items || []);
+      setTransfers(planRes.items.filter(p => p.status === "submitted" && p.actions?.includes("approve-lock")));
       setPaymentReqs(payRes.items || []);
       setCoordCases(coordRes.items || []);
       setCanCreateCoord(Boolean(coordRes.can_create));
@@ -139,12 +143,12 @@ export function AIWorkbenchPage({
     } finally {
       setLoading(false);
     }
-  }, [profile?.can_view_cost]);
+  }, [profile?.can_view_cost, canFinal]);
 
   useEffect(() => {
     setTab(deepLink?.tab === "runner" && isAdmin ? "runner" : deepLink?.tab === "agents" ? "agents" :
-      profile?.role === "approver" ? "approvals" : "agents");
-    if (deepLink?.refId) setSelectedScenario(deepLink.refId);
+      deepLink?.tab === "approvals" || profile?.role === "approver" ? "approvals" : "agents");
+    if (deepLink?.tab === "agents" && deepLink.refId) setSelectedScenario(deepLink.refId);
     setRunResult(null);
     void loadAll();
   }, [loadAll, profile?.role, userVersion, deepLink, isAdmin]);
@@ -354,7 +358,7 @@ export function AIWorkbenchPage({
 
   const pendingDrafts = drafts.filter((d) => d.status === "pending_approval");
   const pendingPayments = paymentReqs.filter((p) => p.status === "pending_approval");
-  const totalPendingForBoss = pendingDrafts.length + submittedPos.length + pendingPayments.length;
+  const totalPendingForBoss = pendingDrafts.length + submittedPos.length + pendingPayments.length + transfers.length;
 
   const {go}=useWorkspace();
   const [index,setIndex]=useState<"points"|"packs"|null>(null);
@@ -540,14 +544,20 @@ export function AIWorkbenchPage({
 
             <Card>
               <CardHeader className="flex items-center justify-between">
-                <span className="text-sm font-semibold text-[#171826]">业务请款与人工采购单待终审队列</span>
+                <span className="text-sm font-semibold text-[#171826]">调拨、业务请款与采购单待终审</span>
                 <Badge tone="indigo">审批与付款分离</Badge>
               </CardHeader>
               <CardContent className="space-y-2.5 text-xs">
-                {pendingPayments.length === 0 && submittedPos.length === 0 ? (
-                  <div className="py-6 text-center text-[#64748B]">当前暂无待终审请款或人工采购单</div>
+                {pendingPayments.length === 0 && submittedPos.length === 0 && transfers.length === 0 ? (
+                  <div className="py-6 text-center text-[#64748B]">当前暂无待终审业务单据</div>
                 ) : (
                   <>
+                    {transfers.map(p => <div key={p.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3">
+                      <div><CopyCode text={p.plan_no}/>　{p.from_warehouse_id} → {p.to_warehouse_id}
+                        <p>{p.items.map((i:any)=>i.sku_code+" × "+i.planned_qty+(i.shortage_qty?"（缺 "+i.shortage_qty+" 件）":"")).join("，")}</p>
+                      </div>
+                      <div className="flex flex-wrap gap-2"><TransferActions plan={p} saved={msg=>{setMsg(msg);void loadAll();}}/></div>
+                    </div>)}
                     {pendingPayments.map((p) => (
                       <div key={p.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/30 p-3">
                         <div>
@@ -556,7 +566,7 @@ export function AIWorkbenchPage({
                             <span className="font-semibold text-[#171826]">{p.supplier_name}</span>
                           </div>
                           <div className="mt-1 text-[#64748B] tabular-nums">
-                            请款金额：<b>{fmtMoney(p.amount, p.currency)}</b> · {p.note || "采购结算请款"}
+                            {p.po_no || "独立请款"} · <b>{fmtMoney(p.amount, p.currency)}</b> · {p.note || "采购结算请款"}
                           </div>
                         </div>
                         {canFinal && (

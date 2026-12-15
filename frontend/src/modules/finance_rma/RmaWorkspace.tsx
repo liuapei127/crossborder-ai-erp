@@ -1,3 +1,4 @@
+import { ReturnInspection } from "../inventory/ReturnInspection";
 import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { useRef } from "react";
 import { Inbox, ShieldAlert, Package, MessageSquareText } from "lucide-react";
@@ -60,7 +61,12 @@ export function RmaWorkspace({
   const canDecideRefund =
     canRefund || Boolean(profile?.allowed_actions.includes("final"));
   const canApply = canOps || canRefund;
-  const canWarehouseQc = !profile || ["admin", "warehouse"].includes(profile.role);
+  const canWarehouseQc = (row: any) => profile?.role === "admin" || !!profile && profile.allowed_actions.includes("stock") &&
+    (profile.allowed_warehouse_ids.includes("*") || profile.allowed_warehouse_ids.includes(row.warehouse_id || "wh-sz-cn"));
+  const [qcRow, setQcRow] = useState<any>(null);
+  const [retError, setRetError] = useState("");
+  const [retBusy, setRetBusy] = useState(false);
+  const returnRequest = useRef(0);
 
   const [tab, setTab] = useState<RmaTab>(profile?.role==="finance"?"refunds":"tickets");
   const [overview, setOverview] = useState<any | null>(null);
@@ -116,7 +122,7 @@ export function RmaWorkspace({
     try {
       const [ovRes, retRes, refRes, tktRes, revRes, ordRes] = await Promise.all([
         apiFetch<any>("/api/finance-rma/aftersales-overview"),
-        apiFetch<{ items: any[] }>("/api/finance-rma/returns"),
+        apiFetch<{ items: any[]; orders?: any[] }>("/api/finance-rma/returns"),
         apiFetch<{ items: any[]; policies: Record<string, string> }>("/api/finance-rma/refunds"),
         apiFetch<{ items: any[] }>("/api/finance-rma/tickets"),
         apiFetch<{ items: any[] }>("/api/finance-rma/reviews"),
@@ -130,15 +136,9 @@ export function RmaWorkspace({
       setRefundPolicies(refRes.policies ?? {});
       setTickets(tktRes.items || []);
       setReviews(revRes.items || []);
-      const fallbackOrders = Array.from(
-        new Map(
-          (retRes.items || []).map((r: any) => [
-            r.order_id,
-            { id: r.order_id, order_no: r.order_id, store_code: r.store_id, store_id: r.store_id, status: "shipped", total_amount: 29.99, currency: r.store_id === "store-amz-uk" ? "GBP" : "USD" },
-          ]),
-        ).values(),
-      );
-      setOrders(ordRes.items?.length ? ordRes.items : fallbackOrders);
+      const allOrders = new Map((ordRes.items || []).map(o => [o.id, o]));
+      for (const o of retRes.orders || []) allOrders.set(o.id, { ...allOrders.get(o.id), ...o });
+      setOrders(Array.from(allOrders.values()));
       setReady(true);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -159,32 +159,64 @@ export function RmaWorkspace({
     else if (deepLink.refId?.startsWith("RMA-")) setTab("returns");
   }, [deepLink]);
 
-  async function loadOrderRefundable(orderId: string, forReturn = false) {
-    if (!orderId) return;
-    const version=forReturn?0:++refundRequest.current;
-    if(!forReturn){setRfSummary(null);setRfOrderId(orderId);setRfProof("");setPolicy("");setRfReason("");setRfAmount("");setRfFieldErr(null)}
+  function availableSkus(items: any[]) {
+    const bySku = new Map<string, {sku_id: string; sku_code: string; returnable_qty: number}>();
+    for (const line of items) {
+      if (line.returnable_qty <= 0) continue;
+      const existing = bySku.get(line.sku_id);
+      if (existing) existing.returnable_qty += line.returnable_qty;
+      else bySku.set(line.sku_id, { ...line });
+    }
+    return Array.from(bySku.values());
+  }
+
+  const returnChoices = availableSkus(retSummary?.items ?? []);
+  const retLine = returnChoices.find(i => i.sku_id === retForm.sku_id);
+  const retQty = Number(retForm.requested_qty);
+  const validReturn = retLine && retSummary?.order_id === retForm.order_id &&
+    Number.isInteger(retQty) && retQty > 0 && retQty <= retLine.returnable_qty;
+
+  async function loadOrderRefundable(orderId: string, forReturn = false, returnId = "") {
+    const request = forReturn ? returnRequest : refundRequest;
+    const version = ++request.current;
+    if (forReturn) {
+      setRetSummary(null);
+      setRetError("");
+      setRetForm(prev => ({ ...prev, order_id: orderId, sku_id: "", requested_qty: "1" }));
+    } else {
+      setRfOrderId(orderId);
+      setRfReturnId(returnId);
+      setRfSummary(null);
+      setRfSkuId("");
+      setRfProof("");
+      setPolicy("");
+      setRfReason("");
+      setRfAmount("");
+      setRfFieldErr(null);
+    }
     try {
+      if (!orderId) throw new Error("暂无可申请的已发货订单");
       const sum = await apiFetch<any>(`/api/finance-rma/orders/${orderId}/refundable-summary`);
-      if (!forReturn && version!==refundRequest.current) return;
+      if (version !== request.current) return;
+      if (sum.order_id !== orderId || (returnId && sum.return_limits?.[returnId] == null))
+        throw new Error("原订单或退货单状态已变更，请刷新后重试");
       if (forReturn) {
+        const first = availableSkus(sum.items)[0];
         setRetSummary(sum);
-        if (sum.items?.[0]) {
-          setRetForm((prev) => ({ ...prev, order_id: orderId, sku_id: sum.items[0].sku_id }));
-        }
+        setRetForm(prev => ({ ...prev, sku_id: first?.sku_id || "" }));
       } else {
         setRfSummary(sum);
-        setRfOrderId(orderId);
-        setRfSkuId(sum.items?.find((i: any) => i.shipped_qty > 0)?.sku_id || "");
-        const matchedRet = returns.find((r) => r.order_id === orderId && r.status === "received");
-        setRfReturnId(matchedRet?.id || "");
-        setRfAmount(String(Number(sum.remaining_refundable || 0).toFixed(2)));
-        setRfReason("");
-        setRfFieldErr(null);
+        setRfSkuId(sum.items.find((i: any) => i.shipped_qty > 0)?.sku_id || "");
+        const limit = Number(returnId ? sum.return_limits[returnId] : sum.remaining_refundable);
+        setRfAmount(limit.toFixed(2));
+        if (!limit) setRfFieldErr("当前没有可用退款额度，请核对质检结果及已退、在审金额");
         setRfRequestKey(`rf-${crypto.randomUUID()}`);
       }
     } catch (e) {
-      if(forReturn)setErr(String(e));
-      else if(version===refundRequest.current)setRfFieldErr(e instanceof Error ? e.message : String(e));
+      if (version !== request.current) return;
+      const message = e instanceof Error ? e.message : String(e);
+      if (forReturn) setRetError(message);
+      else setRfFieldErr(message);
     }
   }
 
@@ -201,6 +233,9 @@ export function RmaWorkspace({
   }
 
   async function handleCreateReturn() {
+    if (!validReturn || retBusy) return;
+    setRetBusy(true);
+    setRetError("");
     setErr(null);
     setNotice(null);
     try {
@@ -218,7 +253,9 @@ export function RmaWorkspace({
       setNotice(`已发起退货申请单 ${res.return_no}`);
       await loadAll();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      setRetError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRetBusy(false);
     }
   }
 
@@ -234,25 +271,6 @@ export function RmaWorkspace({
     }
   }
 
-  async function handleQuickWarehouseQc(ret: any) {
-    setErr(null);
-    setNotice(null);
-    try {
-      const rem = Math.max(1, ret.requested_qty - ret.received_qty);
-      await apiFetch(`/api/finance-rma/returns/${ret.id}/qc-receive`, {
-        method: "POST",
-        body: JSON.stringify({
-          sellable_qty: rem,
-          damaged_qty: 0,
-          request_key: `rma-finqc-${ret.return_no}-${Date.now().toString().slice(-5)}`,
-        }),
-      });
-      setNotice(`退货单 ${ret.return_no} 已完成质检收货入库，并交接财务复核退款`);
-      await loadAll();
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
-    }
-  }
 
   function openEvidenceForm(refund: EvidenceTarget) {
     refundRequest.current += 1;
@@ -269,9 +287,9 @@ export function RmaWorkspace({
     (!refundPolicies[policy] || !rfProof.trim() || !rfReason.trim());
 
   async function handleSubmitRefund() {
-    if ((!evidenceTarget && !rfSummary) || rfSubmitting) return;
+    if ((!evidenceTarget && !refundReady) || rfSubmitting) return;
     const amt = Number(rfAmount);
-    const remaining = Number(rfSummary?.remaining_refundable || 0);
+    const remaining = remainingAmt;
     if (!evidenceTarget && (!Number.isFinite(amt) || amt <= 0)) {
       setRfFieldErr("请输入大于 0 的有效退款金额");
       return;
@@ -389,7 +407,11 @@ export function RmaWorkspace({
 
   // Live over-refund validation per DESIGN.md
   const typedAmt = Number(rfAmount);
-  const remainingAmt = Number(rfSummary?.remaining_refundable ?? 0);
+  const linkedReturn = returns.find(r => r.id === rfReturnId && r.order_id === rfOrderId && r.status === "received");
+  const remainingAmt = Number((rfType === "return_refund"
+    ? rfSummary?.return_limits?.[rfReturnId] : rfSummary?.remaining_refundable) ?? 0);
+  const refundReady = rfSummary?.order_id === rfOrderId && remainingAmt > 0 &&
+    (rfType === "return_refund" ? !!linkedReturn : !!rfSkuId);
   const overDiff = Number.isFinite(typedAmt) && rfSummary ? typedAmt - remainingAmt : 0;
 
   const [inbox,setInbox]=useState(false);
@@ -448,8 +470,7 @@ export function RmaWorkspace({
                   const defaultOrd = shippedOrders[0];
                   setRfType("refund_only_exception");
                   setRefundForm("new");
-                  if (defaultOrd) void loadOrderRefundable(defaultOrd.id, false);
-                else {setRfSummary(null);setRfFieldErr("暂无可申请退款的已发货订单")}
+                  void loadOrderRefundable(defaultOrd?.id || "");
                 }}
               >
                 申请仅退款（例外路径）
@@ -529,7 +550,7 @@ export function RmaWorkspace({
                 onClick={() => {
                   const firstOrd = shippedOrders.find((o) => o.items?.some((i: any) => i.shipped_qty > 0)) || shippedOrders[0];
                   setNewReturnOpen(true);
-                  if (firstOrd) void loadOrderRefundable(firstOrd.id, true);
+                  void loadOrderRefundable(firstOrd?.id || "", true);
                 }}
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -601,22 +622,23 @@ export function RmaWorkspace({
                             授权退货
                           </Button>
                         )}
-                        {r.status === "authorized" &&
-                          (canWarehouseQc ? (
-                            <Button size="sm" onClick={() => void handleQuickWarehouseQc(r)}>
+                        {r.hold_qty > 0 && <Badge tone="amber">待复检 {r.hold_qty} 件</Badge>}
+                        {["authorized", "received"].includes(r.status) && r.received_qty < r.requested_qty &&
+                          (canWarehouseQc(r) ? (
+                            <Button size="sm" onClick={() => setQcRow(r)}>
                               质检入库
                             </Button>
                           ) : (
                             <Badge tone="slate">待仓库质检</Badge>
                           ))}
-                        {r.status === "received" && canApply && (
+                        {r.status === "received" && canApply && (r.received_qty > r.hold_qty && r.qc_sellable_qty + r.qc_damaged_qty > 0) && (
                           <Button
                             size="sm"
                             variant="outline"
                             onClick={() => {
                               setRefundForm("new");
                               setRfType("return_refund");
-                              void loadOrderRefundable(r.order_id, false).then(() => setRfReturnId(r.id));
+                              void loadOrderRefundable(r.order_id, false, r.id);
                             }}
                           >
                             发起退货退款
@@ -821,10 +843,10 @@ export function RmaWorkspace({
       {/* DESIGN.md Specification Refund Application Modal */}
       {refundForm && (
         <AccessibleModal
-          title={evidenceTarget ? "补充仅退款凭证" : rfType==="refund_only_exception"?"申请仅退款（例外路径 · 独立于普通退货）":"普通退货退款 · 关联已收货 RMA"}
+          title={evidenceTarget ? "补充仅退款凭证" : rfType==="refund_only_exception"?"申请仅退款（例外路径 · 独立于普通退货）":"普通退货退款 · 关联已质检 RMA"}
           onClose={() => { if (!rfSubmitting) setRefundForm(null); }} size="refund"
           footer={<><Button variant="outline" disabled={rfSubmitting} onClick={()=>setRefundForm(null)}>取消</Button>
-            <Button disabled={rfSubmitting || evidenceMissing || (!evidenceTarget && (!rfSummary || overDiff > 1e-6 || (rfType === "return_refund" ? !rfReturnId : !rfSkuId)))}
+            <Button disabled={rfSubmitting || evidenceMissing || (!evidenceTarget && (!refundReady || !(typedAmt > 0) || !/^\d+(\.\d{1,2})?$/.test(rfAmount) || overDiff > 1e-6))}
               onClick={()=>void handleSubmitRefund()}>
               {rfSubmitting ? "提交中…" : evidenceTarget ? "补证并重新送审" : rfType==="refund_only_exception"?"提交仅退款例外审批":"提交退货退款审批"}</Button></>}>
           <div className="d-refund">
@@ -838,6 +860,8 @@ export function RmaWorkspace({
             <div className="d-note"><b>路径声明　</b>{rfType==="refund_only_exception"?"本入口仅受理仅退款例外，不会放开普通零实收退货的拦截规则。提交后须经财务或管理员批准，方可确认模拟退款。":"普通退货退款必须关联已质检入库的退货单。"}实时核算剩余可退额度。</div>
             <label><span>退款类型（强制锁定）</span><input disabled value={rfType==="refund_only_exception"?"仅退款 · 例外路径（不退回实物）":"普通退货退款"}/></label>
             <label><span>关联已发订单（仅限已发货授权订单）</span>
+              {rfType === "return_refund" ?
+                <input readOnly value={rfSummary ? `${rfSummary.order_no} · ${rfSummary.store_code} · 实收 ${fmtMoney(rfSummary.paid_amount, rfSummary.currency)}` : "等待原单核对"} /> :
               <select
                 value={rfOrderId}
                 onChange={(e) => void loadOrderRefundable(e.target.value, false)}
@@ -848,7 +872,7 @@ export function RmaWorkspace({
                     {o.order_no} · {o.store_code} · 实收 {fmtMoney(o.total_amount, o.currency)}
                   </option>
                 ))}
-              </select>
+              </select>}
             </label>
 
             {rfType === "refund_only_exception" && rfSummary && (
@@ -859,7 +883,7 @@ export function RmaWorkspace({
                 </select>
               </label>)}
             {rfSummary && (
-              <div className="d-balance"><div><b>{shippedOrders.find(o=>o.id===rfOrderId)?.store_code} · 剩余可退</b><strong>{fmtMoney(rfSummary.remaining_refundable,rfSummary.currency)}</strong></div>
+              <div className="d-balance"><div><b>{rfSummary.store_code} · 订单剩余可退</b><strong>{fmtMoney(rfSummary.remaining_refundable,rfSummary.currency)}</strong></div>
                 <div><span>原收 {fmtMoney(rfSummary.paid_amount,rfSummary.currency)}</span><span>已退 {fmtMoney(rfSummary.refunded_amount,rfSummary.currency)}</span><span>在审占额 {fmtMoney(rfSummary.pending_hold_amount,rfSummary.currency)}</span></div>
               </div>)}
             </>}
@@ -874,20 +898,8 @@ export function RmaWorkspace({
             {rfType === "return_refund" && (
               <label className="block space-y-1">
                 <span className="font-semibold text-slate-700">关联已质检入库退货单 *</span>
-                <select
-                  value={rfReturnId}
-                  onChange={(e) => setRfReturnId(e.target.value)}
-                  className={`${erpSelectClass} w-full`}
-                >
-                  <option value="">请选择已收货退货单</option>
-                  {returns
-                    .filter((r) => r.order_id === rfOrderId && r.status === "received")
-                    .map((r) => (
-                      <option key={r.id} value={r.id}>
-                        {r.return_no}（已收 {r.received_qty} 件）
-                      </option>
-                    ))}
-                </select>
+                <input readOnly value={linkedReturn?.return_no || "未获取"} />
+                {rfSummary && <small>本次最多可退 {fmtMoney(remainingAmt, rfSummary.currency)}，已扣除待检件及已退、在审金额</small>}
               </label>
             )}
 
@@ -941,19 +953,22 @@ export function RmaWorkspace({
         </AccessibleModal>
       )}
 
+      {qcRow && <ReturnInspection row={qcRow} close={() => setQcRow(null)}
+        saved={message => { setQcRow(null); setNotice(message); void loadAll(); }} />}
+
       {/* New Return Modal */}
       {newReturnOpen && (
         <AccessibleModal footer={<>
 <Button variant="outline" onClick={() => setNewReturnOpen(false)}>
                 取消
               </Button>
-              <Button onClick={() => void handleCreateReturn()}>提交退货申请</Button>
-          </>} title="发起买家退货申请 (RMA)" onClose={() => setNewReturnOpen(false)} maxWidth="max-w-md">
+              <Button disabled={!validReturn || retBusy} onClick={() => void handleCreateReturn()}>提交退货申请</Button>
+          </>} title="发起买家退货申请 (RMA)" onClose={() => { if (!retBusy) setNewReturnOpen(false); }} maxWidth="max-w-md">
           <div className="space-y-3 text-xs">
             <label className="block space-y-1">
               <span className="font-medium text-slate-700">已发货订单 *</span>
               <select
-                value={retForm.order_id}
+                disabled={retBusy} value={retForm.order_id}
                 onChange={(e) => void loadOrderRefundable(e.target.value, true)}
                 className={`${erpSelectClass} w-full`}
               >
@@ -964,19 +979,25 @@ export function RmaWorkspace({
                 ))}
               </select>
             </label>
-            {retSummary?.items?.[0] && (
-              <div className="rounded-lg bg-slate-50 p-2.5 text-[#64748B] tabular-nums">
-                商品 <b className="font-mono text-indigo-700">{retSummary.items[0].sku_code}</b> · 已发{" "}
-                {retSummary.items[0].shipped_qty} 件 · 当前剩余可退件数：<b>{retSummary.items[0].returnable_qty} 件</b>
-              </div>
-            )}
+            {retError && <p role="alert" className="text-rose-700">{retError}</p>}
+            {returnChoices.length > 0 ? (
+              <label className="block space-y-1">
+                <span>可退商品 *</span>
+                <select disabled={retBusy} value={retForm.sku_id} className={`${erpSelectClass} w-full`}
+                  onChange={e => setRetForm({ ...retForm, sku_id: e.target.value, requested_qty: "1" })}>
+                  {returnChoices.map(i => <option key={i.sku_id} value={i.sku_id}>
+                    {i.sku_code} · 剩余可退 {i.returnable_qty} 件
+                  </option>)}
+                </select>
+              </label>
+            ) : retSummary && <p>此订单暂无可退商品</p>}
             <div className="grid grid-cols-2 gap-2">
               <label className="space-y-1">
                 <span className="font-medium text-slate-700">退货数量 *</span>
                 <input
                   type="number"
                   min="1"
-                  value={retForm.requested_qty}
+                  max={retLine?.returnable_qty} value={retForm.requested_qty}
                   onChange={(e) => setRetForm({ ...retForm, requested_qty: e.target.value })}
                   className={erpInputClass}
                 />
@@ -1005,9 +1026,9 @@ export function RmaWorkspace({
               />
             </label>
 
-            <div className="d-note"><b>✦ Agent 09 · {retSummary?.items?.[0]?.sku_code} 退货核对</b>
+            <div className="d-note"><b>✦ Agent 09 · {retLine?.sku_code} 退货核对</b>
               <div className="grid grid-cols-[86px_1fr] gap-y-2 mt-3">
-              <b>依据</b><span>原订单当前可退 {retSummary?.items?.[0]?.returnable_qty??"—"} 件。</span>
+              <b>依据</b><span>原订单当前可退 {retLine?.returnable_qty??"—"} 件。</span>
               <b>建议</b><span>核对照片、商品规格及退货条件，由运营确认。</span>
               <b>缺失信息</b><span>未核实照片或规格前暂不承诺退款。</span>
               <b>待确认人</b><span>售后运营</span></div></div>

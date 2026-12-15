@@ -19,7 +19,7 @@ from app.core.audit import write_audit_log
 from app.core.database import get_db
 from app.core.security import UserContext, get_current_user
 from app.domains.inventory.service import post_outbound
-from app.domains.finance_rma.service import record_cash_entry
+from app.domains.finance_rma.service import settle_batch
 from app.domains.sales_ads import service as svc
 from app.domains.system.router import create_handoff_todo
 from app.models.entities import (
@@ -127,7 +127,7 @@ class ShipOrderRequest(Input):
     order_item_id: str
     warehouse_id: str = "wh-fba-us"
     ship_qty: Qty
-    carrier: str = Field(default="UPS-Demo", max_length=64)
+    carrier: str = Field(default="UPS-Demo", min_length=1, max_length=64)
     request_key: str = Field(min_length=4, max_length=80)
 
 
@@ -195,7 +195,21 @@ def list_sales_orders(db: DB, user: Actor, store_id: str | None = None,
     store_codes = dict(db.execute(select(Store.id, Store.store_code).where(
         Store.id.in_({o.store_id for o in orders}))).all())
     registrations = special_orders(db, [o.id for o in orders])
-    return {"demo": True, "items": [order_dict(db, o, sku_codes, store_codes, registrations) for o in orders]}
+    # Pairing can create an MSKU alias only for an existing listing in this store.
+    mapping_stores = {o.store_id for o in orders if o.status == "mapping_exception"}
+    choices = {}
+    if mapping_stores:
+        for sid, sku_id, code, title in db.execute(
+            select(Listing.store_id, SKU.id, SKU.sku_code, SKU.title)
+            .join(SKU, SKU.id == Listing.sku_id).where(Listing.store_id.in_(mapping_stores))
+            .distinct().order_by(SKU.sku_code)
+        ):
+            choices.setdefault(sid, []).append({"id": sku_id, "sku_code": code, "title": title})
+    items = [order_dict(db, o, sku_codes, store_codes, registrations) for o in orders]
+    for item in items:
+        if item["status"] == "mapping_exception":
+            item["pairing_skus"] = choices.get(item["store_id"], [])
+    return {"demo": True, "items": items}
 
 
 def add_line(order, sku_id, qty, price):
@@ -377,8 +391,9 @@ def ship_sales_order(order_id: str, payload: ShipOrderRequest, db: DB, user: Act
         raise HTTPException(404, "订单明细不存在")
     existing_ship = db.scalar(select(Shipment).where(Shipment.request_key == payload.request_key))
     if existing_ship:
-        if (existing_ship.order_id, existing_ship.warehouse_id, existing_ship.sku_id, existing_ship.qty) != (
-                order.id, payload.warehouse_id, item.sku_id, payload.ship_qty):
+        if (existing_ship.order_id, existing_ship.warehouse_id, existing_ship.sku_id, existing_ship.qty,
+                existing_ship.carrier) != (
+                order.id, payload.warehouse_id, item.sku_id, payload.ship_qty, payload.carrier):
             raise HTTPException(409, "发货幂等键已用于其他请求")
         return {
             "idempotent_replay": True, "shipment_no": existing_ship.shipment_no,
@@ -910,19 +925,5 @@ def billing(db: DB, user: Reader, store_id: str | None = None):
 
 @router.post("/ads/billing/{batch_id}/confirm")
 def confirm(batch_id: str, db: DB, user: Actor):
-    user.require_action("refund")
-    user.require_roles(("finance", "admin"))
-    batch = scoped_row(db, user, SettlementBatch, batch_id)
-    if batch.batch_type != "ad_billing":
-        raise HTTPException(400, "仅支持广告账单")
-    if batch.status != "reconciled":
-        batch.status, batch.confirmed_by = "reconciled", user.user_id
-        record_cash_entry(
-            db, user=user, direction="outflow", category="ad_billing", amount=batch.settled_amount,
-            currency=batch.currency, ref_type="ad_billing", ref_id=batch.batch_no,
-            store_id=batch.store_id, counterparty=batch.store_id, note=batch.period_label,
-        )
-        resolve(db, batch.batch_no, batch.store_id)
-        audit(db, user, "ads.billing_confirm", batch, batch.batch_no)
-        db.commit()
+    batch, _ = settle_batch(db, user, batch_id, ads_only=True)
     return dict(demo=True, batch=batch_dict(batch))

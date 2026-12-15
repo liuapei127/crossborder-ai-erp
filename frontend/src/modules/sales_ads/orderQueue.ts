@@ -15,6 +15,7 @@ export interface Order {
   platform_order_no: string;
   order_date: string;
   store_code: string;
+  pairing_skus?: { id: string; sku_code: string; title: string }[];
   currency: string;
   total_amount: number;
   status: string;

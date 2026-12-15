@@ -419,7 +419,8 @@ def test_cash_ledger_tracks_actual_cash_flows():
     api(f"refunds/{rf['id']}/decide", "boss", {"approved": True})
     api(f"refunds/{rf['id']}/confirm", "fin_wu", post=True)
     batches = api("settlements", "fin_wu")["items"]
-    us_batch = next(b for b in batches if b["store_id"] == US and b["status"] != "reconciled")
+    us_batch = next(b for b in batches if b["store_id"] == US and b["batch_type"] == "platform_settlement"
+                    and b["status"] != "reconciled")
     api(f"settlements/{us_batch['id']}/confirm", "fin_wu", post=True)
     cash = api("cash-ledger", "fin_wu")
     categories = {row["category"] for row in cash["items"]}

@@ -17,7 +17,7 @@ from app.core.changes import Change, change_fields, commit_change, replay
 from app.core.database import get_db
 from app.models.entities import TrackingNode
 from app.core.security import UserContext, get_current_user
-from app.domains.finance_rma.service import record_cash_entry
+from app.domains.finance_rma.service import record_cash_entry, sync_return_tasks
 from app.domains.inventory import operations as ops, service
 from app.domains.system.router import create_handoff_todo
 from app.models.entities import (
@@ -259,13 +259,7 @@ def qc_receive(return_id: str, body: QCReceive, db: DB, user: Actor):
         ret.qc_damaged_qty += body.damaged_qty
         ret.hold_qty = (ret.hold_qty or 0) + body.hold_qty
         ret.status, ret.qc_by = "received", user.user_id
-        _close_todos(db, ret.return_no, "warehouse")
-        create_handoff_todo(
-            db, title=f"{ret.return_no} 已实收，请复核退货与退款", target_module="rma",
-            ref_id=ret.return_no, ref_type="return_order", target_role="finance",
-            source_role=user.role, source_user_id=user.user_id, store_id=ret.store_id, warehouse_id=wh,
-            detail=f"本次良品 {body.sellable_qty} 件，次品 {body.damaged_qty} 件，待检 {body.hold_qty} 件",
-        )
+        sync_return_tasks(db, user, ret)
         db.commit()
     return {"demo": True, "idempotent_replay": replay, "txn_nos": [t.txn_no for t in txns],
             "return_order": ops.return_row(ret, db.get(SKU, ret.sku_id).sku_code),
@@ -322,7 +316,7 @@ def release_hold(body: HoldRelease, db: DB, user: Actor):
         ret.qc_sellable_qty += body.to_sellable_qty
         ret.qc_damaged_qty += body.to_damaged_qty
         ret.qc_by = user.user_id
-        _close_todos(db, ret.return_no, "warehouse")
+        sync_return_tasks(db, user, ret)
     db.commit()
     return {"demo": True, "idempotent_replay": replay, "txn_no": txn.txn_no,
             "return_order": ops.return_row(ret, db.get(SKU, ret.sku_id).sku_code) if ret else None,
@@ -455,6 +449,25 @@ class PackingBoxInput(BaseModel):
     note: Note = ""
 
 
+class PlanRevision(BaseModel):
+    items: list[PlanLine] = Field(min_length=1)
+
+
+@router.post("/fba-plans/{plan_id}/revise")
+def revise_plan(plan_id: str, body: PlanRevision, db: DB, user: Actor):
+    _require_any(user, "stock", "purchase")
+    plan = _source_plan(db, user, plan_id, "draft", "rejected")
+    _validate_fba_route(db, plan)
+    quantities = {i.sku_id: i.planned_qty for i in body.items}
+    if len(quantities) != len(body.items) or quantities.keys() != {i.sku_id for i in plan.items}:
+        raise HTTPException(400, "请完整提交原计划明细，不得更换或重复 SKU")
+    for item in plan.items:
+        item.planned_qty = quantities[item.sku_id]
+    write_audit_log(db, user_id=user.user_id, action="inventory.fba_revise", resource_type="fba_plan",
+                    resource_id=plan.plan_no, detail=str(quantities)[:255])
+    return _save_plan(db, plan)
+
+
 @router.post("/fba-plans/{plan_id}/submit")
 def submit_plan(plan_id: str, db: DB, user: Actor):
     _require_any(user, "stock", "purchase")
@@ -465,7 +478,7 @@ def submit_plan(plan_id: str, db: DB, user: Actor):
     _close_todos(db, plan.plan_no)
     create_handoff_todo(
         db, title=f"{plan.plan_no} FBA 发货计划待审批", target_role="approver",
-        target_module="inventory", ref_type="fba_plan", ref_id=plan.plan_no,
+        target_module="ai_workbench", target_tab="approvals", ref_type="fba_plan", ref_id=plan.plan_no,
         source_role=user.role, source_user_id=user.user_id,
         store_id=plan.store_id, warehouse_id=plan.from_warehouse_id, todo_type="approval",
     )
@@ -477,6 +490,8 @@ def reject_plan(plan_id: str, body: PlanReject, db: DB, user: Actor):
     _require_any(user, "final")
     plan = _source_plan(db, user, plan_id, "draft", "submitted")
     plan.status = "rejected"
+    if not body.reason.strip():
+        raise HTTPException(400, "驳回原因不能为空")
     plan.reject_reason = body.reason.strip()
     _close_todos(db, plan.plan_no, "approver")
     create_handoff_todo(
@@ -493,6 +508,8 @@ def reject_plan(plan_id: str, body: PlanReject, db: DB, user: Actor):
 def approve_plan(plan_id: str, db: DB, user: Actor):
     _require_any(user, "stock", "purchase", "final")
     plan = _source_plan(db, user, plan_id, "draft", "submitted")
+    if plan.status == "submitted":
+        user.require_action("final")
     _validate_fba_route(db, plan)
     for item in plan.items:
         service.reserve_stock(
@@ -702,7 +719,7 @@ def logistics_overview(db: DB, user: Actor):
     _, balances = ops.balances(db, user)
     return {"demo": True, "as_of": ops.DEMO_DATE, "pending_plans": ops.plans(db, user, pending=True),
             "shipments": shipments, "eta_vs_stockout_chart": ops.eta_chart(shipments, balances),
-            "pending_rma_parcels": [r for r in ops.pending_returns(db, user) if r["status"] == "authorized"]}
+            "pending_rma_parcels": [r for r in ops.pending_returns(db, user) if r["remaining_qty"] > 0]}
 
 
 def _require_money(user):

@@ -1,5 +1,6 @@
 """售后额度、按原币核算与业务单据交接。金额在计算期间保持 Decimal。"""
 from collections import Counter, defaultdict
+import hashlib
 from datetime import date
 from decimal import Decimal
 from uuid import uuid4
@@ -14,7 +15,7 @@ from app.core.security import UserContext
 from app.domains.system.router import create_handoff_todo
 from app.models.entities import (
     CashLedgerEntry, FinancialTransaction, HandoffTodo, PaymentRequest, Refund, ReturnOrder,
-    SalesOrder, SKU, utcnow,
+    SalesOrder, SettlementBatch, SKU, utcnow,
 )
 
 DEMO_DATE = date(2026, 12, 11)
@@ -176,11 +177,30 @@ def paid_amount(order):
     return sum((line.unit_price * line.ordered_qty for line in order.items), ZERO)
 
 
-def refundable_summary(db: Session, order: SalesOrder):
+def inspected_qty(ret):
+    return max(0, min(ret.received_qty - (ret.hold_qty or 0),
+                      ret.qc_sellable_qty + ret.qc_damaged_qty))
+
+
+def sync_return_tasks(db, user, ret):
+    if ret.received_qty == ret.requested_qty and not ret.hold_qty:
+        close_todos(db, ret.id, ret.return_no, role="warehouse")
+    if inspected_qty(ret) and not db.scalar(select(HandoffTodo.id).where(
+            HandoffTodo.ref_id.in_([ret.return_no, ret.id]), HandoffTodo.target_role == "finance",
+            HandoffTodo.status == "open")):
+        handoff(db, user, ret, "finance", "rma", f"{ret.return_no} 已质检 {inspected_qty(ret)} 件，请核对退款")
+
+
+def refundable_summary(db: Session, order: SalesOrder, *, exclude_refund=None):
     paid = paid_amount(order)
     refunds = db.scalars(select(Refund).where(Refund.order_id == order.id))
     amounts = defaultdict(Decimal)
+    committed = defaultdict(Decimal)
     for refund in refunds:
+        if refund.id == exclude_refund:
+            continue
+        if refund.return_id and refund.status in {"requested", "approved", "refunded"}:
+            committed[refund.return_id] += refund.amount
         if refund.currency != order.currency:
             raise HTTPException(400, "退款币种与原单不符，请先核对")
         amounts[refund.status] += refund.amount
@@ -189,16 +209,34 @@ def refundable_summary(db: Session, order: SalesOrder):
     refunded = amounts["refunded"]
     pending = amounts["requested"] + amounts["approved"]
     used = Counter()
+    limits = {}
+    lines = sorted(order.items, key=lambda item: item.id)
+    remaining = max(ZERO, paid - refunded - pending)
     for ret in db.scalars(select(ReturnOrder).where(
         ReturnOrder.order_id == order.id, ReturnOrder.status.not_in(("cancelled", "rejected", "voided")),
-    )):
+    ).order_by(ReturnOrder.requested_at, ReturnOrder.id)):
+        skip = used[ret.sku_id]
         used[ret.sku_id] += ret.requested_qty
+        if ret.status != "received":
+            continue
+        # Allocate shipped units in the same order as the per-line returnable quantities.
+        qty = inspected_qty(ret)
+        value = ZERO
+        for line in lines:
+            if line.sku_id != ret.sku_id:
+                continue
+            offset = min(skip, line.shipped_qty)
+            skip -= offset
+            count = min(qty, line.shipped_qty - offset)
+            value += line.unit_price * count
+            qty -= count
+        limits[ret.id] = max(ZERO, min(remaining, value - committed[ret.id]))
 
     # 退货单按 SKU 引用订单。同一 SKU 有多行时，按行依次抵扣，不能重复扣减。
     codes = dict(db.execute(select(SKU.id, SKU.sku_code).where(
         SKU.id.in_([item.sku_id for item in order.items]))).all())
     items = []
-    for line in sorted(order.items, key=lambda item: item.id):
+    for line in lines:
         taken = min(used[line.sku_id], line.shipped_qty)
         used[line.sku_id] -= taken
         items.append({"order_item_id": line.id, "sku_id": line.sku_id, "sku_code": codes[line.sku_id],
@@ -206,8 +244,17 @@ def refundable_summary(db: Session, order: SalesOrder):
                       "unit_price": line.unit_price, "returnable_qty": line.shipped_qty - taken})
     return {"demo": True, "order_id": order.id, "order_no": order.order_no, "store_id": order.store_id,
             "currency": order.currency, "paid_amount": paid, "refunded_amount": refunded,
-            "pending_hold_amount": pending, "remaining_refundable": max(ZERO, paid - refunded - pending),
+            "pending_hold_amount": pending, "remaining_refundable": remaining, "return_limits": limits,
             "items": items}
+
+
+def require_inspected_refund(db, user, refund):
+    order = document(db, SalesOrder, refund.order_id, user, lock=True)
+    ret = document(db, ReturnOrder, refund.return_id, user, lock=True)
+    limit = refundable_summary(db, order, exclude_refund=refund.id)["return_limits"].get(ret.id, ZERO)
+    if (ret.order_id != order.id or ret.sku_id != refund.sku_id or ret.store_id != order.store_id
+            or refund.currency != order.currency or refund.amount > limit):
+        raise HTTPException(400, "原单或退货质检额度已变化，请核对后重新申请")
 
 
 def select_sku(summary, payload, default=None):
@@ -277,6 +324,33 @@ def ledger(db: Session, user: UserContext):
             "paid_payment_requests": [fields(row) for row in paid]}
 
 
+def settle_batch(db, user, batch_id, *, ads_only=False):
+    """Two entry points must lock the same batch before classifying its cash movement."""
+    user.require_action("refund")
+    batch = document(db, SettlementBatch, batch_id, user, number_field=SettlementBatch.batch_no, lock=True)
+    ad = batch.batch_type == "ad_billing"
+    if ads_only and not ad:
+        raise HTTPException(400, "仅支持广告账单")
+    if ad:
+        user.require_roles(("finance", "admin"))
+    elif batch.batch_type != "platform_settlement":
+        raise HTTPException(400, "未知结算类型，请核对原单")
+    if batch.status == "reconciled":
+        return batch, True
+    batch.status, batch.confirmed_by = "reconciled", user.user_id
+    record_cash_entry(
+        db, user=user, direction="outflow" if ad else "inflow",
+        category="ad_billing" if ad else "settlement_receipt", amount=batch.settled_amount,
+        currency=batch.currency, ref_type="ad_billing" if ad else "settlement_batch",
+        ref_id=batch.batch_no, store_id=batch.store_id, counterparty=batch.store_id, note=batch.period_label,
+    )
+    close_todos(db, batch.id, batch.batch_no)
+    write_audit_log(db, user_id=user.user_id, action="ads.billing_confirm" if ad else "finance.settlement.confirm",
+                    resource_type=batch.__tablename__, resource_id=batch.id, detail=batch.batch_no)
+    db.commit()
+    return batch, False
+
+
 def record_cash_entry(
     db: Session,
     *,
@@ -301,8 +375,13 @@ def record_cash_entry(
     ))
     if existing:
         return existing
+    # One bank receipt can fund one posting, including an explicitly allocated group.
+    # The existing primary key also arbitrates simultaneous submissions on different requests.
+    entry_id = new_id("cl")
+    if category == "supplier_payment" and payment_ref:
+        entry_id = "pay-" + hashlib.sha256(payment_ref.strip().casefold().encode()).hexdigest()[:36]
     entry = CashLedgerEntry(
-        id=new_id("cl"),
+        id=entry_id,
         entry_no=number("CL"),
         direction=direction,
         category=category,

@@ -1,3 +1,5 @@
+import { ReturnInspection } from "./ReturnInspection";
+import { TransferActions } from "./TransferActions";
 import { transferRoutes, validPlanQuantity } from "./transferRoutes";
 import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { Head, actor, DataState, Metrics, ChartCard, Overview, Plot } from "@/components/ui/Workspace";
@@ -5,12 +7,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   ClipboardCheck,
-  Lock,
+
   PackageCheck,
   Plus,
   QrCode,
   RefreshCw,
-  Send,
+
 } from "lucide-react";
 import {
   apiFetch,
@@ -76,7 +78,7 @@ export function InventoryWorkspace({
   const [err, setErr] = useState<string | null>(null);
 
   const [qcReturnModal, setQcReturnModal] = useState<any | null>(null);
-  const [qcForm, setQcForm] = useState({ sellable_qty: "1", damaged_qty: "0", hold_qty: "0", request_key: "", note: "" });
+
 
   const [holdModal, setHoldModal] = useState<any | null>(null);
   const [holdForm, setHoldForm] = useState({ to_sellable_qty: "1", to_damaged_qty: "0", request_key: "", note: "复检合格转良品" });
@@ -163,7 +165,7 @@ export function InventoryWorkspace({
     }
     if (deepLink.refId?.startsWith("RMA-")) {
       setTab("qc");
-    } else if (deepLink.refId?.startsWith("TRF-")) {
+    } else if (deepLink.tab === "transfers" || deepLink.refId?.startsWith("TRF-")) {
       setTab("transfers");
     }
   }, [deepLink]);
@@ -180,32 +182,7 @@ export function InventoryWorkspace({
     }
   }
 
-  async function submitReturnQc() {
-    if (!qcReturnModal) return;
-    setErr(null);
-    setNotice(null);
-    try {
-      const res = await apiFetch<any>(`/api/inventory/rma/${qcReturnModal.id}/qc-receive`, {
-        method: "POST",
-        body: JSON.stringify({
-          sellable_qty: Number(qcForm.sellable_qty),
-          damaged_qty: Number(qcForm.damaged_qty),
-          hold_qty: Number(qcForm.hold_qty),
-          request_key: qcForm.request_key.trim(),
-          note: qcForm.note,
-        }),
-      });
-      setQcReturnModal(null);
-      setNotice(
-        res.idempotent_replay
-          ? `退货质检幂等重放命中：返回原流水 ${res.txn_nos.join(", ")}`
-          : `已完成退货质检入库！流水 ${res.txn_nos.join(", ")} · 当前可用 ${res.balance.available} 件`,
-      );
-      await loadAll();
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
-    }
-  }
+
 
   async function submitHoldRelease() {
     if (!holdModal) return;
@@ -277,22 +254,6 @@ export function InventoryWorkspace({
     }
   }
 
-  async function handlePlanAction(planId: string, action: "approve-lock" | "ship" | "cancel") {
-    setErr(null);
-    setNotice(null);
-    try {
-      const res = await apiFetch<any>(`/api/inventory/fba-plans/${planId}/${action}`, { method: "POST" });
-      const labels = {
-        "approve-lock": "已审批并锁定国内仓现货 (reserved)",
-        ship: `已装柜发运出库（头程单号 ${res.shipment_no || "—"}），目的仓在途已同步增加`,
-        cancel: "已取消计划并释放锁库库存",
-      };
-      setNotice(`${res.plan_no} ${labels[action]}`);
-      await loadAll();
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
-    }
-  }
 
   const routes = transferRoutes(profile);
   const selectedRoute = routes.find(r => r.from_warehouse_id === planDraft.from_warehouse_id &&
@@ -343,8 +304,20 @@ export function InventoryWorkspace({
     } finally { setPlanBusy(false); }
   }
 
+  const [receiving,setReceiving] = useState(false);
+  const [receiveError,setReceiveError] = useState("");
+  const receiptLine = receivePlanModal?.items.find((i:any) => i.sku_id === planRecForm.sku_id);
+  const inTransit = receiptLine ? receiptLine.shipped_qty - receiptLine.received_qty : 0;
+  const canReceive = validPlanQuantity(planRecForm.receive_qty) && Number(planRecForm.receive_qty) <= inTransit;
+  function selectReceiptLine(line:any) {
+    setReceiveError("");
+    setPlanRecForm({sku_id:line.sku_id, receive_qty:String(line.shipped_qty-line.received_qty),
+      request_key:"fba-rec-"+crypto.randomUUID()});
+  }
   async function handleReceivePlan() {
-    if (!receivePlanModal) return;
+    if (!receivePlanModal || receiving || !canReceive) return;
+    setReceiving(true);
+    setReceiveError("");
     setErr(null);
     setNotice(null);
     try {
@@ -364,8 +337,8 @@ export function InventoryWorkspace({
       );
       await loadAll();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
-    }
+      setReceiveError(e instanceof Error ? e.message : String(e));
+    } finally { setReceiving(false); }
   }
 
   function openStocktake() {
@@ -443,7 +416,7 @@ export function InventoryWorkspace({
     }
   }
 
-  const qcPendingTotal = qcData.pending_pos.length + qcData.pending_returns.length + qcData.holds.length;
+  const qcPendingTotal = qcData.pending_pos.length + qcData.pending_returns.filter(r => r.remaining_qty > 0).length + qcData.holds.length;
 
   useEffect(() => {
     if (ready && deepLink?.tab === "balances" && filters[1] === deepLink.refId) {
@@ -522,7 +495,7 @@ export function InventoryWorkspace({
         {hasFba && <button onClick={()=>{setFilters(["","","","缺货风险"]);setTab("balances")}}>缺货风险 SKU<strong>{new Set(balances.filter(low).map(b=>b.sku_code)).size}</strong><small>可售覆盖不足 7 天</small></button>}
         <button onClick={()=>setTab("transfers")}>在途件数<strong>{balances.reduce((n,b)=>n+b.inbound,0)}</strong><small>独立于可用库存</small></button>
         <button onClick={()=>setTab("qc")}>待检件数<strong>{balances.reduce((n,b)=>n+b.inspection_hold,0)}</strong><small>待仓管复检</small></button>
-        <button onClick={()=>setTab("stocktakes")}>待审批单据<strong>{plans.filter(p=>p.status==="draft").length+stocktakes.filter(t=>t.status==="counted").length}</strong><small>调拨与盘点差异</small></button>
+        <button onClick={()=>setTab("transfers")}>待处理调拨<strong>{plans.filter(p=>["draft","submitted","rejected"].includes(p.status)).length}</strong><small>草稿、待审批与驳回</small></button>
       </div>}
       <SubTabs
         active={tab}
@@ -714,16 +687,7 @@ export function InventoryWorkspace({
                       {canStock && r.remaining_qty > 0 && (
                         <Button
                           size="sm"
-                          onClick={() => {
-                            setQcReturnModal(r);
-                            setQcForm({
-                              sellable_qty: String(r.remaining_qty),
-                              damaged_qty: "0",
-                              hold_qty: "0",
-                              request_key: `rma-qc-${r.return_no}-${Date.now().toString().slice(-5)}`,
-                              note: "仓库开箱质检入库",
-                            });
-                          }}
+                          onClick={() => setQcReturnModal(r)}
                         >
                           <ClipboardCheck className="h-3.5 w-3.5" />
                           清点质检过账
@@ -894,41 +858,13 @@ export function InventoryWorkspace({
                     </td>
                     <td className="px-4 py-3 text-right">
                       <div className="inline-flex flex-wrap justify-end gap-1.5">
-                        {p.status === "draft" && canPlan && (
-                          <Button size="sm" variant="outline" onClick={() => void handlePlanAction(p.id, "approve-lock")}>
-                            <Lock className="h-3.5 w-3.5" />
-                            审批锁库
-                          </Button>
-                        )}
-                        {p.status === "approved" && canStock && (
-                          <Button size="sm" onClick={() => void handlePlanAction(p.id, "ship")}>
-                            <Send className="h-3.5 w-3.5" />
-                            装柜发运
-                          </Button>
-                        )}
-                        {(p.status === "shipped" || p.status === "partially_received") &&
-                          canStock &&
-                          warehouses.some((w) => w.id === p.to_warehouse_id) && (
-                            <Button
-                              size="sm"
-                              onClick={() => {
-                                const first = p.items[0];
-                                setReceivePlanModal(p);
-                                setPlanRecForm({
-                                  sku_id: first.sku_id,
-                                  receive_qty: String(Math.max(1, first.shipped_qty - first.received_qty)),
-                                  request_key: `fba-rec-${p.plan_no}-${Date.now().toString().slice(-5)}`,
-                                });
-                              }}
-                            >
-                              目的仓签收
-                            </Button>
-                          )}
-                        {(p.status === "draft" || p.status === "approved") && canPlan && (
-                          <Button size="sm" variant="ghost" onClick={() => void handlePlanAction(p.id, "cancel")}>
-                            取消
-                          </Button>
-                        )}
+                        <TransferActions plan={p} saved={msg => { setNotice(msg); void loadAll(); }}/>
+                        {p.actions?.includes("receive") && p.items.some((i:any)=>i.shipped_qty>i.received_qty) &&
+                          <Button size="sm" onClick={() => {
+                            const items = p.items.filter((i:any)=>i.shipped_qty>i.received_qty);
+                            setReceivePlanModal({...p, items});
+                            selectReceiptLine(items[0]);
+                          }}>目的仓签收</Button>}
                       </div>
                     </td>
                   </tr>
@@ -1084,62 +1020,8 @@ export function InventoryWorkspace({
       )}
 
       {/* Modals */}
-      {qcReturnModal && (
-        <AccessibleModal footer={<>
-<Button variant="outline" onClick={() => setQcReturnModal(null)}>
-                取消
-              </Button>
-              <Button onClick={() => void submitReturnQc()}>确认质检入库</Button>
-          </>}
-          title={`退货包裹质检过账 · ${qcReturnModal.return_no}`}
-          subtitle={`SKU: ${qcReturnModal.sku_code} · 待收上限 ${qcReturnModal.remaining_qty} 件（实收合计须大于 0）`}
-          onClose={() => setQcReturnModal(null)}
-          maxWidth="max-w-md"
-        >
-          <div className="space-y-3 text-xs">
-            <div className="grid grid-cols-3 gap-2">
-              <label className="space-y-1">
-                <span className="font-medium text-emerald-700">良品入可用</span>
-                <input
-                  type="number"
-                  min="0"
-                  value={qcForm.sellable_qty}
-                  onChange={(e) => setQcForm({ ...qcForm, sellable_qty: e.target.value })}
-                  className={erpInputClass}
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="font-medium text-rose-700">次品隔离</span>
-                <input
-                  type="number"
-                  min="0"
-                  value={qcForm.damaged_qty}
-                  onChange={(e) => setQcForm({ ...qcForm, damaged_qty: e.target.value })}
-                  className={erpInputClass}
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="font-medium text-amber-700">暂存待检</span>
-                <input
-                  type="number"
-                  min="0"
-                  value={qcForm.hold_qty}
-                  onChange={(e) => setQcForm({ ...qcForm, hold_qty: e.target.value })}
-                  className={erpInputClass}
-                />
-              </label>
-            </div>
-            <label className="block space-y-1">
-              <span className="font-medium text-slate-700">幂等键 request_key *</span>
-              <input
-                value={qcForm.request_key}
-                onChange={(e) => setQcForm({ ...qcForm, request_key: e.target.value })}
-                className={`${erpInputClass} font-mono`}
-              />
-            </label>
-            </div>
-        </AccessibleModal>
-      )}
+      {qcReturnModal && <ReturnInspection row={qcReturnModal} close={() => setQcReturnModal(null)}
+        saved={message => {setQcReturnModal(null); setNotice(message); void loadAll();}}/>}
 
       {holdModal && (
         <AccessibleModal footer={<>
@@ -1401,18 +1283,22 @@ export function InventoryWorkspace({
 
       {receivePlanModal && (
         <AccessibleModal footer={<>
-<Button variant="outline" onClick={() => setReceivePlanModal(null)}>
+<Button variant="outline" disabled={receiving} onClick={() => setReceivePlanModal(null)}>
                 取消
               </Button>
-              <Button onClick={() => void handleReceivePlan()}>确认签收上架</Button>
+              <Button disabled={receiving || !canReceive} onClick={() => void handleReceivePlan()}>确认签收上架</Button>
           </>}
           title={`目的仓分批签收 · ${receivePlanModal.plan_no}`}
-          onClose={() => setReceivePlanModal(null)}
+          onClose={() => { if (!receiving) setReceivePlanModal(null); }}
           maxWidth="max-w-md"
         >
           <div className="space-y-3 text-xs">
+            <label>签收商品<select aria-label="签收商品" className={erpSelectClass} disabled={receiving}
+              value={planRecForm.sku_id} onChange={e => selectReceiptLine(receivePlanModal.items.find((i:any)=>i.sku_id===e.target.value))}>
+              {receivePlanModal.items.map((i:any)=><option key={i.sku_id} value={i.sku_id}>{i.sku_code} · 待收 {i.shipped_qty-i.received_qty} 件</option>)}
+            </select></label>
             <label className="block space-y-1">
-              <span className="font-medium text-slate-700">本次上架数量 *</span>
+              <span className="font-medium text-slate-700">本次上架数量 *（最多 {inTransit} 件）</span>
               <input
                 type="number"
                 min="1"
@@ -1421,14 +1307,8 @@ export function InventoryWorkspace({
                 className={erpInputClass}
               />
             </label>
-            <label className="block space-y-1">
-              <span className="font-medium text-slate-700">签收幂等键 request_key *</span>
-              <input
-                value={planRecForm.request_key}
-                onChange={(e) => setPlanRecForm({ ...planRecForm, request_key: e.target.value })}
-                className={`${erpInputClass} font-mono`}
-              />
-            </label>
+            {!canReceive && <p role="alert">请填写不超过待收数量的正整数。</p>}
+            {receiveError && <p role="alert" className="text-rose-700">{receiveError}</p>}
             </div>
         </AccessibleModal>
       )}

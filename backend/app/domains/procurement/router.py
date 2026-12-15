@@ -182,7 +182,7 @@ def update_supplier(supplier_id: str, payload: SupplierUpdate, db: Session = Dep
 def procurement_meta(db: Session = Depends(get_db), user: UserContext = Depends(get_current_user)):
     return dict(demo=True,
         skus=[_meta_sku(s, user.can_view_cost) for s in db.scalars(select(SKU).where(SKU.status == "active")).all()],
-        suppliers=[_columns(s) for s in db.scalars(select(Supplier)).all()],
+        suppliers=[_columns(s) for s in db.scalars(select(Supplier).where(Supplier.status == "active")).all()],
         warehouses=[_columns(w) for w in db.scalars(select(Warehouse)).all() if user.can_access_warehouse(w.id)])
 
 

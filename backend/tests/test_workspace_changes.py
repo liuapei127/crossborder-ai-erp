@@ -7,7 +7,7 @@ from sqlalchemy import select
 from app.core.database import SessionLocal
 from app.main import app
 from app.models.entities import AuditLog, InventoryBalance, Shipment
-from app.seed import reset_and_seed, upgrade_demo
+from app.seed import upgrade_demo
 
 client = TestClient(app)
 COMP = "/api/catalog/skus/sku-a100/competitors"
@@ -20,9 +20,7 @@ goal = dict(request_key="target", version=10, amount="208000.30", reason="复核
 node = dict(request_key="track", sequence=1, stage="查验延误", detail="目的港", eta="2026-12-26")
 
 
-@pytest.fixture(autouse=True)
-def fresh():
-    reset_and_seed()
+pytestmark = pytest.mark.usefixtures("fresh_demo_db")
 
 
 def api(path, data=None, user="admin", status=200):
@@ -100,6 +98,8 @@ def test_tracking_eta_stock_and_history():
         db.get(Shipment, "shp-fba-400").status = "delivered"
         db.commit()
     api(TRACK, dict(node, sequence=3, request_key="closed"), status=409)
+    us_track = "/api/inventory/shipments/shp-fba-100/tracking"
+    assert api(us_track, dict(node, sequence=1, request_key="buyer-trk"), user="buyer")["owner"] == "物流专员"
 
 
 def test_bill_duplicate_currency_and_separation():
@@ -114,3 +114,13 @@ def test_bill_duplicate_currency_and_separation():
     api(path, dict(data, bill_no="TEST-002"), status=409)
     api(path, dict(data, request_key="another"), status=409)
     assert len(api(path)["items"]) == 3
+
+
+def test_tracking_capability_matches_authorized_inbound_shipments():
+    def rows(user):
+        return api("/api/inventory/logistics-overview", user=user)["shipments"]
+    assert any(r["can_edit_tracking"] for r in rows("buyer"))
+    for actor in ("admin", "buyer"):
+        for row in rows(actor):
+            assert row["can_edit_tracking"] == (
+                row["shipment_type"] == "fba_inbound" and row["status"] in ("shipped", "delayed"))

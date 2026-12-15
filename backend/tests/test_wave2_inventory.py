@@ -9,9 +9,10 @@ from app.ai.agents.inventory import tools
 from app.core.database import SessionLocal
 from app.main import app
 from app.models.entities import (
-    AuditLog, FinancialTransaction, HandoffTodo, InventoryTransaction, ReturnOrder, SalesOrder, Shipment,
+    AuditLog, FbaShipmentPlan, FinancialTransaction, HandoffTodo, InventoryTransaction, ReturnOrder,
+    SalesOrder, Shipment, StocktakeSnapshot,
 )
-from app.seed import FBA_UK, FBA_US, SZ, US, reset_and_seed
+from app.seed import FBA_UK, FBA_US, SZ, UK, US
 
 client = TestClient(app)
 WH = "wh_wang"
@@ -22,8 +23,7 @@ LOCAL = {"sku_id": SKU, "warehouse_id": SZ}
 
 
 @pytest.fixture(autouse=True)
-def demo(monkeypatch):
-    reset_and_seed()
+def demo(monkeypatch, fresh_demo_db):
     monkeypatch.setattr(tools, "invoke_qwen_text",
                         lambda *args, **kwargs: (kwargs["fallback_text"], "deterministic-fallback"))
 
@@ -211,6 +211,77 @@ def make_plan(*skus, source=SZ, user=WH):
     return "fba-plans/" + api("fba-plans", data, user)["id"]
 
 
+@pytest.mark.parametrize("store, warehouse", [(UK, FBA_US), (US, FBA_UK)])
+def test_fba_site_mismatch_rejected_before_creating_plan(store, warehouse):
+    data = dict(from_warehouse_id=SZ, to_warehouse_id=warehouse, store_id=store,
+                items=[dict(sku_id=SKU, planned_qty=1)])
+    before = api("fba-plans", user="admin")["items"]
+    api("fba-plans", data, "buyer_li", 400)
+    assert api("fba-plans", user="admin")["items"] == before
+
+
+def test_legacy_fba_site_mismatch_blocks_submission_lock_and_shipping_but_not_cancellation():
+    path = make_plan(SKU)
+    plan_id = path.split("/")[-1]
+
+    def change_site(store):
+        with SessionLocal() as db:
+            db.get(FbaShipmentPlan, plan_id).store_id = store
+            db.commit()
+
+    change_site(UK)
+    api(path + "/submit", {}, status=400)
+    api(path + "/packing", dict(box_no="B-01", weight_kg=1, length_cm=10, width_cm=10, height_cm=10), status=400)
+    api(path + "/approve-lock", {}, status=400)
+    assert balance()["reserved"] == 0
+    change_site(US)
+    assert api(path + "/approve-lock", {})["status"] == "approved"
+    change_site(UK)
+    before = balance()
+    api(path + "/ship", {}, status=400)
+    assert balance() == before
+    with SessionLocal() as db:
+        plan = db.get(FbaShipmentPlan, plan_id)
+        assert plan.status == "approved" and not plan.shipment_no
+    api(path + "/cancel", {})
+    assert balance()["reserved"] == 0
+
+
+def test_fba_site_mismatch_rejects_new_receipt_and_preserves_prior_replay():
+    ship_plan()
+    path = PLAN + "/receive"
+    first = dict(sku_id=SKU, receive_qty=1, request_key="receive-before")
+    assert api(path, first, "admin")["item_received_qty"] == 1
+    with SessionLocal() as db:
+        db.get(FbaShipmentPlan, "plan-sz-1211").store_id = UK
+        db.commit()
+    before = balance(FBA_US)
+    assert api(path, first, "admin")["idempotent_replay"]
+    api(path, {**first, "request_key": "receive-after"}, "admin", 400)
+    assert balance(FBA_US) == before
+    with SessionLocal() as db:
+        plan = db.get(FbaShipmentPlan, "plan-sz-1211")
+        assert plan.status == "partially_received" and plan.items[0].received_qty == 1
+        assert not db.scalar(select(InventoryTransaction).where(InventoryTransaction.request_key == "receive-after"))
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_cancel_fba_plan_closes_pending_todos(rejected):
+    path = make_plan(SKU)
+    plan = api(path + "/submit", {})
+    if rejected:
+        api(path + "/reject", {"reason": "仓容不足"}, "boss")
+    tasks = select(HandoffTodo).where(HandoffTodo.ref_type == "fba_plan", HandoffTodo.ref_id == plan["plan_no"])
+    with SessionLocal() as db:
+        assert db.scalar(tasks.where(HandoffTodo.status == "open")).todo_type == (
+            "rejected" if rejected else "approval")
+    assert api(path + "/cancel", {})["status"] == "cancelled"
+    api(path + "/cancel", {}, status=400)
+    with SessionLocal() as db:
+        assert all(t.status == "done" and t.is_read and t.resolved_at for t in db.scalars(tasks))
+    assert balance()["reserved"] == 0
+
+
 def test_fba_draft_rollback_and_cancel():
     invalid = make_plan(SKU, "sku-a200")
     assert balance()["reserved"] == 0
@@ -247,6 +318,30 @@ def test_multi_sku_shipments_and_missing_eta():
         assert statuses == ["delivered", "delivered"]
 
 
+def test_partial_count_stays_draft_until_last_line_and_legacy_snapshots_cannot_post():
+    snap = api("stocktakes", {"warehouse_id": FBA_US}, "admin")
+    path = "stocktakes/" + snap["id"]
+    counts = [{"sku_id": i["sku_id"], "counted_on_hand": i["book_on_hand"]} for i in snap["items"]]
+    assert len(counts) > 1
+    counts[0]["counted_on_hand"] += 1
+    partial = api(path + "/count", {"items": counts[:1]}, "admin")
+    assert partial["status"] == "draft"
+    assert sum(i["counted_on_hand"] is None for i in partial["items"]) == len(counts) - 1
+    api(path + "/post", {}, "admin", 400)
+    with SessionLocal() as db:
+        db.get(StocktakeSnapshot, snap["id"]).status = "counted"  # Old incomplete snapshot
+        db.commit()
+    api(path + "/post", {}, "admin", 400)
+    with SessionLocal() as db:
+        assert not db.scalar(select(InventoryTransaction).where(InventoryTransaction.ref_id == snap["stocktake_no"]))
+    completed = api(path + "/count", {"items": counts[1:]}, "admin")
+    assert completed["status"] == "counted"
+    posted = api(path + "/post", {}, "admin")
+    assert posted["status"] == "posted"
+    assert sum(bool(i["adjustment_txn_no"]) for i in posted["items"]) == 1
+    api(path + "/post", {}, "admin", 400)
+
+
 def test_stocktake_applies_delta_while_warehouse_keeps_operating():
     snap = api("stocktakes", {"warehouse_id": SZ})
     assert snap["items"][0]["book_on_hand"] == 10
@@ -274,7 +369,9 @@ def test_stocktake_access_and_non_sellable_protection():
     assert not api("stocktakes")["items"]
     for wh, expected in ((foreign, 403), (api("stocktakes", {"warehouse_id": SZ}), 200)):
         path = "stocktakes/" + wh["id"]
-        api(path + "/count", {"items": [{"sku_id": SKU, "counted_on_hand": 0}]}, status=expected)
+        result = api(path + "/count", {"items": [{"sku_id": SKU, "counted_on_hand": 0}]}, status=expected)
+        if expected == 200:
+            assert result["status"] == "counted" and result["items"][0]["counted_on_hand"] == 0
         api(path + "/post", {}, status=403 if expected == 403 else 400)
     assert balance()["on_hand"] == 10
 
@@ -344,3 +441,20 @@ def test_no_sales_no_invented_cover_or_gap():
     eta = api("ai/scenarios/logistics_eta_risk", {"warehouse_id": FBA_US}, "admin")
     assert eta["evidence"][0]["value"] is None
     assert "覆盖天数未知" in eta["findings"][0]["detail"]
+
+
+def test_fba_shortage_is_visible_before_lock_and_overseas_route_is_distinct():
+    body = dict(from_warehouse_id=SZ, to_warehouse_id=FBA_US, store_id=US,
+                items=[dict(sku_id=SKU, planned_qty=999)])
+    before = balance()
+    result = api("fba-plans", body)
+    assert result["route_type"] == "domestic" and result["items"][0]["shortage_qty"] == 999 - before["available"]
+    path = "fba-plans/" + result["id"]
+    api(path + "/approve-lock", {}, status=400)
+    assert balance() == before
+    overseas = dict(body, from_warehouse_id=FBA_US, to_warehouse_id=FBA_UK, store_id=UK)
+    api("fba-plans", overseas, status=403)
+    plan = api("fba-plans", overseas, "admin")
+    assert plan["route_type"] == "overseas" and plan["items"][0]["shortage_qty"] > 0
+    listed = next(r for r in api("fba-plans", user="admin")["items"] if r["id"] == plan["id"])
+    assert listed["route_type"] == "overseas" and listed["items"] == plan["items"]

@@ -7,8 +7,9 @@ from sqlalchemy.orm import Session, selectinload
 from app.core.changes import business_time
 from app.core.security import UserContext
 from app.models.entities import (
-    SKU, FbaShipmentPlan, FbaShipmentPlanItem, InventoryBalance, InventoryTransaction, PurchaseOrder,
-    ReturnOrder, SalesOrder, SalesOrderItem, Shipment, StocktakeSnapshot, TrackingNode, User, Warehouse,
+    SKU, FbaPackingBox, FbaShipmentPlan, FbaShipmentPlanItem, InventoryBalance, InventoryTransaction,
+    PurchaseOrder, ReturnOrder, SalesOrder, SalesOrderItem, Shipment, StocktakeSnapshot, TrackingNode, User,
+    Warehouse,
 )
 
 DEFAULT_WAREHOUSE = "wh-sz-cn"
@@ -152,14 +153,28 @@ def pending_returns(db, user, sku_code=None, warehouse_id=None):
             and user.can_access_store(ret.store_id)]
 
 
-def plan_row(plan, codes):
+def planning_availability(db, plans, user=None):
+    sources = {p.from_warehouse_id for p in plans if p.status in ("draft", "submitted", "rejected")
+               and (user is None or user.can_access_warehouse(p.from_warehouse_id))}
+    available = {key: {} for key in sources}
+    if sources:
+        for row in db.scalars(select(InventoryBalance).where(InventoryBalance.warehouse_id.in_(sources))):
+            available[row.warehouse_id][row.sku_id] = row.available
+    return available
+
+
+def plan_row(plan, codes, boxes=None, available=None):
+    stock = (available or {}).get(plan.from_warehouse_id) if plan.status in ("draft", "submitted", "rejected") else None
     return {
         "id": plan.id, "plan_no": plan.plan_no, "status": plan.status, "shipment_no": plan.shipment_no,
+        "route_type": "domestic" if plan.from_warehouse_id == DEFAULT_WAREHOUSE else "overseas",
         "from_warehouse_id": plan.from_warehouse_id, "to_warehouse_id": plan.to_warehouse_id,
         "store_id": plan.store_id, "carrier": plan.carrier, "channel_code": plan.channel_code,
         "planned_eta": plan.planned_eta, "created_by": plan.created_by, "approved_by": plan.approved_by,
-        "created_at": plan.created_at, "note": plan.note,
+        "reject_reason": plan.reject_reason, "created_at": plan.created_at, "note": plan.note,
+        "packing_boxes": boxes or [],
         "items": [{"id": i.id, "sku_id": i.sku_id, "sku_code": codes[i.sku_id],
+                   "shortage_qty": max(0, i.planned_qty - stock.get(i.sku_id, 0)) if stock is not None else None,
                    "planned_qty": i.planned_qty, "shipped_qty": i.shipped_qty,
                    "received_qty": i.received_qty} for i in plan.items],
     }
@@ -169,9 +184,20 @@ def plans(db, user, pending=False):
     codes = sku_codes(db)
     stmt = select(FbaShipmentPlan).options(selectinload(FbaShipmentPlan.items))
     if pending:
-        stmt = stmt.where(FbaShipmentPlan.status.in_(("draft", "approved")))
-    return [plan_row(p, codes) for p in db.scalars(stmt.order_by(FbaShipmentPlan.created_at.desc()))
+        stmt = stmt.where(FbaShipmentPlan.status.in_(("draft", "submitted", "approved")))
+    rows = [p for p in db.scalars(stmt.order_by(FbaShipmentPlan.created_at.desc()))
             if user.can_access_warehouse(p.from_warehouse_id) or user.can_access_warehouse(p.to_warehouse_id)]
+    boxes_by_plan: dict[str, list[dict]] = {}
+    if rows:
+        for b in db.scalars(select(FbaPackingBox).where(FbaPackingBox.plan_id.in_([p.id for p in rows]))):
+            boxes_by_plan.setdefault(b.plan_id, []).append({
+                "id": b.id, "box_no": b.box_no, "carton_count": b.carton_count,
+                "weight_kg": float(b.weight_kg), "length_cm": float(b.length_cm),
+                "width_cm": float(b.width_cm), "height_cm": float(b.height_cm),
+                "fnsku_labeled": b.fnsku_labeled, "note": b.note,
+            })
+    available = planning_availability(db, rows, user)
+    return [plan_row(p, codes, boxes_by_plan.get(p.id, []), available) for p in rows]
 
 
 def stocktake_row(snap: StocktakeSnapshot, codes):
@@ -186,6 +212,13 @@ def stocktake_row(snap: StocktakeSnapshot, codes):
     }
 
 
+TRACKING_ROLES = ("admin", "warehouse", "buyer", "logistics")
+
+
+def tracking_open(shipment):
+    return shipment.shipment_type == "fba_inbound" and shipment.status in ("shipped", "delayed")
+
+
 def shipments(db, user, sku_code=None, warehouse_id=None):
     stmt = (select(Shipment, SKU.sku_code, Warehouse).join(SKU, Shipment.sku_id == SKU.id)
             .join(Warehouse, Shipment.warehouse_id == Warehouse.id).order_by(Shipment.created_at.desc()))
@@ -197,6 +230,8 @@ def shipments(db, user, sku_code=None, warehouse_id=None):
     stmt = stmt.outerjoin(FbaShipmentPlanItem, Shipment.request_key == "fba-shipment:" + FbaShipmentPlanItem.id)
     stmt = stmt.add_columns(FbaShipmentPlanItem.received_qty)
     return [{
+        "can_edit_tracking": (user.can_access_module("logistics") and user.role in TRACKING_ROLES
+                              and tracking_open(s)),
         "received_qty": s.qty if s.status == "delivered" else (received or 0),
         "id": s.id, "shipment_no": s.shipment_no, "shipment_type": s.shipment_type,
         "order_id": s.order_id, "warehouse_id": wh.id, "warehouse_code": wh.code,
@@ -219,7 +254,7 @@ def eta_chart(shipment_rows, inventory):
             continue
         balance = by_pair.get((s["sku_id"], s["warehouse_id"]), {})
         cover, eta = balance.get("cover_days"), s["days_until_eta"]
-        gap = max(0, round(eta - cover, 1)) if eta is not None and cover is not None else None
+        gap = max(0, round(eta - float(cover), 1)) if eta is not None and cover is not None else None
         chart.append({**s, "eta_days": eta, "cover_days": cover, "stockout_gap_days": gap,
                       "inbound": balance.get("inbound"), "available": balance.get("available")})
     return chart

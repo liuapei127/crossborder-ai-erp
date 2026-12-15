@@ -99,7 +99,7 @@ def post_inbound(
         balance.inspection_hold += qty
     elif qc_status == "damaged":
         balance.damaged += qty
-    if balance.inbound >= qty:
+    if ref_type not in ("purchase_order", "return_order") and balance.inbound >= qty:
         balance.inbound -= qty
     balance.updated_at = datetime.now(timezone.utc)
 

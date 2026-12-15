@@ -1,6 +1,7 @@
+import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { FreightDialog, ShipmentPlanDialog } from "./LogisticsDialogs";
 import { Tracking } from "./Tracking";
-import { Head, actor, Metrics, Bars } from "@/components/ui/Workspace";
+import { DataState, Overview, Head, actor, Metrics, Bars } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useState } from "react";
 import { CheckCircle2, Lock, RefreshCw, Send, Truck } from "lucide-react";
 import {
@@ -40,7 +41,8 @@ export function LogisticsWorkspace({
   const [bills, setBills] = useState<any[]>([]);
   const [aiResult, setAiResult] = useState<AIScenarioResponse | null>(null);
   const [loadingAi, setLoadingAi] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -55,6 +57,7 @@ export function LogisticsWorkspace({
       const [ovRes, billRes] = await Promise.all(tasks);
       setOverview(ovRes);
       setBills(billRes?.items || []);
+      setReady(true);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -137,8 +140,10 @@ export function LogisticsWorkspace({
   const carriers=Array.from(new Set(shipments.map(s=>s.carrier).filter(Boolean)));
   const tabs=[{key:"overview",label:"头程与履约总览"},{key:"plans",label:"发货计划与路线"},{key:"tracking",label:"轨迹跟踪与异常"},
     ...(canViewMoney?[{key:"rates",label:"运费试算与渠道"},{key:"carriers",label:"承运商与时效"},{key:"bills",label:"物流费用与对账"}]:[])];
+  if (!ready) return <DataState title="物流履约" loading={loading} error={err} retry={loadAll}/>;
   return (
     <div className="v214 logistics">
+      {loading && <div className="workspace-refresh" role="status">正在更新物流履约…</div>}
       <Head title="物流履约" sub={(canViewMoney?"四段单据分列、渠道试算、发货计划、轨迹异常、承运商画像与物流费用对账":"发货计划、轨迹异常与待收退货包裹")+" · 演示数据 · "+actor(profile)}
         info={<>
               <p>1. 调拨计划、头程货件、尾程发货与退货包裹四段单据严格分列追溯。</p>
@@ -190,13 +195,15 @@ export function LogisticsWorkspace({
 
 
       {tab==="overview" && <>
-        <Bars title="头程货件履约与断货空窗" sub="天 · 按在途货件的预计抵达日与现有库存计算" labels={["预计抵达天数","断货空窗"]} alert="存在空窗" red
-          rows={chart.map(d=>({name:d.sku_code?.replace("SKU-","")||d.shipment_no,v:[d.eta_days,d.stockout_gap_days],hint:d.shipment_no+" · "+(d.eta_days==null?"ETA 待确认":"预计 "+d.eta_days+" 天到达 · 空窗 "+(d.stockout_gap_days??"待确认")+" 天")}))}/>
+        <Overview title="头程履约与断货空窗对比">
+          <Bars title="头程货件履约与断货空窗" sub="天 · 按在途货件的预计抵达日与现有库存计算" labels={["预计抵达天数","断货空窗"]} alert="存在空窗" red
+            rows={chart.map(d=>({name:d.sku_code?.replace("SKU-","")||d.shipment_no,v:[d.eta_days,d.stockout_gap_days],hint:d.shipment_no+" · "+(d.eta_days==null?"ETA 待确认":"预计 "+d.eta_days+" 天到达 · 空窗 "+(d.stockout_gap_days??"待确认")+" 天")}))}/>
+        </Overview>
         <div className="v-filters">
           <select aria-label="选择单据" value={tab} onChange={e=>setTab(e.target.value)}><option value="overview">全部四段单据</option><option value="plans">发货计划 / 退货包裹</option><option value="tracking">运输货件</option></select>
           <select aria-label="承运商" value={carrier} onChange={e=>setCarrier(e.target.value)}><option value="">全部承运商</option>{carriers.map(c=><option key={c}>{c}</option>)}</select>
           <select aria-label="选择物流 SKU" value={sku} onChange={e=>setSku(e.target.value)}><option value="">全部 SKU</option>{Array.from(new Set(shipments.map(x=>x.sku_code))).map(c=><option key={c}>{c}</option>)}</select>
-          <input placeholder="搜索单号 / SKU / 承运商" value={query} onChange={e=>setQuery(e.target.value)}/>
+          <input aria-label="搜索单号、SKU 或承运商" placeholder="搜索单号 / SKU / 承运商" value={query} onChange={e=>setQuery(e.target.value)}/>
           <button onClick={()=>{setSku("");setCarrier("");setQuery("")}}>清空筛选</button>
         </div>
         {worst?.stockout_gap_days>0&&<Card className="flex flex-wrap items-center justify-between gap-2">
@@ -210,18 +217,18 @@ export function LogisticsWorkspace({
         <div className="d-chips">{rateCodes.map(c=><button key={c} aria-pressed={(rateSku||rateCodes[0])===c} onClick={()=>pickRateSku(c)}>{c}</button>)}</div>
         <div className="v-filters"><label>试算件数 <input type="number" value={units} min="1" onChange={e=>setUnits(Math.max(1,Math.floor(Number(e.target.value))))}/></label></div>
         <div className="d-grid mt-4">{rateRows.map(b=><div key={b.id}>历史报价 · {b.channel_code}<strong>{fmtMoney(b.quote_amount,b.currency)}</strong><small>{b.carrier} · {b.qty} 件</small></div>)}</div>
-        <table><thead><tr><th>承运商</th><th>渠道</th><th>试算件数</th><th>试算运费</th></tr></thead><tbody>{rateRows.map(b=><tr key={b.id}><td>{b.carrier}</td><td>{b.channel_code}</td><td>{units}</td><td>{b.qty>0?fmtMoney(b.quote_amount*units/b.qty,b.currency):"待核对"}</td></tr>)}</tbody></table>
+        <ResponsiveTable><thead><tr><th>承运商</th><th>渠道</th><th>试算件数</th><th>试算运费</th></tr></thead><tbody>{rateRows.map(b=><tr key={b.id}><td>{b.carrier}</td><td>{b.channel_code}</td><td>{units}</td><td>{b.qty>0?fmtMoney(b.quote_amount*units/b.qty,b.currency):"待核对"}</td></tr>)}</tbody></ResponsiveTable>
         {!bills.length&&"暂无历史报价"}
       </Card>}
       {tab==="carriers"&&canViewMoney&&<Card><div className="d-head"><div><h3>承运商履约画像（演示）</h3><p>按授权货件统计承运商样本、延误与 ETA 待确认票数。</p></div></div>
-        <table><thead><tr><th>承运商 / 样本口径</th><th>货件数</th><th>延误</th><th>ETA 待确认</th><th>操作</th></tr></thead><tbody>
+        <ResponsiveTable><thead><tr><th>承运商 / 样本口径</th><th>货件数</th><th>延误</th><th>ETA 待确认</th><th>操作</th></tr></thead><tbody>
         {carriers.map(c=>{
           const list=shipments.filter(x=>x.carrier===c);
           return <tr key={c}><td><b>{c}</b></td><td>{list.length} 票</td><td>{list.filter(x=>x.delay_days>0).length} 票</td><td>{list.filter(x=>x.eta_pending).length} 票</td><td><button className="v-link" onClick={()=>{setSku("");setQuery("");setCarrier(c);setTab("overview")}}>下钻关联货件</button></td></tr>
-        })}</tbody></table>{!carriers.length&&"暂无承运记录"}</Card>}
-      {canDraft&&planOpen&&<ShipmentPlanDialog close={()=>showPlan(false)} saved={no=>{showPlan(false);setNotice("已保存发货计划草稿 "+no);void loadAll()}}/>}
+        })}</tbody></ResponsiveTable>{!carriers.length&&"暂无承运记录"}</Card>}
+      {canDraft&&planOpen&&<ShipmentPlanDialog profile={profile} close={()=>showPlan(false)} saved={no=>{showPlan(false);setNotice("已保存发货计划草稿 "+no);void loadAll()}}/>}
       {tab==="tracking" && <Tracking shipments={shipments} selected={shipmentId} pick={pickShipment}
-        risks={etaChart} admin={profile?.role==="admin"} canBill={canConfirmFreight}
+        risks={etaChart} canBill={canConfirmFreight}
         bills={setBillTarget} saved={async () => {
           setAiResult(null);
           await loadAll();
@@ -261,8 +268,8 @@ export function LogisticsWorkspace({
                       <Badge tone={p.status === "approved" ? "indigo" : "amber"}>{p.status}</Badge>
                     </div>
                     <div className="mt-1 text-[#64748B] tabular-nums">
-                      {p.from_warehouse_id} → {p.to_warehouse_id} ·{" "}
-                      {p.items.map((i: any) => `${i.sku_code} × ${i.planned_qty} 件`).join(", ")}
+                      {p.route_type === "overseas" ? "海外仓调拨" : "国内头程"} · {p.from_warehouse_id} → {p.to_warehouse_id} ·{" "}
+                      {p.items.map((i: any) => `${i.sku_code} × ${i.planned_qty} 件${i.shortage_qty > 0 ? "（缺 "+i.shortage_qty+" 件）" : ""}`).join(", ")}
                     </div>
                   </div>
                   {canStock && (
@@ -325,7 +332,7 @@ export function LogisticsWorkspace({
             <Badge tone="amber">美线 USD / 英线 GBP 分币种核算</Badge>
           </CardHeader>
           <CardContent className="overflow-x-auto p-0">
-            <table className="w-full min-w-[820px] text-left text-xs">
+            <ResponsiveTable className="w-full min-w-[820px] text-left text-xs">
               <thead className="bg-slate-50 text-[#64748B]">
                 <tr>
                   <th className="px-4 py-2.5">账单号 / 关联头程单</th>
@@ -377,7 +384,7 @@ export function LogisticsWorkspace({
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ResponsiveTable>
           </CardContent>
         </Card>
       )}
@@ -392,7 +399,7 @@ export function LogisticsWorkspace({
           <span className="text-xs text-[#64748B]">含期初 FBA 头程与调拨发出的货件</span>
         </CardHeader>
         <CardContent className="overflow-x-auto p-0">
-          <table className="w-full min-w-[780px] text-left text-xs">
+          <ResponsiveTable className="w-full min-w-[780px] text-left text-xs">
             <thead className="bg-slate-50 text-[#64748B]">
               <tr>
                 <th className="px-4 py-2.5">货件号 / 类型</th>
@@ -429,7 +436,7 @@ export function LogisticsWorkspace({
                 </tr>
               ))}
             </tbody>
-          </table>
+          </ResponsiveTable>
         </CardContent>
       </Card>}
     </div>

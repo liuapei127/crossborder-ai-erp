@@ -1,3 +1,4 @@
+import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { useState } from "react";
 import { AccessibleModal, Badge, Button, Card } from "@/components/ui/primitives";
 import { useRecord } from "@/lib/useRecord";
@@ -8,7 +9,7 @@ type EventRow = {
 };
 type Shipment = {
   id: string; shipment_type: string; shipment_no: string; sku_code: string; warehouse_code: string;
-  qty: number; received_qty: number; carrier: string; tracking_no: string; nodes?: EventRow[];
+  can_edit_tracking: boolean; qty: number; received_qty: number; carrier: string; tracking_no: string; nodes?: EventRow[];
   estimated_eta: string | null; planned_eta: string | null; delay_days: number | null; status: string;
 };
 type Risk = { id: string; cover_days: number | null; stockout_gap_days: number | null; available: number | null };
@@ -73,9 +74,9 @@ function status(s: Shipment) {
   return <Badge tone="indigo">{s.estimated_eta?"运输中":"待确认"}</Badge>;
 }
 
-export function Tracking({shipments, selected, pick, risks, admin, saved, bills, canBill}: {
+export function Tracking({shipments, selected, pick, risks, saved, bills, canBill}: {
   shipments: Shipment[]; selected: string; pick: (id:string)=>void; risks: Risk[];
-  admin: boolean; saved: ()=>void; bills: (id:string)=>void; canBill: boolean;
+  saved: ()=>void; bills: (id:string)=>void; canBill: boolean;
 }) {
   const [inbound, switchType] = useState(true);
   const [dialog, open] = useState<"add"|"flag"|null>(null);
@@ -86,7 +87,7 @@ export function Tracking({shipments, selected, pick, risks, admin, saved, bills,
   const risk = risks.find(r=>r.id===target?.id);
   const nodes = target?.nodes || [];
   const latest = nodes[0];
-  const canEdit = admin && inbound && ["shipped","delayed"].includes(target?.status);
+  const canEdit = target?.can_edit_tracking === true;
   return <>
     <div className="d-note mb-4">头程补仓 ETA 与销售客户尾程妥投 ETA 严格分开计算与展示。无承运节点时标注“暂无承运节点”，绝不虚构轨迹或预计到达时间。</div>
     <div className="d-chips track-tabs">
@@ -96,14 +97,14 @@ export function Tracking({shipments, selected, pick, risks, admin, saved, bills,
     <div className="grid items-start gap-3.5 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">
       <Card><div className="d-head"><div><h3>{inbound ? "跨境头程货件列表" : "销售客户尾程包裹"}（点击切换）</h3>
         <p>{inbound ? "实时汇总期初头程与调拨发运货件" : "按发货记录核对妥投进度"}</p></div></div>
-        <div className="overflow-auto"><table className="track-list"><thead>
+        <div className="overflow-auto"><ResponsiveTable className="track-list"><thead>
           <tr><th>货件单号</th><th>SKU</th><th>实收/已发</th><th>{inbound?"头程":"妥投"} ETA / 节点</th><th>状态</th></tr></thead>
           <tbody>{list.map(s=><tr key={s.id} className={s===target?"bg-indigo-50":""}>
             <td><button className="v-link" onClick={()=>pick(s.id)}>{s.shipment_no}</button><small>{s.carrier}</small></td>
             <td><b>{s.sku_code.replace("SKU-","")}</b><small>{s.warehouse_code}</small></td>
             <td>{s.received_qty}/{s.qty}<small>在途 {s.qty-s.received_qty}</small></td>
             <td>{s.estimated_eta || "ETA 待确认"}<small>{s.nodes?.[0]?.stage || "暂无承运节点"}</small></td>
-            <td>{status(s)}</td></tr>)}</tbody></table></div>
+            <td>{status(s)}</td></tr>)}</tbody></ResponsiveTable></div>
         {!list.length && <p>暂无该类货件</p>}
       </Card>
       {target && <Card>

@@ -152,7 +152,7 @@ class SearchScores(dict[int, float]):
         self.fallback_rows: set[int] = set()
 
 
-_manual_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='rag-manual')
+_collection_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix='rag-collection')
 
 
 class MilvusIndex:
@@ -218,13 +218,23 @@ class MilvusIndex:
                     self._manual_ready = False
                 return None
 
-        # Overlap the manual RPC with the managed group; only the caller merges scores.
-        manual = None
-        if len(grouped) > 1 and self.name in grouped:
-            manual = _manual_pool.submit(copy_context().run, fetch, self.name, self.rows)
+        # Overlap every authorized collection (manual and each active upload);
+        # only the caller thread merges scores and fallback rows.
+        if len(grouped) == 1:
+            name, allowed = next(iter(grouped.items()))
+            result = fetch(name, allowed)
+            if result is None:
+                scores.fallback_rows.update(allowed.values())
+                return None
+            scores.update(result)
+            return scores
+        pending = [
+            (name, allowed, _collection_pool.submit(copy_context().run, fetch, name, allowed))
+            for name, allowed in grouped.items()
+        ]
         succeeded = False
-        for name, allowed in reversed(grouped.items()):
-            result = manual.result() if manual and name == self.name else fetch(name, allowed)
+        for name, allowed, future in pending:
+            result = future.result()
             if result is None:
                 scores.fallback_rows.update(allowed.values())
             else:

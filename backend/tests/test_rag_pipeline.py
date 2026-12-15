@@ -42,6 +42,32 @@ def test_one_semantic_call_and_limit(monkeypatch):
     assert result['found'] and len(result['hits']) == 1
 
 
+def test_managed_chunks_cache_reuses_version_and_invalidates_on_change(tmp_path, monkeypatch):
+    monkeypatch.setattr(library, 'root', lambda: tmp_path)
+    key = 'kb_cache_test'
+    version = {'key': key, 'number': 1, 'index': 'local'}
+    doc = {'title': '缓存测试'}
+    path = tmp_path / f'{key}.json'
+    library.atomic_write(path, {'pieces': [{'heading': '标题', 'content': '星图编号 HT1。'}]})
+    calls = 0
+    original = library.to_chunks
+
+    def tracked(doc, version, pieces):
+        nonlocal calls
+        calls += 1
+        return original(doc, version, pieces)
+
+    monkeypatch.setattr(library, 'to_chunks', tracked)
+    first = library.load_chunks(doc, version)
+    second = library.load_chunks(doc, version)
+    assert calls == 1 and first == second and first is not second and first[0] is second[0]
+    library.atomic_write(path, {'pieces': [{'heading': '标题', 'content': '北斗编号 BD1。'}]})
+    stat = path.stat()
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    third = library.load_chunks(doc, version)
+    assert calls == 2 and 'HT1' not in third[0].content and 'BD1' in third[0].content
+
+
 @pytest.mark.skipif(os.getenv('RAG_DEMO_EVAL') != '1', reason='requires local demo API')
 def test_demo_section_benchmark():
     import httpx

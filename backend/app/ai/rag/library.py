@@ -1,7 +1,7 @@
 """Versioned document store for the single-host ERP. Only catalogued versions are readable."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from datetime import datetime, timezone
 import hashlib
 from io import BytesIO
@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+from threading import Lock
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -177,8 +178,31 @@ def read_version(version: dict) -> dict:
     return json.loads((root() / f"{version['key']}.json").read_text("utf-8"))
 
 
+_chunk_cache: OrderedDict[tuple, list[DocChunk]] = OrderedDict()
+_chunk_cache_lock = Lock()
+_CHUNK_CACHE_SIZE = 64
+
+
 def load_chunks(doc: dict, version: dict) -> list[DocChunk]:
-    return to_chunks(doc, version, read_version(version)["pieces"])
+    # Version files are immutable, but their directory, publication metadata and
+    # file stamp belong in the key. Permission checks still read the catalog every time.
+    path = root() / f"{version['key']}.json"
+    stat = path.stat()
+    key = (str(path), stat.st_mtime_ns, stat.st_size, version['key'], doc['title'],
+           version.get('index'), version.get('vector_collection'))
+    with _chunk_cache_lock:
+        cached = _chunk_cache.get(key)
+        if cached is not None:
+            _chunk_cache.move_to_end(key)
+            return list(cached)
+    source = json.loads(path.read_text("utf-8"))
+    chunks = to_chunks(doc, version, source["pieces"])
+    with _chunk_cache_lock:
+        _chunk_cache[key] = chunks
+        _chunk_cache.move_to_end(key)
+        while len(_chunk_cache) > _CHUNK_CACHE_SIZE:
+            _chunk_cache.popitem(last=False)
+    return list(chunks)
 
 
 def visible(doc: dict, user: UserContext) -> bool:

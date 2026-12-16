@@ -35,6 +35,7 @@ import {
 } from "@/components/ui/primitives";
 import { ReplenishmentDecision } from "./procurement/ReplenishmentDecision";
 import type { SupplierEvalQuery } from "./procurement/SupplierEvaluationPanel";
+import type { LogisticsRerunParams } from "../inventory/LogisticsRiskPanel";
 import { AIPanel } from "@/components/ai/AIPanel";
 
 interface RegistryResp {
@@ -125,6 +126,17 @@ export function AIWorkbenchPage({
   },[userVersion,profile?.can_view_cost]);
   const [skuParam, setSkuParam] = useState("SKU-A100");
   const [listingRows,setListingRows]=useState<ListingRow[]>([]);
+  const [productCode,setProductCode]=useState("");
+  const [productStore,setProductStore]=useState("");
+  const [productSkus,setProductSkus]=useState<string[]>([]);
+  useEffect(()=>{
+    let active=true;
+    setProductSkus([]);setProductStore("");setProductCode("");
+    if(profile?.allowed_modules.includes("catalog")) void apiFetch<{items:{sku_code:string;status:string}[]}>("/api/catalog/skus")
+      .then(r=>{if(active)setProductSkus(r.items.filter(s=>s.status!=="archived").map(s=>s.sku_code))})
+      .catch(()=>{if(active)setProductSkus([])});
+    return ()=>{active=false};
+  },[userVersion,profile?.user_id]);
   const [listingId,setListingId]=useState('');
   useEffect(()=>{
     let active=true;
@@ -254,8 +266,16 @@ export function AIWorkbenchPage({
     try {
       const payload: Record<string, unknown> = {};
       if(scenarioKey==="profit_attribution") Object.assign(payload,profitPayload(profitFilters));
-      if (scenarioKey !== "supplier_evaluation" && skuParam.trim()) payload.sku_code = skuParam.trim();
+      if(scenarioKey==="product_enrichment"){
+        if(!productSkus.includes(productCode))throw Error("请选择要核查的内部 SKU");
+        payload.sku_code=productCode;
+        if(productStore)payload.store_id=productStore;
+      }else if (scenarioKey !== "supplier_evaluation" && skuParam.trim()) payload.sku_code = skuParam.trim();
       if (scenarioKey === "supplier_evaluation" && extraOverrides) Object.assign(payload, extraOverrides);
+      if (scenarioKey === "logistics_eta_risk" && extraOverrides) {
+        delete payload.sku_code;
+        Object.assign(payload, extraOverrides);
+      }
       if(scenarioKey==='listing_optimization'){
         const row=candidates.length===1?candidates[0]:candidates.find(r=>r.id===listingId);
         if(!row)throw Error('请选择匹配的店铺及 MSKU');
@@ -506,6 +526,7 @@ export function AIWorkbenchPage({
     sales_anomaly: "比较两期销量，定位变化最大的 SKU，查证库存、广告和客诉等可能原因。",
     ad_diagnosis: "按活动核对广告效率、利润空间和库存风险。调整预算或否词请到广告中心审批。",
     return_insights: "归类多语言客诉，核对独立订单和质检记录，追溯可能涉及的采购批次。",
+    logistics_eta_risk: "巡检在途 FBA 货件异常、多票联合到货时间线、断货影响与应急补救方案。",
   };
   const taskDomains:Record<string,string>={catalog:"商品",procurement:"采购",sales_ads:"销售与广告",inventory:"库存与物流",finance_rma:"财务与售后",core:"经营管理"};
   if (!registry) return <DataState title="AI 工作台" loading={loading} error={err} retry={loadAll}/>;
@@ -820,6 +841,9 @@ export function AIWorkbenchPage({
               canApprove={canFinal}
               supplierBusy={runBusy}
               onRerunSupplier={(q: SupplierEvalQuery) => void executeScenario("supplier_evaluation", q as Record<string, unknown>)}
+              logisticsBusy={runBusy}
+              onRerunLogistics={(q: LogisticsRerunParams) => void executeScenario("logistics_eta_risk", q as Record<string, unknown>)}
+              onOpenShipment={(id) => go("logistics", "tracking", id)}
               onDraftExecuted={() => void loadAll()}
             /></div>
           )}
@@ -829,13 +853,13 @@ export function AIWorkbenchPage({
               <CardHeader className="flex flex-wrap items-center justify-between gap-2">
                 <div>智能助手 · {visibleAgents.length} 个<p className="text-xs">选择商品和任务，查看授权范围内的分析与建议。</p></div>
                 <div className="flex flex-wrap gap-2">
-                  <input style={{width:105}} list="sku-targets" aria-label="分析目标 SKU" value={skuParam} onChange={e=>{clearAnalysis();setSkuParam(e.target.value)}}/>
+                  <input style={{width:105}} list="sku-targets" aria-label="分析目标 SKU" value={skuParam} onChange={e=>{clearAnalysis();setSkuParam(e.target.value);setProductCode(e.target.value.trim());setProductStore("");setListingId("")}}/>
                   <datalist id="sku-targets">{["SKU-A100","SKU-A200","SKU-A300","SKU-A500",...(profile?.allowed_store_ids.some(v=>v==="*"||v==="store-amz-uk")?["SKU-A400"]:[])].map(k=><option value={k} key={k}/>)}</datalist>
-                  <select aria-label="任务域" value={owner} onChange={e=>setOwner(e.target.value)}><option value="">全部任务域</option>
+                  <select aria-label="任务域" value={owner} onChange={e=>{clearAnalysis();setOwner(e.target.value)}}><option value="">全部任务域</option>
                     {Array.from(new Set(visibleAgents.map(a=>a.owner))).map(k=><option key={k} value={k}>{taskDomains[k]||k}</option>)}</select>
-                  <select aria-label="适用岗位" value={scope} onChange={e=>setScope(e.target.value)}><option value="">全部适用岗位</option>
+                  <select aria-label="适用岗位" value={scope} onChange={e=>{clearAnalysis();setScope(e.target.value)}}><option value="">全部适用岗位</option>
                     {Array.from(new Set(roles)).map(k=><option key={k}>{k}</option>)}</select>
-                  <select aria-label="优先级" value={priority} onChange={e=>setPriority(e.target.value)}><option value="">优先级</option><option>P0</option><option>P1</option><option>P2</option></select>
+                  <select aria-label="优先级" value={priority} onChange={e=>{clearAnalysis();setPriority(e.target.value)}}><option value="">优先级</option><option>P0</option><option>P1</option><option>P2</option></select>
                 </div>
               </CardHeader>
               <CardContent className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -844,6 +868,16 @@ export function AIWorkbenchPage({
                   return <div key={a.scenario_key} id={"scenario-"+a.scenario_key} className={"flex min-h-[180px] flex-col gap-2 rounded-xl border border-[#dfe6f4] bg-white p-4 "+(deepLink?.refId===a.scenario_key?"ring-2 ring-indigo-500":"")}>
                     <div className="flex items-center gap-2"><Badge tone="indigo">{a.agent_id.slice(-2)}</Badge><b className="text-[14px]">{a.name}</b><Badge>{a.priority}</Badge></div>
                     <p className="grow text-slate-600">{descriptions[a.scenario_key] ?? a.description}</p>
+                    {a.scenario_key==="product_enrichment"&&<>
+                      <select className="min-w-0 w-full" aria-label="资料目标 SKU" value={productCode}
+                        onChange={e=>{clearAnalysis();setProductCode(e.target.value);setProductStore("");setSkuParam(e.target.value);setListingId("")}}>
+                        <option value="">请选择内部 SKU</option>{productSkus.map(code=><option key={code}>{code}</option>)}
+                      </select>
+                      <select className="min-w-0 w-full" aria-label="资料目标站点" value={productStore} onChange={e=>{clearAnalysis();setProductStore(e.target.value)}}>
+                        <option value="">全部授权站点</option>
+                        {Array.from(new Map(listingRows.filter(r=>r.sku_code===productCode).map(r=>[r.store_id,r.store_code])),([id,label])=><option key={id} value={id}>{label}</option>)}
+                      </select>
+                    </>}
                     {a.scenario_key==='listing_optimization'&&<select className="w-full min-w-0" aria-label="目标 Listing" value={candidates.length===1?candidates[0].id:listingId} onChange={e=>{clearAnalysis();setListingId(e.target.value)}}>
                       <option value="">选择店铺与 MSKU</option>{candidates.map(r=><option key={r.id} value={r.id}>{rowLabel(r)}</option>)}
                     </select>}
@@ -855,7 +889,7 @@ export function AIWorkbenchPage({
                     </details>}
                     <p className="text-xs text-slate-500">{roles[i]} · {taskDomains[a.owner] || a.owner}</p>
                     <div className="flex items-center justify-between gap-2">
-                      {profile?.allowed_modules.includes(routes[i])&&<button className="v-link" onClick={()=>go(routes[i],undefined,skuParam)}>{linkNames[i]} ↗</button>}
+                      {profile?.allowed_modules.includes(routes[i])&&<button className="v-link" onClick={()=>a.scenario_key==="product_enrichment"?go("catalog","product-review/"+productStore,productCode):go(routes[i],undefined,skuParam)}>{linkNames[i]} ↗</button>}
                       <Button variant="outline" disabled={runBusy} onClick={()=>void executeScenario(a.scenario_key)} aria-label={"运行" + a.name}>运行助手</Button>
                     </div>
                   </div>

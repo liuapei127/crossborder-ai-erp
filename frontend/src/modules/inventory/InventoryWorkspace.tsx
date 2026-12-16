@@ -35,6 +35,7 @@ import {
   erpSelectClass,
 } from "@/components/ui/primitives";
 import { AIPanel } from "@/components/ai/AIPanel";
+import { StockHealth, type StockResult } from './StockHealth';
 
 type InvTab = "balances" | "age" | "qc" | "transfers" | "stocktakes" | "txns" | "warehouses";
 
@@ -67,7 +68,10 @@ export function InventoryWorkspace({
   const [txns, setTxns] = useState<any[]>([]);
   const [warehouses, setWarehouses] = useState<any[]>([]);
 
-  const [aiResult, setAiResult] = useState<AIScenarioResponse | null>(null);
+  const [aiResult, setAiResult] = useState<(AIScenarioResponse & StockResult) | null>(null);
+  const [windowDays, setWindowDays] = useState(7);
+  const generation = useRef(0);
+  const [follow, setFollow] = useState<{sku_id: string; warehouse_id: string; sku_code: string} | null>(null);
   const [loadingAi, setLoadingAi] = useState(false);
   const [loading, setLoading] = useState(true);
   const [ready, setReady] = useState(false);
@@ -170,15 +174,31 @@ export function InventoryWorkspace({
     }
   }, [deepLink]);
 
+  useEffect(() => {
+    generation.current++;
+    setLoadingAi(false);
+    setAiResult(null);
+    setFollow(null);
+  }, [filters, windowDays, userVersion, balances]);
+
   async function runInvAgent() {
+    const version = ++generation.current;
+    setAiResult(null);
+    setFollow(null);
     setLoadingAi(true);
     setErr(null);
     try {
-      setAiResult(await runAIScenario("inventory_health"));
+      const warehouse = warehouses.find(w => w.code === filters[0]);
+      if (filters[0] && !warehouse) throw new Error('仓库已变化，请重选');
+      const response = await runAIScenario('inventory_health', {
+        warehouse_id: warehouse?.id, sku_code: filters[1] || undefined, sales_window_days: windowDays,
+        extra: {site: filters[2], risk: filters[3]},
+      });
+      if (version === generation.current) setAiResult(response);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      if (version === generation.current) setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoadingAi(false);
+      if (version === generation.current) setLoadingAi(false);
     }
   }
 
@@ -482,13 +502,27 @@ export function InventoryWorkspace({
               <p>3. 数据只含当前账号的授权仓库。低于安全线指 FBA 可售库存覆盖不足 7 天的商品。</p>
       </>}>
         {loading && <span role="status">正在更新库存…</span>}
+        <select aria-label="动销窗口" value={windowDays} onChange={e=>setWindowDays(Number(e.target.value))}>
+          {[7,14,30].map(n=><option key={n} value={n}>{n} 天动销</option>)}
+        </select>
         <button className="bi-ai" onClick={()=>void runInvAgent()} disabled={loadingAi}>✦ 库存健康</button>
         {canStock&&<button onClick={openStocktake}>新建盘点</button>}
         {canPlan&&<button className="bi-primary" onClick={()=>setNewPlanOpen(true)}>新建调拨计划</button>}
       </Head>
-      {(aiResult || loadingAi) && (
-        <AIPanel title="Agent 06 · 库存断货与滞销双向健康扫描" result={aiResult} loading={loadingAi} error={null} />
-      )}
+      {aiResult?.stock_health && !follow && <StockHealth result={aiResult}
+        profile={profile} windowDays={windowDays}
+        qc={canStock ? row=>{setFollow(row);setTab('qc')} : undefined}
+        plan={canPlan ? (row,m)=>{
+          const path = routes.find(t=>t.from_warehouse_id===m.source && t.to_warehouse_id===row.warehouse_id);
+          if (!path) return;
+          setPlanForm(f=>({...f,...path,sku_id:row.sku_id,planned_qty:String(m.qty)}));
+          setTab('transfers'); setNewPlanOpen(true);
+        } : undefined} />}
+      {follow && <p>{follow.sku_code} · {follow.warehouse_id} <button onClick={()=>setFollow(null)}>返回风险排行</button></p>}
+      {loadingAi && <p role="status">核查分仓库存与供给凭证…</p>}
+      {aiResult && !follow && <details><summary>取证步骤与审计 · {aiResult.trace_id}</summary>
+        <AIPanel title="Agent 06 · 库存断货与滞销双向健康扫描" result={aiResult} loading={false} error={null} />
+      </details>}
 
       {tab!=="balances"&&<div className="d-grid inv-metrics">
         <button onClick={()=>setTab("warehouses")}>授权仓库<strong>{warehouses.length}</strong><small>仓库主档</small></button>
@@ -672,7 +706,7 @@ export function InventoryWorkspace({
                 {qcData.pending_returns.length === 0 ? (
                   <div className="py-6 text-center text-[#64748B]">当前授权仓库暂无待收退货包裹</div>
                 ) : (
-                  qcData.pending_returns.map((r) => (
+                  qcData.pending_returns.filter(r=>!follow || (follow.sku_id===r.sku_id && follow.warehouse_id===r.warehouse_id)).map((r) => (
                     <div key={r.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-3">
                       <div>
                         <div className="flex items-center gap-2">
@@ -709,7 +743,7 @@ export function InventoryWorkspace({
                 {qcData.holds.length === 0 ? (
                   <div className="py-6 text-center text-[#64748B]">当前待检隔离区数量为 0</div>
                 ) : (
-                  qcData.holds.map((h) => (
+                  qcData.holds.filter(h=>!follow || (follow.sku_id===h.sku_id && follow.warehouse_id===h.warehouse_id)).map((h) => (
                     <div key={h.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/40 p-3">
                       <div>
                         <div className="font-semibold text-[#171826]">

@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import desc, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.core.security import UserContext
 from app.models.entities import AIAnalysis
@@ -85,14 +85,23 @@ def _context(row: AIAnalysis, user: UserContext, scope: str) -> tuple[str, str, 
     return session_id, question, allowed
 
 
-def _rows(db: Session, user: UserContext) -> list[AIAnalysis]:
-    stmt = (
-        select(AIAnalysis)
-        .where(AIAnalysis.user_id == user.user_id, AIAnalysis.scenario == CHAT_SCENARIO)
-        .order_by(desc(AIAnalysis.created_at), desc(AIAnalysis.id))
-        .limit(_SCAN_LIMIT)
-    )
-    return list(db.scalars(stmt).all())
+def recent_rows(db: Session, limit: int, *filters, with_response: bool = False) -> list[AIAnalysis]:
+    # Sorting entire reports can exhaust MySQL's sort buffer. Filter before limiting,
+    # then fetch the authorized rows by primary key without a second filesort.
+    ids = db.scalars(select(AIAnalysis.id).where(*filters)
+                     .order_by(desc(AIAnalysis.created_at), desc(AIAnalysis.id)).limit(limit)).all()
+    if not ids:
+        return []
+    stmt = select(AIAnalysis).where(AIAnalysis.id.in_(ids), *filters)
+    if not with_response:
+        stmt = stmt.options(defer(AIAnalysis.response_json))
+    rows = {r.id: r for r in db.scalars(stmt)}
+    return [rows[key] for key in ids if key in rows]
+
+
+def _rows(db: Session, user: UserContext, *, with_response: bool = False) -> list[AIAnalysis]:
+    return recent_rows(db, _SCAN_LIMIT, AIAnalysis.user_id == user.user_id,
+                       AIAnalysis.scenario == CHAT_SCENARIO, with_response=with_response)
 
 
 def list_sessions(db: Session, user: UserContext, limit: int = 30) -> list[dict[str, Any]]:
@@ -128,7 +137,7 @@ def get_session(db: Session, user: UserContext, session_id: str, limit: int = _M
     limit = max(1, min(int(limit), _MAX_TURNS))
     turns: list[dict[str, Any]] = []
     scope = scope_key(user)
-    for row in _rows(db, user):
+    for row in _rows(db, user, with_response=True):
         context = _context(row, user, scope)
         if context is None or context[0] != session_id:
             continue

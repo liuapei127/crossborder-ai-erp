@@ -2,6 +2,7 @@ import type { PurchaseSelection, SupplierHandoffCheckResp } from "@/lib/api";
 import { useWorkspace } from "@/components/ui/WorkspaceContext";
 import { ProfitAnalysisPanel } from "./ProfitAnalysisPanel";
 import { SupplierEvaluationPanel, type SupplierEvalQuery } from "@/modules/core/procurement/SupplierEvaluationPanel";
+import { LogisticsRiskPanel, type LogisticsRerunParams } from "@/modules/inventory/LogisticsRiskPanel";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -35,6 +36,9 @@ interface AIPanelProps {
   onRerunSupplier?: (params: SupplierEvalQuery) => void;
   onOpenPO?: (poId: string) => void;
   onHandoffAgent12?: (check: SupplierHandoffCheckResp) => void;
+  logisticsBusy?: boolean;
+  onRerunLogistics?: (params: LogisticsRerunParams) => void;
+  onOpenShipment?: (shipmentId: string) => void;
 }
 
 export function PurchaseDraftApproval({ draft, procurementMeta, canApprove = true, onExecuted, onOpenPO }: {
@@ -201,7 +205,7 @@ export function CopySummaryButton({ text }: { text: string }) {
   );
 }
 
-export function AIPanel({ title, result, showReport = true, loading, error, onDraftExecuted, procurementMeta, canApprove, supplierBusy, onRerunSupplier, onOpenPO, onHandoffAgent12 }: AIPanelProps) {
+export function AIPanel({ title, result, showReport = true, loading, error, onDraftExecuted, procurementMeta, canApprove, supplierBusy, onRerunSupplier, onOpenPO, onHandoffAgent12, logisticsBusy, onRerunLogistics, onOpenShipment }: AIPanelProps) {
   const {go,user}=useWorkspace();
   const [reportCollapsed, setReportCollapsed] = useState(false);
   const [showAllEvidence, setShowAllEvidence] = useState(false);
@@ -552,6 +556,15 @@ export function AIPanel({ title, result, showReport = true, loading, error, onDr
                 onRerun={onRerunSupplier}
                 onOpenPO={onOpenPO}
                 onHandoffAgent12={onHandoffAgent12}
+              />
+            )}
+            {result.logistics_analysis && (
+              <LogisticsRiskPanel
+                key={result.trace_id}
+                data={result.logistics_analysis}
+                busy={logisticsBusy ?? loading}
+                onRerun={onRerunLogistics}
+                onOpenShipment={onOpenShipment}
               />
             )}
             {/* 6. Evidence Table */}

@@ -1,3 +1,4 @@
+import {ProductReview} from "./ProductReview";
 import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { Competitors } from "./Competitors";
 import {ListingReview, Measurements} from './ListingReview';
@@ -18,8 +19,6 @@ import {
 import {
   apiFetch,
   fmtMoney,
-  runAIScenario,
-  type AIScenarioResponse,
   type DeepLinkTarget,
   type UserProfile,
 } from "@/lib/api";
@@ -36,7 +35,6 @@ import {
   erpInputClass,
   erpSelectClass,
 } from "@/components/ui/primitives";
-import { AIPanel } from "@/components/ai/AIPanel";
 
 type CatalogTab = "master" | "specs" | "listings" | "quotes" | "pricing" | "reviews" | "archive";
 
@@ -67,7 +65,8 @@ export function CatalogPage({
   const [filter, setFilter] = useState("");
   const [selection, setSelection] = useState("");
   const [ready, setReady] = useState(false);
-  const [agentSku, setAgentSku] = useState("");
+  const [product,setProduct]=useState<{code:string;store?:string}>();
+  const [explicit,setExplicit]=useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
   const masterRow = useRef<HTMLTableRowElement>(null);
   const jumpTo = useRef<string | null>(null);
@@ -80,8 +79,6 @@ export function CatalogPage({
   const eligible = tab === "master" ? matches : skus;
   const current = eligible.find(s => s.sku_code === selection) ?? eligible[0];
   const selectedSkuCode: string = current?.sku_code ?? "";
-  const [aiResult, setAiResult] = useState<AIScenarioResponse | null>(null);
-  const [loadingAi, setLoadingAi] = useState(false);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -186,7 +183,7 @@ export function CatalogPage({
 
   useEffect(() => {
     setTab(isAdsRole ? "listings" : "master");
-    setAiResult(null);
+    setProduct(undefined);setExplicit("");setReview(undefined);setDrawerListing(null);
     setPricingRes(null);
     setArchiveCheck(null);
     void loadAll();
@@ -195,6 +192,13 @@ export function CatalogPage({
 
   useEffect(() => {
     if (!deepLink || deepLink.module !== "catalog") return;
+    if(deepLink.tab?.startsWith("product-review/")){
+      setProduct({code:deepLink.refId||"",store:deepLink.tab.slice("product-review/".length)});
+      setSelection(deepLink.refId||"");
+      setTab("master");
+      setFilter(deepLink.refId||"");
+      return;
+    }
     if (deepLink.tab==="pricing" && !isAdsRole) setTab("pricing");
     else if (deepLink.refId?.startsWith("REV-")) {
       setTab("reviews");
@@ -206,21 +210,8 @@ export function CatalogPage({
     }
   }, [deepLink]);
 
-  async function runAgent(key: "product_enrichment" | "listing_optimization", codeOverride?: string) {
-    const code = codeOverride || selectedSkuCode;
-    if (!code || loadingAi || !skus.some(s => s.sku_code === code)) return;
-    if(key==='listing_optimization'){setReview({code});return;}
-    setAgentSku(code);
-    setLoadingAi(true);
-    setErr(null);
-    try {
-      const res = await runAIScenario(key, { sku_code: code });
-      setAiResult(res);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoadingAi(false);
-    }
+  function openProduct() {
+    setProduct({code:explicit===selectedSkuCode || (search && matches.length===1) ? selectedSkuCode : ""});
   }
 
   function openListingDrawer(lst: any) {
@@ -440,6 +431,7 @@ export function CatalogPage({
     if (!s) return;
     if (tab !== "master") setFilter("");
     setSelection(s.sku_code);
+    setExplicit(s.sku_code);
   }
   // Keep the visible row, tools, and pricing form on the same authorized SKU.
   useEffect(() => {
@@ -453,7 +445,6 @@ export function CatalogPage({
     archiveVersion.current++;
     setPricingRes(null);
     setArchiveCheck(null);
-    setAiResult(null);
   }, [selectedSkuCode]);
   useEffect(() => {
     if (tab !== "master" || !ready || loading || !jumpTo.current || !masterRow.current) return;
@@ -501,13 +492,13 @@ export function CatalogPage({
               s.moq,
             ])}
           />
-          <Button size="sm" variant="outline" onClick={() => void runAgent("listing_optimization")} disabled={loadingAi || !selectedSkuCode}>
+          <Button size="sm" variant="outline" onClick={() => setReview({code:selectedSkuCode})} disabled={!selectedSkuCode}>
             优化 Listing（{selectedSkuCode || "请选择商品"}）
           </Button>
 
-          <Button size="sm" onClick={() => void runAgent("product_enrichment")} disabled={loadingAi || !selectedSkuCode}>
+          <Button size="sm" onClick={() => openProduct()} disabled={!selectedSkuCode}>
             <Sparkles className="h-3.5 w-3.5" />
-            生成资料（{selectedSkuCode || "请选择商品"}）
+            资料复核 · Agent 01
           </Button>
               <Button size="sm" variant="outline" onClick={() => void loadAll()} disabled={loading}>
                 <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -525,9 +516,8 @@ export function CatalogPage({
         {label:"待审 Listing 草稿",value:pending.length+" 条",sub:"审核通过后更新对应站点版本",data:skus.map(x=>pending.filter(y=>y.sku_id===x.id).length)}
       ]}/>
 
-      {agentSku === selectedSkuCode && (aiResult || loadingAi) && (
-        <AIPanel title={`商品与 Listing AI 诊断（目标：${selectedSkuCode}）`} result={aiResult} loading={loadingAi} error={null} />
-      )}
+      {product&&<ProductReview key={userVersion} skus={skus} rows={listings} initial={product} reload={loadAll}
+        close={()=>setProduct(undefined)} listing={(code,id)=>{setProduct(undefined);setReview({code,id})}}/>}
 
       <SubTabs active={tab} onChange={setTab} tabs={visibleTabs} ariaLabel="商品中心子页签" />
 
@@ -651,6 +641,8 @@ export function CatalogPage({
                           >
                             校订属性
                           </Button>)}
+                          <Button size="sm" variant="outline" aria-label={"复核资料 "+s.sku_code}
+                            onClick={()=>{chooseSku(s);setProduct({code:s.sku_code})}}>资料复核</Button>
                           {mapped[0] && <Button size="sm" variant="outline" onClick={()=>openListingDrawer(mapped[0])}>看 Listing</Button>}
                           {profile?.allowed_modules.includes("inventory") && <Button size="sm" variant="outline" onClick={()=>go("inventory","balances",s.sku_code)}>库存/经营</Button>}
                         </div></td>
@@ -669,7 +661,7 @@ export function CatalogPage({
       {tab === "specs" && (
         <Card>
           <div className="d-head"><div><h3>{selectedSkuCode} · 属性校订与完整度</h3><p>商品原文　{current?.title} · 未提供的规格保留为空，认证范围按岗位授权展示。</p></div>
-            <Button variant="outline" onClick={()=>void runAgent("product_enrichment")} disabled={loadingAi}>运行 Agent 01 对话</Button>
+            <Button variant="outline" onClick={()=>openProduct()} disabled={!selectedSkuCode}>核对商品资料 · 01</Button>
             {canEditSku&&current&&<Button onClick={()=>{const s=current;
                               chooseSku(s);
                               setEditingSku(s);
@@ -683,7 +675,7 @@ export function CatalogPage({
             }}>校订属性</Button>}</div>
           {current&&canEditSku&&<Measurements key={current.id} sku={current} reload={loadAll}/>}
           {current&&<><ResponsiveTable><thead><tr><th>属性项</th><th>当前主档值</th><th>数据来源</th><th>完整度</th></tr></thead><tbody>
-            {[["内部 SKU",current.sku_code],["商品名称",current.title],["品牌",current.brand],["类目",current.category],["外箱尺寸 (cm)",current.specs?.box_cm?.join(" × ")],["毛重 (g)",current.specs?.weight_g],["主材质",current.specs?.material],...Object.entries(current.visible_compliance||{})].map(([key,value])=>
+            {[["内部 SKU",current.sku_code],["商品名称",current.title],["品牌",current.brand],["类目",current.category],["单件包装尺寸 (cm)",current.specs?.box_cm?.join(" × ")],["单件毛重 (g)",current.specs?.weight_g],["净重 (g)",current.specs?.net_weight_g],["主材质",current.specs?.material],...Object.entries(current.visible_compliance||{})].map(([key,value])=>
               <tr key={key}><td>{key}</td><td>{String(value??"—")}</td><td>商品主档</td><td><Badge tone={value?"emerald":"amber"}>{value?"已填":"待补充"}</Badge></td></tr>)}
           </tbody></ResponsiveTable><div className="d-note mt-3">当前属性完整度 {quality(current)}% · 以名称、品牌、类目、编码、售价、材质、毛重和箱规八项为准。</div></>}
         </Card>
@@ -1059,10 +1051,10 @@ export function CatalogPage({
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={loadingAi || !skus.some(s => s.sku_code === r.sku_code)}
+                    disabled={!skus.some(s => s.sku_code === r.sku_code)}
                     onClick={() => {
                       chooseSku(skus.find(s => s.sku_code === r.sku_code));
-                      void runAgent("listing_optimization", r.sku_code);
+                      setReview({code:r.sku_code});
                     }}
                   >
                     <Sparkles className="h-3.5 w-3.5 text-indigo-600" />
@@ -1138,10 +1130,13 @@ export function CatalogPage({
           <div className="space-y-4 text-xs">
             <div className="flex flex-wrap gap-2">
               <Badge tone="sky">{drawerListing.marketplace} 站点</Badge>
-              <Badge tone="emerald">合规状态：{drawerListing.compliance || "已核验"}</Badge>
+              <Badge tone="emerald">合规状态：{drawerListing.compliance || "待核实"}</Badge>
               <Badge tone="indigo">版本：{drawerListing.version_label || "v1.0"}</Badge>
             </div>
 
+            <Button variant="outline" onClick={()=>{
+              setProduct({code:drawerListing.sku_code,store:drawerListing.store_id});setDrawerListing(null);
+            }}>用本站证据复核商品资料</Button>
             <label className="block space-y-1">
               <span className="font-semibold text-slate-700">前台商品标题 (Title)</span>
               <input

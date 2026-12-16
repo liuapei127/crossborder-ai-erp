@@ -18,6 +18,7 @@ from app.core.changes import Change, change_fields, commit_change, replay
 from app.core.database import get_db
 from app.models.entities import CompetitorSnapshot
 from .listing_optimization import review
+from . import product_review
 from app.core.security import UserContext, get_current_user
 from app.domains.catalog.service import (
     MARKETS, CatalogScope, archive_precheck, compliance_of, listing_item, market_of,
@@ -256,6 +257,16 @@ def edit_sku(sku_id_or_code: str, body: SkuChanges, scope: Editor):
     _apply_changes(scope, sku, body)
     _save(scope, "sku_update", sku)
     return _detail(scope, sku)
+
+
+@router.get("/skus/{sku_id}/product-reviews")
+def product_versions(sku_id: str, scope: Scope):
+    return product_review.history(scope, sku_id)
+
+
+@router.post("/skus/{sku_id}/product-reviews")
+def review_product(sku_id: str, body: product_review.Confirmation, scope: Editor):
+    return product_review.confirm(scope, sku_id, body)
 
 
 @router.get("/skus/{sku_id_or_code}/archive-precheck")

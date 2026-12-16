@@ -2,9 +2,10 @@ import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { FreightDialog, ShipmentPlanDialog } from "./LogisticsDialogs";
 import { Tracking } from "./Tracking";
 import { DataState, Overview, Head, actor, Metrics, Bars } from "@/components/ui/Workspace";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { CheckCircle2, RefreshCw, Truck } from "lucide-react";
 import { TransferActions } from "./TransferActions";
+import type { LogisticsRerunParams } from "./LogisticsRiskPanel";
 import {
   apiFetch,
   fmtMoney,
@@ -46,6 +47,13 @@ export function LogisticsWorkspace({
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const aiSeqRef = useRef(0);
+
+  const clearAiState = useCallback(() => {
+    aiSeqRef.current += 1;
+    setAiResult(null);
+    setLoadingAi(false);
+  }, []);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -67,19 +75,47 @@ export function LogisticsWorkspace({
   }, [canViewMoney]);
 
   useEffect(() => {
-    setAiResult(null);
+    clearAiState();
     void loadAll();
-  }, [loadAll, userVersion]);
+    return () => {
+      aiSeqRef.current += 1;
+    };
+  }, [clearAiState, loadAll, userVersion]);
 
-  async function runEtaAgent() {
+  async function runEtaAgent(override?: LogisticsRerunParams) {
+    const seq = ++aiSeqRef.current;
     setLoadingAi(true);
     setErr(null);
     try {
-      setAiResult(await runAIScenario("logistics_eta_risk"));
+      const payload: Record<string, unknown> = {};
+      if (override) {
+        if (override.sales_window_days) payload.sales_window_days = override.sales_window_days;
+        if (override.sku_code) payload.sku_code = override.sku_code;
+        if (override.warehouse_id) payload.warehouse_id = override.warehouse_id;
+        if (override.store_id) payload.store_id = override.store_id;
+        if (override.extra && Object.keys(override.extra).length > 0) payload.extra = override.extra;
+      } else {
+        const extra: Record<string, unknown> = {};
+        const focusRow = tab === "tracking" && shipmentId ? shipments.find((s) => s.id === shipmentId && s.shipment_type === "fba_inbound") : null;
+        if (focusRow) {
+          payload.sku_code = focusRow.sku_code;
+          payload.warehouse_id = focusRow.warehouse_id;
+          extra.shipment_id = focusRow.id;
+        } else {
+          if (sku) payload.sku_code = sku;
+          if (warehouseId) payload.warehouse_id = warehouseId;
+          if (carrier) extra.carrier = carrier;
+        }
+        if (Object.keys(extra).length > 0) payload.extra = extra;
+      }
+      const res = await runAIScenario("logistics_eta_risk", payload);
+      if (seq !== aiSeqRef.current) return;
+      setAiResult(res);
     } catch (e) {
+      if (seq !== aiSeqRef.current) return;
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoadingAi(false);
+      if (seq === aiSeqRef.current) setLoadingAi(false);
     }
   }
 
@@ -104,6 +140,7 @@ export function LogisticsWorkspace({
   const [tab,setTab]=useState("overview");
   const [carrier,setCarrier]=useState("");
   const [sku,setSku]=useState("");
+  const [warehouseId,setWarehouseId]=useState("");
   const [query,setQuery]=useState("");
   const [units,setUnits]=useState(1);
   const [billTarget, setBillTarget] = useState<string | null>(null);
@@ -114,11 +151,13 @@ export function LogisticsWorkspace({
   const rateCodes=Array.from(new Set(bills.map(b=>b.sku_code)));
   const rateRows=bills.filter(b=>b.sku_code===(rateSku||rateCodes[0]));
   useEffect(()=>{
-    if(deepLink?.refId?.startsWith("SKU-"))setSku(deepLink.refId);
+    if(deepLink?.refId?.startsWith("SKU-")){setSku(deepLink.refId);clearAiState();}
+    if(deepLink?.tab==="tracking"){setTab("tracking");if(deepLink.refId)pickShipment(deepLink.refId);}
     if((deepLink?.tab==="bills" || deepLink?.refId?.startsWith("FRT-")) && canViewMoney)setTab("bills");
-  },[deepLink,canViewMoney]);
-  const filtered=shipments.filter(x=>(!carrier||x.carrier===carrier)&&(!sku||x.sku_code===sku)&&
-    [x.sku_code,x.shipment_no,x.carrier,x.tracking_no].join(" ").toLowerCase().includes(query.toLowerCase().trim()));
+  },[deepLink,canViewMoney,clearAiState]);
+  const warehouses = Array.from(new Map(shipments.map(s=>[s.warehouse_id, s.warehouse_code])).entries());
+  const filtered=shipments.filter(x=>(!carrier||x.carrier===carrier)&&(!sku||x.sku_code===sku)&&(!warehouseId||x.warehouse_id===warehouseId)&&
+    [x.sku_code,x.shipment_no,x.carrier,x.tracking_no,x.warehouse_code].join(" ").toLowerCase().includes(query.toLowerCase().trim()));
   const chart=etaChart.filter(x=>filtered.some(r=>r.id===x.id));
   const worst=[...chart].sort((a,b)=>(b.stockout_gap_days??-1)-(a.stockout_gap_days??-1))[0];
   const transit=filtered.filter(s=>s.shipment_type==="fba_inbound"&&!["received","delivered"].includes(s.status));
@@ -168,7 +207,18 @@ export function LogisticsWorkspace({
       ]}/>
       <SubTabs active={tab} onChange={setTab} tabs={tabs} ariaLabel="物流履约子页签"/>
       {(aiResult || loadingAi) && (
-        <AIPanel title="Agent 07 · 头程物流延误与断货空窗风控" result={aiResult} loading={loadingAi} error={null} />
+        <AIPanel
+          title="Agent 07 · 头程物流延误与断货空窗风控"
+          result={aiResult}
+          loading={loadingAi}
+          error={null}
+          logisticsBusy={loadingAi}
+          onRerunLogistics={(params) => void runEtaAgent(params)}
+          onOpenShipment={(id) => {
+            pickShipment(id);
+            setTab("tracking");
+          }}
+        />
       )}
 
       {err && <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">{err}</div>}
@@ -187,10 +237,11 @@ export function LogisticsWorkspace({
         </Overview>
         <div className="v-filters">
           <select aria-label="选择单据" value={tab} onChange={e=>setTab(e.target.value)}><option value="overview">全部四段单据</option><option value="plans">发货计划 / 退货包裹</option><option value="tracking">运输货件</option></select>
-          <select aria-label="承运商" value={carrier} onChange={e=>setCarrier(e.target.value)}><option value="">全部承运商</option>{carriers.map(c=><option key={c}>{c}</option>)}</select>
-          <select aria-label="选择物流 SKU" value={sku} onChange={e=>setSku(e.target.value)}><option value="">全部 SKU</option>{Array.from(new Set(shipments.map(x=>x.sku_code))).map(c=><option key={c}>{c}</option>)}</select>
+          <select aria-label="选择目的仓" value={warehouseId} onChange={e=>{setWarehouseId(e.target.value);clearAiState();}}><option value="">全部仓库</option>{warehouses.map(([id,code])=><option key={id} value={id}>{code}</option>)}</select>
+          <select aria-label="承运商" value={carrier} onChange={e=>{setCarrier(e.target.value);clearAiState();}}><option value="">全部承运商</option>{carriers.map(c=><option key={c}>{c}</option>)}</select>
+          <select aria-label="选择物流 SKU" value={sku} onChange={e=>{setSku(e.target.value);clearAiState();}}><option value="">全部 SKU</option>{Array.from(new Set(shipments.map(x=>x.sku_code))).map(c=><option key={c}>{c}</option>)}</select>
           <input aria-label="搜索单号、SKU 或承运商" placeholder="搜索单号 / SKU / 承运商" value={query} onChange={e=>setQuery(e.target.value)}/>
-          <button onClick={()=>{setSku("");setCarrier("");setQuery("")}}>清空筛选</button>
+          <button onClick={()=>{setSku("");setWarehouseId("");setCarrier("");setQuery("");clearAiState();}}>清空筛选</button>
         </div>
         {worst?.stockout_gap_days>0&&<Card className="flex flex-wrap items-center justify-between gap-2">
           <div><b className="text-[15px]">高危断货空窗预警 · {worst.shipment_no} （{worst.sku_code} → {worst.warehouse_code}）</b>
@@ -216,9 +267,14 @@ export function LogisticsWorkspace({
       {tab==="tracking" && <Tracking shipments={shipments} selected={shipmentId} pick={pickShipment}
         risks={etaChart} canBill={canConfirmFreight}
         bills={setBillTarget} saved={async () => {
-          setAiResult(null);
+          clearAiState();
           await loadAll();
-          await runEtaAgent();
+          const currentRow = shipments.find((s) => s.id === shipmentId && s.shipment_type === "fba_inbound");
+          await runEtaAgent(
+            currentRow
+              ? { sku_code: currentRow.sku_code, warehouse_id: currentRow.warehouse_id, extra: { shipment_id: currentRow.id } }
+              : undefined,
+          );
         }} />}
       {canConfirmFreight && billTarget !== null && <FreightDialog shipments={shipments} bills={bills}
         preset={billTarget} close={()=>setBillTarget(null)} saved={bill=>{

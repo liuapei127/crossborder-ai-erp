@@ -32,6 +32,7 @@ from app.domains.procurement.strategy import StrategyOptions
 from app.domains.procurement.offers import Adoption
 from app.domains.procurement import adoption
 from app.domains.procurement.supplier_evaluation.contracts import parse_supplier_request
+from app.ai.agents.inventory.eta_investigation.contracts import parse_logistics_request, validate_logistics_extra
 from app.ai import chat_history
 from app.ai.agents.finance_rma.profit_contracts import ProfitInput, parse_profit_request, validate_question
 from app.ai.agents import register_all_agents_and_tools
@@ -132,7 +133,9 @@ def _record_trace(
     managed = any(e.source_type == "rag_document" and e.source_id.startswith("kb_") for e in response.evidence)
     summary = "知识库检索记录 · 请按当前权限重新查询" if managed else response.summary
     stored_input = input_payload
-    if scenario in {"listing_optimization", "profit_attribution", "smart_replenishment", "sales_anomaly", "ad_diagnosis", "return_insights", "supplier_evaluation"}:
+    if scenario == 'inventory_health':
+        stored_input = {k: v for k, v in input_payload.items() if k != 'question'}
+    if scenario in {"listing_optimization", "profit_attribution", "smart_replenishment", "sales_anomaly", "ad_diagnosis", "return_insights", "supplier_evaluation", "logistics_eta_risk"}:
         stored_input = {k: v for k, v in input_payload.items() if k != "question"}
         stored_input["_role"] = user.role
     if scenario == chat_history.CHAT_SCENARIO:
@@ -141,6 +144,8 @@ def _record_trace(
         if input_payload.get("session_id"):
             stored_input["session_id"] = chat_history.clean_session_id(input_payload["session_id"])
     trace_response = chat_history.placeholder(trace_id, summary) if managed else response
+    if scenario == 'inventory_health':
+        trace_response = response.model_copy(update={'stock_health': None})
     if scenario == "smart_replenishment" and response.decision and not managed:
         # MySQL TEXT is bounded. Keep scenario totals and evidence, not every point of each chart.
         trace_response = response.model_copy(deep=True)
@@ -160,12 +165,16 @@ def _record_trace(
             step.pop("events", None)  # The original supply events are already in decision.
     if scenario == 'morning_brief' and response.executive_brief:
         trace_response = response.model_copy(update={'executive_brief': {'id':response.executive_brief['id']},'evidence':[],'findings':[],'recommendations':[], 'graph_trace':[]})
+    if scenario == "product_enrichment":
+        from app.domains.catalog.product_review import compact
+        trace_response = compact(response)
+        stored_input = {k: input_payload.get(k) for k in ("sku_code", "store_id", "warehouse_id")}
     response_json = trace_response.model_dump_json()
-    if scenario in {"sales_anomaly", "ad_diagnosis", "supplier_evaluation"} and len(response_json.encode()) > 65_535:
+    if scenario in {"inventory_health", "sales_anomaly", "ad_diagnosis", "supplier_evaluation", "logistics_eta_risk"} and len(response_json.encode()) > 65_535:
         # Keep the live response intact. Audit summaries fit MySQL TEXT even for many windows.
         digest = sha256(response_json.encode()).hexdigest()
         compact = trace_response.model_copy(update={
-            "ad_analysis": None, "supplier_analysis": None, "summary": summary[:2000], "evidence": [], "findings": [],
+            "ad_analysis": None, "supplier_analysis": None, "logistics_analysis": None, "summary": summary[:2000], "evidence": [], "findings": [],
             "claims": [], "recommendations": [], "evidence_checks": [], "missing_items": [],
             "limitations": [f"大报告仅存审计摘要，完整响应 SHA-256 {digest}",
                             f"证据 {len(response.evidence)} 条，建议 {len(response.recommendations)} 项"],
@@ -181,9 +190,10 @@ def _record_trace(
         summary=summary,
         response_json=response_json,
         model_name=response.model_used,
-        prompt_version={"profit_attribution": "profit-v2", "sales_anomaly": "sales-v2",
+        prompt_version={"product_enrichment": "product-v2", "profit_attribution": "profit-v2", "sales_anomaly": "sales-v2",
                         "ad_diagnosis": "ad-opt-v2", "return_insights": "returns-v2",
-                        "supplier_evaluation": "supplier-eval-v2"}.get(scenario, "v1.3"),
+                        "supplier_evaluation": "supplier-eval-v2",
+                        "logistics_eta_risk": "logistics-eta-v2"}.get(scenario, "v1.3"),
         latency_ms=latency_ms,
         status="success" if response.success else "denied_or_failed",
     )
@@ -300,7 +310,25 @@ def run_ai_scenario(
             params = raw_supplier
         except (ValueError, ValidationError) as exc:
             raise HTTPException(422, f"供应商评估参数无效：{exc}") from exc
-    if "extra" in params and scenario_key != "supplier_evaluation":
+    if scenario_key == 'inventory_health':
+        if (set(body.extra) - {'site', 'risk'} or body.mode == 'create_draft'
+                or body.extra.get('site', '') not in ('', 'US', 'UK', 'CN')
+                or body.extra.get('risk', '') not in ('', '缺货风险', '高库龄', '待检', '次品隔离', '正常', '暂无现存')):
+            raise HTTPException(422, '库存仅接受站点和风险附加筛选，不可覆盖授权范围')
+        params = body.model_dump(exclude_none=True, include={'sku_code', 'warehouse_id', 'store_id', 'sales_window_days', 'extra'})
+    if scenario_key == "product_enrichment":
+        params = body.model_dump(exclude_none=True, exclude_unset=True)
+        if set(params) - {"sku_code", "store_id", "warehouse_id", "extra", "question", "sales_window_days", "target_cover_days", "transit_days"}:
+            raise HTTPException(422, "商品核查仅接受内部 SKU、店铺及规格资料")
+    if scenario_key == "logistics_eta_risk":
+        try:
+            validate_logistics_extra(body.extra)
+            raw_logistics = body.model_dump(exclude_none=True, exclude_unset=True)
+            parse_logistics_request(raw_logistics)
+            params = raw_logistics
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(422, f"物流风险分析参数无效：{exc}") from exc
+    if "extra" in params and scenario_key not in {"supplier_evaluation", "product_enrichment", "logistics_eta_risk"}:
         extra = params.pop("extra")
         if scenario_key == "global_copilot" and extra.keys() & {
             "sku_code", "warehouse_id", "store_id", "session_id", "question", "user", "user_id", "role",
@@ -318,21 +346,21 @@ def run_ai_scenario(
             user.require_warehouse_access(params["receiving_warehouse_id"])
         if scenario_key == "ad_diagnosis":
             user.require_module_access("ads")
+        if scenario_key == "logistics_eta_risk":
+            user.require_module_access("logistics")
         if scenario_key != "global_copilot":
             if not user.can_view_cost and scenario_key in {"smart_replenishment", "profit_attribution", "morning_brief", "supplier_evaluation"}:
                 raise PermissionError("无成本查看权")
             if not user.can_view_money and scenario_key not in {"inventory_health", "logistics_eta_risk", "return_insights"}:
                 raise PermissionError("当前岗位无金额查看权")
             code = params.get("sku_code")
-            if not code and scenario_key == "product_enrichment":
-                code = "SKU-A100"
             if scenario_key == "profit_attribution":
                 validate_question(user, params)
                 # No open request transaction while waiting on the model.
                 db.rollback()
-            elif code and not sku_in_scope(db, user, code):
+            elif code and scenario_key != "product_enrichment" and not sku_in_scope(db, user, code):
                 raise PermissionError("该 SKU 不在授权店铺范围")
-        if scenario_key == "return_insights":
+        if scenario_key in {"return_insights", "logistics_eta_risk"}:
             db.rollback()  # The investigation uses short-lived read sessions during inference.
         if scenario_key == "morning_brief":
             db.rollback()
@@ -722,14 +750,12 @@ def approve_or_reject_draft(
 
 @router.get("/traces")
 def list_ai_traces(
-    limit: int = Query(default=20, le=100),
+    limit: int = Query(default=20, ge=1, le=100),
     db: Session = Depends(get_db),
     _user: UserContext = Depends(get_current_user),
 ):
-    stmt = select(AIAnalysis).order_by(desc(AIAnalysis.created_at)).limit(limit)
-    if _user.role != "admin":
-        stmt = stmt.where(AIAnalysis.user_id == _user.user_id)
-    rows = db.scalars(stmt).all()
+    filters = () if _user.role == "admin" else (AIAnalysis.user_id == _user.user_id,)
+    rows = chat_history.recent_rows(db, limit, *filters)
     return {
         "demo": True,
         "items": [
@@ -738,12 +764,15 @@ def list_ai_traces(
                 "trace_id": r.trace_id,
                 "user_id": r.user_id,
                 "scenario": r.scenario,
-                "summary": ("经营晨报 · 请按当前权限重新查询" if r.scenario == "morning_brief"
+                "summary": ("商品核查 · 请按当前权限重新查询" if r.scenario == "product_enrichment"
+                            else "经营晨报 · 请按当前权限重新查询" if r.scenario == "morning_brief"
                             else "利润分析 · 请按当前权限重新查询" if r.scenario == "profit_attribution"
                             else "售后分析 · 请按当前权限重新查询" if r.scenario == "return_insights"
                             else "广告分析 · 请按当前权限重新查询" if r.scenario == "ad_diagnosis"
                             else "销售分析 · 请按当前权限重新查询" if r.scenario == "sales_anomaly"
                             else "供应商评估 · 请按当前权限重新查询" if r.scenario == "supplier_evaluation"
+                            else "库存健康 · 请按当前权限重新查询" if r.scenario == "inventory_health"
+                            else "物流风险分析 · 请按当前权限重新查询" if r.scenario == "logistics_eta_risk"
                             else chat_history.trace_summary(r, _user)),
                 "model_name": r.model_name,
                 "prompt_version": r.prompt_version,

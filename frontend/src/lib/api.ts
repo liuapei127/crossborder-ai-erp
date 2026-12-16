@@ -521,11 +521,13 @@ export interface ExecutiveBrief {
   log:{node:string;status:string;summary:string}[]; review:{store:string;sku:string;risk:string;result:string}[];
 }
 export interface AIScenarioResponse {
+  product_analysis?: import("@/modules/catalog/ProductReview").ProductReport | null;
   listing_analysis?: import('@/modules/catalog/ListingReview').ListingReport | null;
   executive_brief?:ExecutiveBrief|null;
   profit_analysis?: import("@/components/ai/ProfitAnalysisPanel").ProfitAnalysis | null;
   ad_analysis?: import("@/modules/sales_ads/AdDecisionPanel").AdOptimizationPayload | null;
   supplier_analysis?: SupplierEvaluationAnalysis | null;
+  logistics_analysis?: import("@/modules/inventory/LogisticsRiskPanel").LogisticsRiskAnalysis | null;
   decision?: ReplenishmentDecision | null;
   route?: string | null;
   answer_status?: "answered" | "partial" | "clarify" | "refused" | "denied" | null;

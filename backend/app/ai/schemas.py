@@ -66,11 +66,14 @@ class DraftRef(BaseModel):
 
 
 class AIScenarioResponse(BaseModel):
+    product_analysis: dict[str, Any] | None = None
+    stock_health: dict[str, Any] | None = None
     listing_analysis: dict[str, Any] | None = None
     executive_brief: dict[str, Any] | None = None
     profit_analysis: dict[str, Any] | None = None
     ad_analysis: dict[str, Any] | None = None
     supplier_analysis: dict[str, Any] | None = None
+    logistics_analysis: dict[str, Any] | None = None
     decision: dict[str, Any] | None = None
     route: str | None = None
     answer_status: Literal["answered", "partial", "clarify", "refused", "denied"] | None = None

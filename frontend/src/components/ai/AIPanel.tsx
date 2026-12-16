@@ -519,9 +519,12 @@ export function AIPanel({ title, result, showReport = true, loading, error, onDr
                       {visibleEvidence.map((ev, idx) => (
                         <tr key={idx} className={idx % 2 === 1 ? "bg-slate-50/40" : ""}>
                           <td className="whitespace-nowrap px-3.5 py-2 font-mono text-[11px] text-slate-500">
-                            {ev.source_type}:{ev.source_id}
+                            {ev.evidence_id && "["+ev.evidence_id+"] "}{ev.source_type}:{ev.source_id}
                           </td>
-                          <td className="px-3.5 py-2 font-medium text-slate-800">{ev.metric}</td>
+                          <td className="px-3.5 py-2 font-medium text-slate-800">
+                            {ev.metric}
+                            {ev.document_status && <div className="text-xs text-slate-600">{ev.document_status}</div>}
+                          </td>
                           <td
                             className={
                               ev.source_type === "rag_document"

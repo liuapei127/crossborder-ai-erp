@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 from io import BytesIO
 import json
@@ -238,19 +239,54 @@ def total_chunks() -> int:
     return builtin_count + managed_count
 
 
-def search_library(query: str, user: UserContext, top_k: int = 4) -> dict:
+def document_status(text: str) -> str:
+    """Only the header can mark a document pending. Uploading cannot approve it."""
+    header = re.split(r"(?m)^##\s", text[:1000], maxsplit=1)[0]
+    for line in header.splitlines()[:12]:
+        line = line.strip(" \t>*#-\ufeff").replace("**", "")
+        if re.search(r"^(?:(?:文档)?状态|生效日期|status)\s*[:：].*(?:草稿|草案|待审|待.*审核|待确认|未生效|draft|pending)"
+                     r"|^(?:草稿|草案|待审核|未生效|征求意见稿|draft)\b|[（(【\[](?:草稿|草案|draft)[）)】\]]", line, re.I):
+            return "草稿，待核实"
+    return "生效状态待核实"
+
+
+@lru_cache(maxsize=256)
+def _legacy_status(path: Path, stamp: int) -> str:
+    return document_status(json.loads(path.read_text("utf-8"))["text"])
+
+
+def recheck_hits(result: dict, user: UserContext) -> dict:
+    """Filter by current permissions and exact version, including after a slow tool call."""
+    if not any(h["chunk_id"].startswith("kb_") for h in result["hits"]):
+        return result
+    allowed = {current(d)["key"]: current(d) for d in catalog().values()
+               if user.explicit_identity and not d["archived"] and visible(d, user)}
+    hits = []
+    for hit in result["hits"]:
+        key = hit["chunk_id"].partition("#")[0]
+        if not key.startswith("kb_"):
+            hits.append(hit)
+        elif key in allowed:
+            path = root() / f"{key}.json"
+            try:
+                stamp = path.stat().st_mtime_ns
+                status = allowed[key].get("document_status") or _legacy_status(path, stamp)
+            except (FileNotFoundError, ValueError):
+                continue
+            hits.append({**hit, "document_version": key, "document_status": status})
+    return {**result, "hits": hits, "found": bool(hits),
+            "stale": bool(result.get("stale") or len(hits) != len(result["hits"]))}
+
+
+def search_library(query: str, user: UserContext, top_k: int = 4, *, include_stale: bool = False) -> dict:
     if not user.explicit_identity:
         return hybrid_rag.search(query, top_k=top_k)
     docs = [doc for doc in catalog().values() if not doc["archived"] and visible(doc, user)]
     extra = [chunk for doc in docs for chunk in load_chunks(doc, current(doc))]
     result = hybrid_rag.search(query, top_k=top_k, extra=extra)
-    if extra:
-        # Permissions or active versions may change during cold model startup.
-        latest = catalog()
-        allowed = {current(d)["key"] for d in latest.values() if not d["archived"] and visible(d, user)}
-        result["hits"] = [h for h in result["hits"] if not h["chunk_id"].startswith("kb_")
-                          or h["chunk_id"].split("#")[0] in allowed]
-        result["found"] = bool(result["hits"])
+    result = recheck_hits(result, user)
+    if not include_stale:
+        result.pop("stale", None)
     return result
 
 
@@ -267,6 +303,7 @@ def new_version(doc: dict, filename: str, text: str, user: UserContext) -> dict:
         "key": key, "number": number, "digest": digest, "filename": filename,
         "chunks": len(pieces), "created": datetime.now(timezone.utc).isoformat(),
         "author": user.display_name, "index": "local",
+        "document_status": document_status(text),
     }
     if hybrid_rag._use_milvus():
         try:

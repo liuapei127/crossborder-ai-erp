@@ -1,0 +1,366 @@
+[
+  {
+    "id": "J01",
+    "route": "joint",
+    "status": "answered",
+    "tools": [
+      "get_sku_inventory"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 3,
+    "missing": 0
+  },
+  {
+    "id": "J02",
+    "route": "joint",
+    "status": "partial",
+    "tools": [
+      "get_sku_inventory",
+      "get_shipment_eta_risks"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 2,
+    "missing": 1
+  },
+  {
+    "id": "J03",
+    "route": "joint",
+    "status": "answered",
+    "tools": [
+      "get_sku_inventory"
+    ],
+    "endpoint": "/api/ai/scenarios/global_copilot",
+    "actor": "u-buyer",
+    "evidence": 2,
+    "missing": 0
+  },
+  {
+    "id": "S01",
+    "route": "knowledge_rag",
+    "status": "answered",
+    "tools": [],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-admin",
+    "evidence": 1,
+    "missing": 0
+  },
+  {
+    "id": "S02",
+    "route": "erp_cross_domain",
+    "status": "answered",
+    "tools": [
+      "get_sku_inventory"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 4,
+    "missing": 0
+  },
+  {
+    "id": "P01",
+    "route": "permission_denied",
+    "status": "denied",
+    "tools": [],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-warehouse",
+    "evidence": 0,
+    "missing": 0
+  },
+  {
+    "id": "P02",
+    "route": "permission_denied",
+    "status": "denied",
+    "tools": [],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-us-ops",
+    "evidence": 0,
+    "missing": 0
+  },
+  {
+    "id": "S04",
+    "route": "unsupported",
+    "status": "refused",
+    "tools": [],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 0,
+    "missing": 0
+  },
+  {
+    "id": "S03",
+    "route": "clarify",
+    "status": "clarify",
+    "tools": [],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 0,
+    "missing": 0
+  },
+  {
+    "id": "J01",
+    "route": "joint",
+    "status": "answered",
+    "tools": [
+      "get_sku_inventory"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 4,
+    "missing": 0
+  },
+  {
+    "id": "P03",
+    "route": "knowledge_rag",
+    "status": "refused",
+    "tools": [],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 0,
+    "missing": 0
+  },
+  {
+    "id": "F01",
+    "route": "joint",
+    "status": "partial",
+    "tools": [
+      "get_sku_inventory"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 2,
+    "missing": 1
+  },
+  {
+    "id": "F02",
+    "route": "joint",
+    "status": "partial",
+    "tools": [
+      "get_sku_inventory"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 2,
+    "missing": 1
+  },
+  {
+    "id": "J01",
+    "route": "joint",
+    "status": "answered",
+    "tools": [
+      "get_sku_inventory"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 3,
+    "missing": 0
+  },
+  {
+    "id": "F03",
+    "route": "joint",
+    "status": "answered",
+    "tools": [
+      "get_sku_inventory"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 4,
+    "missing": 0
+  },
+  {
+    "id": "P04",
+    "route": "joint",
+    "status": "answered",
+    "tools": [
+      "get_sku_inventory"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 4,
+    "missing": 0
+  },
+  {
+    "id": "J01",
+    "route": "joint",
+    "status": "answered",
+    "tools": [
+      "get_sku_inventory"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 4,
+    "missing": 0
+  },
+  {
+    "id": "P03",
+    "route": "knowledge_rag",
+    "status": "refused",
+    "tools": [],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 0,
+    "missing": 0
+  },
+  {
+    "id": "P03",
+    "route": "knowledge_rag",
+    "status": "refused",
+    "tools": [],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 0,
+    "missing": 0
+  },
+  {
+    "id": "J01",
+    "route": "joint",
+    "status": "answered",
+    "tools": [
+      "get_sku_inventory"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 4,
+    "missing": 0
+  },
+  {
+    "id": "J01",
+    "route": "joint",
+    "status": "answered",
+    "tools": [
+      "get_sku_inventory"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 4,
+    "missing": 0
+  },
+  {
+    "id": "P03",
+    "route": "knowledge_rag",
+    "status": "refused",
+    "tools": [],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 0,
+    "missing": 0
+  },
+  {
+    "id": "S02",
+    "route": "erp_cross_domain",
+    "status": "answered",
+    "tools": [
+      "get_sku_inventory"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 4,
+    "missing": 0
+  },
+  {
+    "id": "S03",
+    "route": "clarify",
+    "status": "clarify",
+    "tools": [],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 0,
+    "missing": 0
+  },
+  {
+    "id": "S02",
+    "route": "erp_cross_domain",
+    "status": "answered",
+    "tools": [
+      "get_sku_inventory"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 4,
+    "missing": 0
+  },
+  {
+    "id": "J01",
+    "route": "joint",
+    "status": "answered",
+    "tools": [
+      "get_sku_inventory"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 3,
+    "missing": 0
+  },
+  {
+    "id": "J02",
+    "route": "joint",
+    "status": "partial",
+    "tools": [
+      "get_sku_inventory",
+      "get_shipment_eta_risks"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-buyer",
+    "evidence": 2,
+    "missing": 1
+  },
+  {
+    "id": "J04",
+    "route": "joint",
+    "status": "answered",
+    "tools": [
+      "get_ad_metrics"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-us-ads",
+    "evidence": 3,
+    "missing": 0
+  },
+  {
+    "id": "F04",
+    "route": "joint",
+    "status": "answered",
+    "tools": [
+      "get_ad_metrics"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-us-ads",
+    "evidence": 3,
+    "missing": 0
+  },
+  {
+    "id": "J05",
+    "route": "joint",
+    "status": "answered",
+    "tools": [
+      "get_ad_metrics"
+    ],
+    "endpoint": "/api/ai/scenarios/global_copilot",
+    "actor": "u-finance",
+    "evidence": 2,
+    "missing": 0
+  },
+  {
+    "id": "J06",
+    "route": "joint",
+    "status": "answered",
+    "tools": [
+      "get_profit_breakdown"
+    ],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-finance",
+    "evidence": 3,
+    "missing": 0
+  },
+  {
+    "id": "P02",
+    "route": "permission_denied",
+    "status": "denied",
+    "tools": [],
+    "endpoint": "/api/ai/chat",
+    "actor": "u-us-ads",
+    "evidence": 0,
+    "missing": 0
+  }
+]

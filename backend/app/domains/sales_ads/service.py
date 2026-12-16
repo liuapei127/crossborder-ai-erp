@@ -108,43 +108,51 @@ def weekly_sales(db, ids, start, end):
     )
 
 
-class AdReport:
-    """按授权范围取日事实，同时保留活动和归因窗口，供趋势、规则和 Agent 复用。"""
+class AdFacts:
+    """只读取授权活动及广告日事实，不加载订单、库存或关键词。"""
 
-    def __init__(self, db, user, store_id=None, ad_type="ALL", days=7, sku_code=None):
+    def __init__(self, db, user, store_id=None, ad_type="ALL", days=7, sku_code=None,
+                 *, scoped_end=False, currency=None, attribution_window=None, campaign_id=None):
         ids = store_ids(db, user, store_id)
+        self.store_ids = ids
         stmt = (select(AdCampaign, SKU.sku_code, Store.marketplace)
                 .join(SKU, SKU.id == AdCampaign.sku_id).join(Store, Store.id == AdCampaign.store_id)
                 .where(AdCampaign.store_id.in_(ids)).order_by(AdCampaign.id))
         if ad_type != "ALL":
             stmt = stmt.where(AdCampaign.ad_type == ad_type)
+        if campaign_id:
+            stmt = stmt.where(AdCampaign.id == campaign_id)
         if sku_code:
             stmt = stmt.where(SKU.sku_code == sku_code)
         self.campaigns = {c.id: (c, code, market) for c, code, market in db.execute(stmt)}
-        self.end = db.scalar(select(func.max(AdDailyFact.fact_date)).where(
-            AdDailyFact.store_id.in_(ids))) or DEMO_END
-        self.start = self.end - timedelta(days=days - 1)
-        self.date_range = f"{self.start} ~ {self.end}"
+        latest = select(func.max(AdDailyFact.fact_date)).where(AdDailyFact.store_id.in_(ids))
+        if scoped_end:
+            latest = latest.join(AdCampaign, AdCampaign.id == AdDailyFact.campaign_id).where(
+                AdCampaign.id.in_(self.campaigns), AdCampaign.sku_id == AdDailyFact.sku_id,
+                AdCampaign.store_id == AdDailyFact.store_id)
+            if currency:
+                latest = latest.where(AdDailyFact.currency == currency)
+            if attribution_window:
+                latest = latest.where(AdDailyFact.attribution_window == attribution_window)
+        self.end = db.scalar(latest)
         self.facts = defaultdict(Totals)
         self.sources = set()
-        self._load(db, ids)
-        self.units = defaultdict(int)
-        self.sales = defaultdict(Decimal)
-        self.sold = defaultdict(int)
-        sales_start = min(self.start, self.end - timedelta(days=6))
-        for sid, currency, day, sku, qty, amount in weekly_sales(db, ids, sales_start, self.end):
-            self.units[sid, currency, day] += qty
-            self.sales[sid, currency, day] += amount
-            if day > self.end - WEEK:
-                self.sold[sid, currency, sku] += qty
-        self.stock = {(b.warehouse_id, b.sku_id): b for b in db.scalars(select(InventoryBalance).where(
-            InventoryBalance.sku_id.in_([c.sku_id for c, _, _ in self.campaigns.values()])))
-            if user.can_access_warehouse(b.warehouse_id)}
+        if scoped_end and self.end is None:
+            self.date_range = None
+            return
+        self.end = self.end or DEMO_END
+        self.start = self.end - timedelta(days=days - 1)
+        self.date_range = f"{self.start} ~ {self.end}"
+        self._load(db, ids, currency, attribution_window)
 
-    def _load(self, db, ids):
+    def _load(self, db, ids, currency, attribution_window):
         stmt = select(AdDailyFact).where(
             AdDailyFact.store_id.in_(ids), AdDailyFact.campaign_id.in_(self.campaigns.keys()),
             AdDailyFact.fact_date.between(self.start - WEEK, self.end))
+        if currency:
+            stmt = stmt.where(AdDailyFact.currency == currency)
+        if attribution_window:
+            stmt = stmt.where(AdDailyFact.attribution_window == attribution_window)
         for f in db.scalars(stmt):
             c = self.campaigns[f.campaign_id][0]
             if (c.store_id, c.sku_id) != (f.store_id, f.sku_id):
@@ -162,7 +170,8 @@ class AdReport:
                     self.sources.add("V2.14 SP")
             self.facts[c.id, f.currency, f.attribution_window, f.fact_date].add(
                 Totals(spend, sales, f.clicks, f.orders, f.clicks * (150 + f.fact_date.weekday() * 9)))
-        if settings.demo_mode and self.end == DEMO_END:
+        if (settings.demo_mode and self.end == DEMO_END and currency in (None, "USD")
+                and attribution_window in (None, "7d_click")):
             for cid, totals in DEMO_EXTRA.items():
                 if cid not in self.campaigns or any(k[0] == cid for k in self.facts):
                     continue
@@ -175,6 +184,45 @@ class AdReport:
                     self.facts[cid, c.currency, "7d_click", day] = Totals(
                         Decimal(split(totals[0] * 100, i, 7)) / 100, Decimal(split(totals[1] * 100, i, 7)) / 100,
                         *(split(v, i, 7) for v in totals[2:]))
+
+    def metric_rows(self, aggregate=False):
+        groups = defaultdict(Totals)
+        campaigns = defaultdict(set)
+        for (cid, currency, window, day), values in self.facts.items():
+            if day < self.start:
+                continue
+            campaign, code, _ = self.campaigns[cid]
+            key = (campaign.store_id, code, currency, window, "" if aggregate else cid)
+            groups[key].add(values)
+            campaigns[key].add(cid)
+        rows = []
+        for key, totals in sorted(groups.items()):
+            sid, code, currency, window, cid = key
+            rows.append(dict(store_id=sid, sku_code=code, currency=currency, attribution_window=window,
+                             campaign_id=cid or None, campaign_ids=sorted(campaigns[key]),
+                             spend=str(totals.spend), attributed_sales=str(totals.attributed_sales),
+                             acos_pct=ratio(totals.spend, totals.attributed_sales, 100),
+                             roas=ratio(totals.attributed_sales, totals.spend)))
+        return rows
+
+
+class AdReport(AdFacts):
+    """完整报表还需要订单和库存，用于诊断和趋势。"""
+
+    def __init__(self, db, user, store_id=None, ad_type="ALL", days=7, sku_code=None):
+        super().__init__(db, user, store_id, ad_type, days, sku_code)
+        self.units = defaultdict(int)
+        self.sales = defaultdict(Decimal)
+        self.sold = defaultdict(int)
+        sales_start = min(self.start, self.end - timedelta(days=6))
+        for sid, currency, day, sku, qty, amount in weekly_sales(db, self.store_ids, sales_start, self.end):
+            self.units[sid, currency, day] += qty
+            self.sales[sid, currency, day] += amount
+            if day > self.end - WEEK:
+                self.sold[sid, currency, sku] += qty
+        self.stock = {(b.warehouse_id, b.sku_id): b for b in db.scalars(select(InventoryBalance).where(
+            InventoryBalance.sku_id.in_([c.sku_id for c, _, _ in self.campaigns.values()])))
+            if user.can_access_warehouse(b.warehouse_id)}
 
     def inventory(self, c, market):
         wh = f"wh-fba-{market.lower()}"

@@ -1,6 +1,7 @@
-"""Exercise Copilot chat and history in the running demo. Model and history APIs are intercepted."""
+"""Test Copilot with fixtures by default, or run J01 → J02 against the demo with --live."""
 
 import argparse
+import json
 import re
 from pathlib import Path
 from urllib.parse import unquote
@@ -9,6 +10,14 @@ from playwright.sync_api import expect, sync_playwright
 
 FIRST = "查询英国站 SKU-A400 的库存和利润"
 NEXT = "那它的库存够卖几天？"
+JOINT = "SKU-A300 库存还能卖几天？按补货 SOP 下一步该核对什么？"
+PARTIAL = "SKU-A100 还有多少库存，按手册能算出覆盖天数吗？"
+DOC = "0123456789abcdef"
+VERSION = f"kb_{DOC}_v1_0123456789ab"
+FACT = "FBA-US · 可用 0 件，现货覆盖 未知。"
+QUOTE = "核对到仓日期。[E99] [外部链接](https://example.invalid/)"
+GAP = "缺少近期销量，无法核实覆盖天数。"
+SUMMARY = f"【演示数据】SKU-A100 · 分仓库存\n- {FACT}[E1]\n\n**手册依据与核对步骤**\n- [K1] {QUOTE}（草稿，待核实）\n\n{GAP}"
 
 
 def answer(index, summary, success=True):
@@ -25,8 +34,17 @@ def answer(index, summary, success=True):
 
 def check(page, url, output, memory):
     errors, requests, deleted, waiting = [], [], [], []
+    document = {"id": DOC, "active": 1, "archived": False}
+    reads = []
     stored = {}
     page.on("pageerror", lambda error: errors.append(str(error)))
+    page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error"
+            and "Failed to load resource" not in msg.text else None)
+
+    def detail(route):
+        reads.append(route.request.headers.get("x-demo-user"))
+        route.fulfill(json={"chunks": [{"id": VERSION + "#C002", "content": "本章原文\n" + QUOTE},
+                                      {"id": VERSION + "#C003", "content": "不相关章节"}]})
 
     def health(route):
         route.fulfill(json={"demo_reset_allowed": False, "qwen_enabled": False, "llm_model": "test",
@@ -53,6 +71,36 @@ def check(page, url, output, memory):
         elif q == "权限测试":
             reply = "【演示数据】权限拒绝（403）"
         payload = answer(n, reply, q != "权限测试")
+        if q in (PARTIAL, "无效编号", "旧版联合回答", "内置手册"):
+            payload.update(route="joint", answer_status="partial", missing_items=[GAP], limitations=[GAP],
+                           summary=SUMMARY, claims=[
+                               {"kind": "fact", "text": FACT, "evidence_ids": ["E1"]},
+                               {"kind": "reference", "text": QUOTE, "evidence_ids": ["K1"]},
+                           ])
+            payload["evidence"][0].update(evidence_id="E1", value=0, scope="SKU-A100 · FBA-US",
+                                          as_of="2026-12-10", calculation_note=FACT)
+            payload["evidence"].append({
+                "evidence_id": "K1", "source_type": "rag_document", "source_id": VERSION + "#C002",
+                "metric": "库存与补货 SOP · V1 · 核对库存状态", "value": QUOTE,
+                "heading": "核对库存状态", "document_status": "草稿，待核实",
+                "document_version": VERSION, "calculation_note": "库存范围 · 检索降级",
+            })
+            if q == "无效编号":
+                payload["claims"][0]["evidence_ids"] = ["E99"]
+            elif q == "旧版联合回答":
+                payload.pop("claims")
+            elif q == "内置手册":
+                payload["evidence"][1].update(source_id="stock.md#C001", document_version=None,
+                                              document_status="内置手册", metric="stock.md · 库存范围")
+        if q == JOINT:
+            payload.update(route="joint", answer_status="answered",
+                           summary="【演示数据】SKU-A300 库存可用 12 件。[E1]\n\n请核对到货日期。[K1]")
+            payload["evidence"][0]["evidence_id"] = "E1"
+            payload["evidence"].append({
+                "evidence_id": "K1", "source_type": "rag_document", "source_id": "kb_fixture#C002",
+                "metric": "库存与补货 SOP · 核对库存状态", "value": "区分所在仓和预计到货日期。",
+                "document_status": "草稿，待核实",
+            })
         owner = route.request.headers.get("x-demo-user") or "u-admin"
         session_id = body.get("session_id")
         if session_id:
@@ -90,6 +138,11 @@ def check(page, url, output, memory):
 
     page.route("**/api/health", health)
     page.route("**/api/ai/chat", chat)
+    manual = {"id": "manual-stock", "builtin": True, "filename": "stock.md", "archived": False, "active": 1}
+    page.route("**/api/ai/knowledge/documents", lambda route: route.fulfill(json={"items": [document, manual]}))
+    page.route("**/api/ai/knowledge/documents/manual-stock", lambda route: route.fulfill(
+        json={"chunks": [{"id": "stock.md#C001", "content": "内置原文\n" + QUOTE}]}))
+    page.route("**/api/ai/knowledge/documents/" + DOC, detail)
     page.route(re.compile(r"/api/ai/chat/sessions(?:\?.*)?$"), history)
     page.route(re.compile(r"/api/ai/chat/sessions/[^/?]+$"), history_detail)
     page.route("**/api/ai/chat/session/*", forbid_delete)
@@ -144,8 +197,13 @@ def check(page, url, output, memory):
 
     submit("FNSKU 和 MSKU 的区别是什么？")
     assert "sku_code" not in requests[-1]
-    submit("查询 SKU-A300 的库存呢？")
+    submit(JOINT)
     assert "sku_code" not in requests[-1]
+    turns.last.get_by_role("button", name="分析与依据").click()
+    panel = turns.last.locator(".copilot-panel")
+    for marker in ("[E1]", "[K1]", "草稿，待核实"):
+        expect(panel).to_contain_text(marker)
+    turns.last.get_by_role("button", name="收起分析").click()
     submit("权限测试")
     expect(turns.last).to_contain_text("权限拒绝")
     prompt.fill("模拟失败")
@@ -229,23 +287,194 @@ def check(page, url, output, memory):
     expect(prompt).to_have_value("")
     submit(NEXT)
     assert requests[-1]["session_id"] not in {requests[0]["session_id"], requests[-2]["session_id"]}
+    for actor, example in (
+        ("u-us-ads", "美国站 SKU-A100 近 7 天 ACOS 是多少？按规范能直接调预算吗？"),
+        ("u-finance", "美国站 SKU-A100 近 7 天贡献利润变化多少？按口径扣过头程了吗？"),
+    ):
+        page.keyboard.press("Escape")
+        page.get_by_label("切换演示岗位").select_option(actor)
+        expect(page.get_by_label("切换演示岗位")).to_have_value(actor)
+        trigger.click()
+        expect(log).not_to_be_visible()
+        dialog.get_by_role("button", name=example).click()
+        expect(turns.last.locator(".cp-tools")).to_be_visible()
+        assert requests[-1]["question"] == example and requests[-1]["session_id"] != requests[-2]["session_id"]
+    reset.click()
+    page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+    for width in (1280, 390, 320):
+        page.set_viewport_size({"width": width, "height": 800})
+        submit(PARTIAL)
+        turn = turns.last
+        bubble = turn.locator(".cp-joint")
+        for marker in ("已查到什么", "还缺什么", "2026-12-10", "草稿，待核实", "检索降级", "覆盖 未知"):
+            expect(bubble).to_contain_text(marker)
+        expect(bubble.get_by_text(GAP, exact=True)).to_have_count(1)
+        expect(bubble.get_by_role("button")).to_have_count(2)
+        expect(bubble.get_by_role("link")).to_have_count(0)
+        snap(f"partial-{width}")
+        for eid, expected in (("E1", "0 件"), ("K1", "本章原文")):
+            ref = bubble.get_by_role("button", name=f"查看依据 [{eid}]")
+            ref.press("Enter")
+            card = turn.locator(".cp-sources [data-active=true]")
+            expect(card).to_contain_text(expected)
+            expect(card).not_to_contain_text("不相关章节")
+            expect(card.get_by_role("link")).to_have_count(0)
+            back = card.get_by_role("button", name="返回引用")
+            expect(back).to_be_focused()
+            assert log.evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+            if eid == "K1":
+                snap(f"source-{width}")
+                back.press("Enter")
+            else:
+                page.keyboard.press("Escape")
+            expect(ref).to_be_focused()
+            expect(ref).to_be_in_viewport()
+            expect(card).to_have_count(0)
+        turn.get_by_role("button", name="复制正文").click()
+        expect(turn.get_by_role("button", name="已复制")).to_be_visible()
+        assert page.evaluate("navigator.clipboard.readText()").replace("\r\n", "\n") == SUMMARY
+        turn.get_by_role("button", name="补充范围").click()
+        expect(prompt).to_be_focused()
+        expect(prompt).to_have_value(PARTIAL)
+        prompt.fill("尚未提交的范围")
+        turn.get_by_role("button", name="补充范围").click()
+        expect(prompt).to_have_value("尚未提交的范围")
+        count = turns.count()
+        previous = requests[-1]
+        turn.get_by_role("button", name="重新查询").click()
+        expect(turns).to_have_count(count + 1)
+        expect(turns.last.locator(".cp-joint")).to_be_visible()
+        assert requests[-1] == previous == {"question": PARTIAL, "session_id": previous["session_id"]}
+        expect(prompt).to_have_value("尚未提交的范围")
+        expect(turns.nth(count - 1).get_by_role("button", name="重新查询")).to_have_count(0)
+
+    assert reads == ["u-finance"] * 3
+    for active, archived in ((2, False), (1, True)):
+        document.update(active=active, archived=archived)
+        turns.last.get_by_role("button", name="查看依据 [K1]").click()
+        expect(turns.last.locator(".cp-sources")).to_contain_text("无法核实")
+        expect(turns.last.locator("blockquote")).to_have_count(0)
+        page.keyboard.press("Escape")
+    assert len(reads) == 3
+    submit("内置手册")
+    turns.last.get_by_role("button", name="分析与依据").click()
+    sources = turns.last.locator(".cp-sources")
+    expect(sources.locator("section")).to_have_count(2)
+    sources.get_by_role("button", name=re.compile("K1")).click()
+    expect(sources.locator("blockquote")).to_contain_text("内置原文")
+    page.keyboard.press("Escape")
+    expect(turns.last.get_by_role("button", name="分析与依据")).to_be_focused()
+    submit("无效编号")
+    expect(turns.last.locator(".cp-refs")).to_have_count(0)
+    submit("旧版联合回答")
+    expect(turns.last.locator(".cp-refs button")).to_have_count(2)
+    session = requests[-1]["session_id"]
+    saved = stored[("u-finance", session)]
+    saved[-1]["result"] = dict(answer(0, "知识库检索记录 · 请按当前权限重新查询", False),
+                               model_used="history-redacted")
+    saved[-1]["question"] = PARTIAL
+    history_button.click()
+    history_panel.get_by_role("button", name=f"打开历史对话：{PARTIAL}").click()
+    expect(turns.last).to_contain_text("请按当前权限重新查询")
+    expect(turns.last.locator(".cp-refs")).to_have_count(0)
+    turns.last.get_by_role("button", name="重新查询").click()
+    expect(turns.last.locator(".cp-joint")).to_be_visible()
+    assert requests[-1] == {"question": PARTIAL, "session_id": session}
+    hidden = "授权范围已变化或无法核实，请按当前权限重新查询"
+    saved[-1].update(question=hidden, result=dict(answer(0, hidden, False), model_used="history-redacted"))
+    history_button.click()
+    history_panel.get_by_role("button", name=f"打开历史对话：{PARTIAL}").click()
+    expect(turns.last).to_contain_text(hidden)
+    expect(turns.last.get_by_role("button", name="重新查询")).to_have_count(0)
+    turns.last.get_by_role("button", name="补充范围").click()
+    expect(prompt).to_have_value("")
     assert not deleted, deleted
     assert not errors, errors
     print("PASS", "session memory" if memory else "legacy SKU", len(requests), "requests")
+
+
+def check_live(page, url, output):
+    cases = Path(__file__).resolve().parents[1] / "docs" / "Agent10-验收样例.jsonl"
+    questions = {row["id"]: row["question"] for row in map(json.loads, cases.read_text("utf-8").splitlines())}
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(url)
+    page.get_by_label("切换演示岗位").select_option("u-buyer")
+    page.get_by_role("button", name="全局 Copilot").click()
+    dialog = page.locator(".copilot-dialog")
+    prompt = dialog.get_by_role("textbox", name="向 Copilot 提问")
+    turns = dialog.locator(".cp-turn")
+    session = None
+    for index, case in enumerate(("J01", "J02"), 1):
+        with page.expect_response(re.compile(r"/api/ai/chat$"), timeout=45000) as pending:
+            if index == 1:
+                dialog.get_by_role("button", name=questions[case]).click()
+            else:
+                page.set_viewport_size({"width": 390, "height": 800})
+                prompt.fill(questions[case])
+                prompt.press("Enter")
+        response = pending.value
+        assert response.ok, response.status
+        body = response.request.post_data_json
+        assert body["question"] == questions[case] and body["session_id"]
+        assert session is None or session == body["session_id"]
+        session = body["session_id"]
+        result = response.json()
+        assert result["route"] == "joint" and not result["draft_ref"]
+        assert "SKU-A100" in result["summary"]
+        tools = {step["node"] for step in result["graph_trace"]}
+        assert "tool:get_sku_inventory" in tools
+        if index == 2:
+            assert "tool:get_shipment_eta_risks" in tools
+        expect(turns).to_have_count(index)
+        turn = turns.last
+        expect(turn.locator(".cp-joint")).to_contain_text(result["data_as_of"])
+        expect(turn).to_contain_text("演示数据")
+        if output:
+            page.screenshot(path=output / f"{case}.png")
+        for eid in ("E1", "K1"):
+            item = next(e for e in result["evidence"] if e["evidence_id"] == eid)
+            button = turn.get_by_role("button", name=f"查看依据 [{eid}]")
+            button.press("Enter")
+            active = turn.locator(".cp-sources [data-active=true]")
+            expect(active).to_contain_text(item["metric"])
+            if eid == "K1":
+                expect(active.locator("blockquote")).to_be_visible()
+                expect(active).to_contain_text(item["heading"])
+                expect(active).to_contain_text(item["document_status"])
+                if item["document_version"]:
+                    active.get_by_text("完整来源编号").click()
+                    expect(active).to_contain_text(item["document_version"])
+                    active.get_by_text("完整来源编号").click()
+                    active.get_by_role("button", name="返回引用").focus()
+                if output:
+                    page.screenshot(path=output / f"{case}-source.png")
+            else:
+                expect(active).to_contain_text(item["source_id"])
+            page.keyboard.press("Escape")
+            expect(button).to_be_focused()
+            assert dialog.locator(".cp-log").evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+        print("PASS", case, result["answer_status"], result["data_as_of"],
+              len(result.get("claims", [])), "claims", len(result["evidence"]), "sources")
+    assert not errors, errors
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:5174/")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--live", action="store_true", help="Send two read-only buyer questions to the demo")
     args = parser.parse_args()
     if args.output:
         args.output.mkdir(exist_ok=True, parents=True)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel="msedge", args=["--disable-lcd-text"])
-        for supports_memory in (True, False):
-            tab = browser.new_page(viewport={"width": 1280, "height": 760})
-            tab.set_default_timeout(7000)
-            check(tab, args.url, args.output, supports_memory)
-            tab.close()
+        if args.live:
+            check_live(browser.new_page(viewport={"width": 1280, "height": 800}), args.url, args.output)
+        else:
+            for supports_memory in (True, False):
+                tab = browser.new_page(viewport={"width": 1280, "height": 760})
+                tab.set_default_timeout(7000)
+                check(tab, args.url, args.output, supports_memory)
+                tab.close()
         browser.close()

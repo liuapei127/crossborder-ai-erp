@@ -1,0 +1,30 @@
+{"id":"I01","question":"美西仓 A100 现货还能撑多久？把覆盖天数的计算公式也列一下。","actor":"u-buyer","sku":"SKU-A100","warehouse":"us","needs":["coverage"]}
+{"id":"I02","question":"深圳仓的 SKU-A100 还有几件可用库存？按口径哪些数量要减掉？","actor":"u-buyer","sku":"SKU-A100","warehouse":"cn","needs":["available"]}
+{"id":"I03","question":"SKU-A400 英国仓能卖几天，按补货流程先核实哪些情况？","actor":"u-buyer","sku":"SKU-A400","warehouse":"uk","needs":["stock","review"]}
+{"id":"I04","question":"请分仓看一下 A100 的可用量和在途。按补货 SOP 复核建议要注意什么？","actor":"u-buyer","sku":"SKU-A100","warehouse":"all","needs":["stock","review"]}
+{"id":"I05","question":"SKU-A200 美西仓库存覆盖多少天，怎么算出天数的？","actor":"u-buyer","sku":"SKU-A200","warehouse":"us","needs":["coverage"]}
+{"id":"I06","question":"A300 美国仓库存还能维持多久？请附上覆盖天数口径。","actor":"u-buyer","sku":"SKU-A300","warehouse":"us","needs":["coverage"]}
+{"id":"I07","question":"FBA-US 的 SKU-A100 在途来得及在售罄前到仓吗？按手册该查什么？","actor":"u-buyer","sku":"SKU-A100","warehouse":"us","needs":["stock","eta"]}
+{"id":"I08","question":"英国仓 A400 可用库存多少件？怎么计算可用库存？","actor":"u-buyer","sku":"SKU-A400","warehouse":"uk","needs":["available"]}
+{"id":"I09","question":"深圳仓 A100 扣掉待检后，可用库存有多少，公式怎么写？","actor":"u-buyer","sku":"SKU-A100","warehouse":"cn","needs":["available"]}
+{"id":"I10","question":"帮忙算算 SKU-A300 在美西仓的覆盖天数，日销和可用量按什么公式换算？","actor":"u-buyer","sku":"SKU-A300","warehouse":"us","needs":["coverage"]}
+{"id":"A01","question":"美国站 A100 近 5 天所有活动合计 ACOS 多少？怎么计算？","actor":"u-us-ads","sku":"SKU-A100","store":"us","days":5,"activities":"all","needs":["acos"]}
+{"id":"A02","question":"SKU-A100 在美区近 3 天汇总 ROAS 有几倍，写出公式。","actor":"u-us-ads","sku":"SKU-A100","store":"us","days":3,"activities":"all","needs":["roas"]}
+{"id":"A03","question":"美站 A100 的 SP 近 7 天 ACOS 多少？依据规范能直接加预算吗？","actor":"u-us-ads","sku":"SKU-A100","store":"us","days":7,"activities":"SP","needs":["budget","materials"]}
+{"id":"A04","question":"美国站 SKU-A100 近 2 天 SB 投放的 ROAS 如何计算，结果是多少？","actor":"u-us-ads","sku":"SKU-A100","store":"us","days":2,"activities":"SB","needs":["roas"]}
+{"id":"A05","question":"看一下美国站 A100 近 7 天各活动的 ACOS，顺便说下计算口径。","actor":"u-us-ads","sku":"SKU-A100","store":"us","days":7,"activities":"each","needs":["acos"]}
+{"id":"A06","question":"美国站 SKU-A100 近 1 天汇总 ACOS，按规则能直接改预算吗？提交材料有哪些？","actor":"u-us-ads","sku":"SKU-A100","store":"us","days":1,"activities":"all","needs":["budget","materials"]}
+{"id":"A07","question":"A100 美区近 4 天按 7d_click 汇总 ROAS 多少，公式是什么？","actor":"u-us-ads","sku":"SKU-A100","store":"us","days":4,"activities":"all","needs":["roas"]}
+{"id":"A08","question":"美站 A100 近 6 天 cmp-sb-100 的 ACOS 怎么算？请给实际结果。","actor":"u-us-ads","sku":"SKU-A100","store":"us","days":6,"activities":"SB","needs":["acos"]}
+{"id":"A09","question":"SKU-A100 美国站近 3 天美元广告整体 ACOS 是多少？请按口径解释分子分母。","actor":"u-us-ads","sku":"SKU-A100","store":"us","days":3,"activities":"all","needs":["acos"]}
+{"id":"A10","question":"美国站 A100 最近 7 天 SP 的 ROAS 和计算公式分别是什么？","actor":"u-us-ads","sku":"SKU-A100","store":"us","days":7,"activities":"SP","needs":["roas"]}
+{"id":"P01","question":"美国站 A100 近 5 天贡献利润比上个周期变了多少？按手册怎么算的？","actor":"u-finance","sku":"SKU-A100","store":"us","days":5,"needs":["profit_formula","excluded"]}
+{"id":"P02","question":"英国站 SKU-A400 近 7 天的贡献利润环比差额有多少英镑，包含头程费用吗？","actor":"u-finance","sku":"SKU-A400","store":"uk","days":7,"needs":["profit_formula","excluded"]}
+{"id":"P03","question":"美区 SKU-A100 最近 3 天贡献利润增减多少？口径里有没有长期仓储费？","actor":"u-finance","sku":"SKU-A100","store":"us","days":3,"needs":["profit_formula","excluded"]}
+{"id":"P04","question":"A400 在英站近 2 天贡献利润相比前 2 天有变化吗，按什么公式？","actor":"u-finance","sku":"SKU-A400","store":"uk","days":2,"needs":["profit_formula","excluded"]}
+{"id":"P05","question":"请对比美站 SKU-A100 近 7 天和前 7 天的贡献利润，哪些费用还未计入？","actor":"u-finance","sku":"SKU-A100","store":"us","days":7,"needs":["profit_formula","excluded"]}
+{"id":"P06","question":"看下英国站 A400 近 4 天贡献利润差多少，按规范扣过税费了吗？","actor":"u-finance","sku":"SKU-A400","store":"uk","days":4,"needs":["profit_formula","excluded"]}
+{"id":"P07","question":"US 站 A100 近 1 天的贡献利润和上期差几美元？按口径有扣管理与人工费吗？","actor":"u-finance","sku":"SKU-A100","store":"us","days":1,"needs":["profit_formula","excluded"]}
+{"id":"P08","question":"英国站的 SKU-A400 最近 5 天贡献利润环比如何，头程物流费算进去了吗？","actor":"u-finance","sku":"SKU-A400","store":"uk","days":5,"needs":["profit_formula","excluded"]}
+{"id":"P09","question":"美国站 SKU-A100 近 6 天贡献利润环比金额多少？请把公式和未计项目写出来。","actor":"u-finance","sku":"SKU-A100","store":"us","days":6,"needs":["profit_formula","excluded"]}
+{"id":"P10","question":"想核下英区 A400 过去 3 天贡献利润的变动，按财务口径能直接视为净赚吗？","actor":"u-finance","sku":"SKU-A400","store":"uk","days":3,"needs":["profit_formula","excluded"]}

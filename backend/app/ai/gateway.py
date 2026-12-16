@@ -70,6 +70,9 @@ class ScenarioRunRequest(BaseModel):
 class ChatRequest(BaseModel):
     question: str = Field(min_length=1)
     sku_code: str | None = None
+    warehouse_id: str | None = None
+    store_id: str | None = None
+    sales_window_days: int | None = Field(default=None, ge=1, le=30)
     session_id: str | None = Field(default=None, max_length=64)
 
 
@@ -101,9 +104,11 @@ def _record_trace(
         stored_input = {k: v for k, v in input_payload.items() if k != "question"}
         stored_input["_role"] = user.role
     if scenario == chat_history.CHAT_SCENARIO:
-        stored_input = {**input_payload, "_role": user.role}
+        stored_input = {"question": input_payload.get("question"), "_role": user.role,
+                        "_scope": chat_history.scope_key(user)}
         if input_payload.get("session_id"):
             stored_input["session_id"] = chat_history.clean_session_id(input_payload["session_id"])
+    trace_response = chat_history.placeholder(trace_id, summary) if managed else response
     record = AIAnalysis(
         id=f"aia-{uuid.uuid4().hex[:10]}",
         trace_id=trace_id,
@@ -111,8 +116,7 @@ def _record_trace(
         scenario=scenario,
         input_json=json.dumps(stored_input, ensure_ascii=False),
         summary=summary,
-        response_json=(response.model_copy(update={"summary": summary, "evidence": []}).model_dump_json()
-                       if managed else response.model_dump_json()),
+        response_json=trace_response.model_dump_json(),
         model_name=response.model_used,
         prompt_version="profit-v2" if scenario == "profit_attribution" else "v1.3",
         latency_ms=latency_ms,
@@ -171,6 +175,8 @@ def run_ai_scenario(
 
     t0 = time.perf_counter()
     params = body.model_dump(exclude_none=True)
+    if scenario_key == "global_copilot" and "sales_window_days" not in body.model_fields_set:
+        params.pop("sales_window_days", None)
     # Keep omission distinct from an explicit 0 so a linked REP can supply its saved transit time.
     if "transit_days" not in body.model_fields_set:
         params.pop("transit_days", None)
@@ -181,6 +187,11 @@ def run_ai_scenario(
             raise HTTPException(422, "利润参数无效，请核对范围、天数、日期及附加字段") from exc
     if "extra" in params:
         extra = params.pop("extra")
+        if scenario_key == "global_copilot" and extra.keys() & {
+            "sku_code", "warehouse_id", "store_id", "session_id", "question", "user", "user_id", "role",
+            "sales_window_days", "currency", "attribution_window", "as_of"
+        }:
+            raise HTTPException(400, "请直接在请求中指定 Copilot 的问题和查询范围")
         params.update(extra)
 
     try:
@@ -235,7 +246,7 @@ def ai_copilot_chat(
 ):
     return run_ai_scenario(
         "global_copilot",
-        ScenarioRunRequest(question=body.question, sku_code=body.sku_code, session_id=body.session_id),
+        ScenarioRunRequest(**body.model_dump(exclude_none=True)),
         db=db,
         user=user,
     )
@@ -551,7 +562,7 @@ def list_ai_traces(
                 "user_id": r.user_id,
                 "scenario": r.scenario,
                 "summary": ("利润分析 · 请按当前权限重新查询" if r.scenario == "profit_attribution"
-                            else r.summary[:160]),
+                            else chat_history.trace_summary(r, _user)),
                 "model_name": r.model_name,
                 "prompt_version": r.prompt_version,
                 "latency_ms": r.latency_ms,

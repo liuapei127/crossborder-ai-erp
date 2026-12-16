@@ -16,7 +16,9 @@ def _citation(hit: dict) -> str:
     # An action draft required by the approval rule is not a draft of the rule.
     status_text = re.sub(r"(?:生成|创建)(?:待审批)?草稿", " ", text)
     status_text = re.sub(r'\bdraft\s+待授权', '', status_text, flags=re.I)
-    if any(_PENDING.search(field) for field in (source, heading, status_text)):
+    if hit.get("document_status"):
+        status = hit["document_status"]
+    elif any(_PENDING.search(field) for field in (source, heading, status_text)):
         status = "可能为草稿或待确认内容，请核实后再采用"
 
     # _snippet() embeds neighbor labels in the same string as document text.

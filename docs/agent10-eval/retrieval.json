@@ -1,0 +1,446 @@
+{
+  "I01": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "I02": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "I03": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "I04": {
+    "original": {
+      "missing": [
+        "stock"
+      ],
+      "absent": [
+        "stock"
+      ]
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 1
+    }
+  },
+  "I05": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "I06": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "I07": {
+    "original": {
+      "missing": [
+        "stock"
+      ],
+      "absent": [
+        "stock"
+      ]
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 1
+    }
+  },
+  "I08": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "I09": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "I10": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "A01": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "A02": {
+    "original": {
+      "missing": [
+        "roas"
+      ],
+      "absent": [
+        "roas"
+      ]
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 1
+    }
+  },
+  "A03": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "A04": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "A05": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "A06": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "A07": {
+    "original": {
+      "missing": [
+        "roas"
+      ],
+      "absent": [
+        "roas"
+      ]
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 1
+    }
+  },
+  "A08": {
+    "original": {
+      "missing": [
+        "acos"
+      ],
+      "absent": [
+        "acos"
+      ]
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 1
+    }
+  },
+  "A09": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "A10": {
+    "original": {
+      "missing": [
+        "roas"
+      ],
+      "absent": [
+        "roas"
+      ]
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 1
+    }
+  },
+  "P01": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "P02": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "P03": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "P04": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "P05": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "P06": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "P07": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "P08": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "P09": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  },
+  "P10": {
+    "original": {
+      "missing": [],
+      "absent": []
+    },
+    "rewrite": {
+      "missing": [],
+      "absent": []
+    },
+    "supplement": {
+      "missing": [],
+      "extra": 0
+    }
+  }
+}

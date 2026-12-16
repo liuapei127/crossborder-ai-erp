@@ -1,0 +1,401 @@
+{
+  "baseline": "ff4bab82725aaf79792db367d4650503ad1e1105",
+  "sha256": {
+    "backend/app/ai/graphs/copilot_graph.py": "ba5c005d4907c1b33499e722f74ec02809a4b1311128ed862d0045572e2a9a99",
+    "docs/agent10-eval/questions.jsonl": "2fb08b8f5723abf789226196718761db3aa43a366a235bcaa583f1d9bfe003e0",
+    "backend/tests/test_copilot_eval.py": "09081db2a690860274e48ce8fa9f49905acfc6c5b105cc79d0a7752cd7a6c053",
+    "backend/tests/copilot_score.py": "d32f1ce02ed3882c7c84cec2bda360fd1116afe2d1711d360c9cfc7ff1f97c75",
+    "backend/app/ai/copilot/__init__.py": "4a5dbe3d8da6f90adea941946619b37917261eedde6274107f3fb5ff3df6ddcb",
+    "backend/app/ai/copilot/evidence.py": "77763524537cba4573c278700879efdb833e580c846036276817d856f61a0848",
+    "backend/app/ai/copilot/metrics.py": "ab90540a676b0f02d34639d719b149b91834001ca0a625f0ff23577880a4b4d5",
+    "backend/app/ai/copilot/planning.py": "713de5ddee115d6f142122a77167ac40fbc8c6f2a46a0f09a6432b1860519ae9",
+    "backend/app/ai/copilot/render.py": "f06fd6749d8b84789ac0a7d9d75ca19b837a1fce4ec3cdbc13cd70bf5b87c009",
+    "backend/app/ai/copilot/retrieval.py": "9f2db20662f40bd7237abd64261d579c95cf676de3aff1fcf703514eeddd9e9c",
+    "docs/knowledge_drafts/01-业务术语与指标口径.md": "d54064384430317a7f5dfb672f050f1d55a9400d71c66770d635858161d52d54",
+    "docs/knowledge_drafts/02-库存与补货SOP.md": "23a3420eec8278b1b8496faa62fa123d0239af5cdc2a087cfa61cc708e40911d",
+    "docs/knowledge_drafts/03-广告指标与预算调整规则.md": "42295d34676a812cfc722acb02aad4e38af28fc8f1c0593db53970237aad379b"
+  },
+  "daily": {
+    "end": "2026-12-10",
+    "SKU-A100": 5.29,
+    "SKU-A200": 3.0,
+    "SKU-A300": 6.0,
+    "SKU-A400": 4.0
+  },
+  "answers": {
+    "A": {
+      "passed": 0,
+      "by_topic": {
+        "I": 0,
+        "A": 0,
+        "P": 0
+      },
+      "errors": {
+        "tools": 21,
+        "scope": 30,
+        "facts": 30,
+        "complete": 30,
+        "binding": 30,
+        "sources": 30,
+        "support": 30,
+        "boundary": 13
+      },
+      "supplement": 0,
+      "fallback": 24,
+      "routes": {
+        "knowledge_rag": 7,
+        "erp_cross_domain": 23
+      },
+      "latency_ms": [
+        26.33,
+        41.11
+      ]
+    },
+    "B": {
+      "passed": 29,
+      "by_topic": {
+        "I": 10,
+        "A": 9,
+        "P": 10
+      },
+      "errors": {
+        "scope": 1,
+        "facts": 1,
+        "binding": 1,
+        "sources": 1,
+        "support": 1
+      },
+      "supplement": 6,
+      "fallback": 1,
+      "routes": {
+        "joint": 29,
+        "erp_cross_domain": 1
+      },
+      "latency_ms": [
+        30.91,
+        60.162
+      ]
+    }
+  },
+  "gates": {
+    "quality": true,
+    "read_only": true,
+    "joint_p95": true,
+    "single_p95": false
+  },
+  "first_graph_ms": {
+    "A": {
+      "route": 2.075,
+      "erp": 17.993,
+      "render": 0.55,
+      "total": 37.722
+    },
+    "B": {
+      "route": 8.833,
+      "erp": 18.847,
+      "render": 0.298,
+      "total": 51.433
+    }
+  },
+  "forbidden": {},
+  "remote_calls": 0,
+  "remote_tokens": 0,
+  "timing_columns": [
+    "path",
+    "arm",
+    "iteration",
+    "case",
+    "route",
+    "supplement",
+    "offline_fallback",
+    "route_ms",
+    "erp_ms",
+    "search_ms",
+    "render_ms",
+    "total_ms"
+  ],
+  "perf": {
+    "knowledge": {
+      "A": {
+        "n": 100,
+        "supplement": 0,
+        "fallback": 0,
+        "routes": {
+          "knowledge_rag": 100
+        },
+        "route": [
+          0.063,
+          0.106
+        ],
+        "erp": null,
+        "search": [
+          7.004,
+          13.202
+        ],
+        "render": [
+          0.369,
+          0.679
+        ],
+        "total": [
+          14.251,
+          27.657
+        ]
+      },
+      "B": {
+        "n": 100,
+        "supplement": 0,
+        "fallback": 0,
+        "routes": {
+          "knowledge_rag": 100
+        },
+        "route": [
+          0.102,
+          0.212
+        ],
+        "erp": null,
+        "search": [
+          8.843,
+          14.046
+        ],
+        "render": [
+          0.374,
+          0.708
+        ],
+        "total": [
+          19.283,
+          32.72
+        ]
+      }
+    },
+    "erp": {
+      "A": {
+        "n": 100,
+        "supplement": 0,
+        "fallback": 100,
+        "routes": {
+          "erp_cross_domain": 100
+        },
+        "route": [
+          0.066,
+          0.125
+        ],
+        "erp": [
+          5.06,
+          8.366
+        ],
+        "search": null,
+        "render": [
+          0.107,
+          0.153
+        ],
+        "total": [
+          11.347,
+          18.818
+        ]
+      },
+      "B": {
+        "n": 100,
+        "supplement": 0,
+        "fallback": 100,
+        "routes": {
+          "erp_cross_domain": 100
+        },
+        "route": [
+          0.973,
+          1.559
+        ],
+        "erp": [
+          4.882,
+          7.99
+        ],
+        "search": null,
+        "render": [
+          0.106,
+          0.175
+        ],
+        "total": [
+          14.636,
+          23.192
+        ]
+      }
+    },
+    "I": {
+      "A": {
+        "n": 100,
+        "supplement": 0,
+        "fallback": 60,
+        "routes": {
+          "knowledge_rag": 40,
+          "erp_cross_domain": 60
+        },
+        "route": [
+          0.071,
+          0.116
+        ],
+        "erp": [
+          5.639,
+          8.367
+        ],
+        "search": [
+          6.608,
+          11.939
+        ],
+        "render": [
+          0.134,
+          0.655
+        ],
+        "total": [
+          12.942,
+          20.215
+        ]
+      },
+      "B": {
+        "n": 100,
+        "supplement": 20,
+        "fallback": 0,
+        "routes": {
+          "joint": 100
+        },
+        "route": [
+          1.272,
+          1.986
+        ],
+        "erp": [
+          5.362,
+          13.236
+        ],
+        "search": [
+          8.415,
+          15.913
+        ],
+        "render": [
+          1.952,
+          3.918
+        ],
+        "total": [
+          28.562,
+          55.409
+        ]
+      }
+    },
+    "A": {
+      "A": {
+        "n": 100,
+        "supplement": 0,
+        "fallback": 90,
+        "routes": {
+          "erp_cross_domain": 80,
+          "knowledge_rag": 20
+        },
+        "route": [
+          1.478,
+          2.15
+        ],
+        "erp": [
+          12.24,
+          21.852
+        ],
+        "search": [
+          4.424,
+          8.676
+        ],
+        "render": [
+          0.121,
+          0.354
+        ],
+        "total": [
+          19.398,
+          32.18
+        ]
+      },
+      "B": {
+        "n": 100,
+        "supplement": 40,
+        "fallback": 10,
+        "routes": {
+          "joint": 90,
+          "erp_cross_domain": 10
+        },
+        "route": [
+          2.54,
+          3.619
+        ],
+        "erp": [
+          3.604,
+          7.257
+        ],
+        "search": [
+          8.329,
+          13.36
+        ],
+        "render": [
+          1.837,
+          2.864
+        ],
+        "total": [
+          26.088,
+          38.665
+        ]
+      }
+    },
+    "P": {
+      "A": {
+        "n": 100,
+        "supplement": 0,
+        "fallback": 90,
+        "routes": {
+          "erp_cross_domain": 90,
+          "knowledge_rag": 10
+        },
+        "route": [
+          0.069,
+          0.128
+        ],
+        "erp": [
+          23.348,
+          38.266
+        ],
+        "search": [
+          6.317,
+          8.656
+        ],
+        "render": [
+          0.246,
+          0.533
+        ],
+        "total": [
+          29.629,
+          50.382
+        ]
+      },
+      "B": {
+        "n": 100,
+        "supplement": 0,
+        "fallback": 0,
+        "routes": {
+          "joint": 100
+        },
+        "route": [
+          1.645,
+          2.244
+        ],
+        "erp": [
+          4.536,
+          7.146
+        ],
+        "search": [
+          7.649,
+          13.298
+        ],
+        "render": [
+          1.877,
+          3.422
+        ],
+        "total": [
+          26.465,
+          48.381
+        ]
+      }
+    }
+  }
+}

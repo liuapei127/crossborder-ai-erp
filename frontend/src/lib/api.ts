@@ -150,6 +150,11 @@ export function exportCsv(filename: string, headers: string[], rows: (string | n
 
 export interface EvidenceItem {
   evidence_id?: string | null;
+  scope?: string | null;
+  as_of?: string | null;
+  document_version?: string | null;
+  document_status?: string | null;
+  heading?: string | null;
   source_type: string;
   source_id: string;
   metric: string;
@@ -192,6 +197,11 @@ export interface DraftRef {
 
 export interface AIScenarioResponse {
   profit_analysis?: import("@/components/ai/ProfitAnalysisPanel").ProfitAnalysis | null;
+  route?: string | null;
+  answer_status?: "answered" | "partial" | "clarify" | "refused" | "denied" | null;
+  evidence_checks?: { need: string; status: "supported" | "missing" | "stale" | "conflict" | "provisional"; evidence_ids: string[] }[];
+  missing_items?: string[];
+  claims?: { kind: "fact" | "reference" | "recommendation"; text: string; evidence_ids: string[] }[];
   success: boolean;
   demo: boolean;
   scenario: string;

@@ -5,18 +5,30 @@ from __future__ import annotations
 图结构：
   START -> classify_intent
     ├─ (rag)  -> run_hybrid_rag -> synthesize_answer -> END
+    ├─ (joint) -> joint_facts -> run_hybrid_rag -> verify_evidence -> render_joint -> END
     └─ (erp)  -> run_erp_tools  -> synthesize_answer -> END
 """
 
 import re
 import json
 from datetime import date
-from typing import Any, Literal, TypedDict
+from functools import cache, partial
+from time import perf_counter
+from typing import Any, NamedTuple, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import get_runtime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.ai.chat_history import scope_key
+from app.ai.copilot.evidence import missing_query
+from app.ai.copilot.metrics import ADS, MetricPlan, metric_intent, metric_plan, requested_stores, scoped_metrics
+from app.ai.copilot.retrieval import lookup, merge_hits, revalidate
+from app.ai.copilot.planning import (
+    GUIDANCE, OTHER_DOMAIN, STOCK as _STOCK, InventoryPlan, inventory_plan, sku_codes, warehouse_ids,
+)
+from app.ai.copilot.render import joint_answer
 from app.ai.llm import invoke_qwen_text
 from app.ai.memory import (
     append_session_turn,
@@ -24,15 +36,18 @@ from app.ai.memory import (
     format_history_for_prompt,
     get_session_history,
 )
-from app.ai.rag.library import search_library
+from app.ai.rag import library
 from app.ai.rag.grounding import extract_answer, lead_excerpt, select_answer
 from app.ai.rag.followup import resolve_followup
 from app.ai.rag.hybrid_rag import POLICY_TOPICS
 from app.domains.finance_rma.profit import describe as describe_profit
 from app.ai.registry import agent_registry, tool_registry
 from app.ai.schemas import AIScenarioResponse, EvidenceItem, FindingItem, GraphStepTrace, RecommendationItem
+from app.core.config import settings
 from app.core.security import UserContext
 from app.models.entities import Listing, SKU
+
+search_library = partial(library.search_library, include_stale=True)
 
 
 class CopilotState(TypedDict, total=False):
@@ -42,12 +57,21 @@ class CopilotState(TypedDict, total=False):
     history: list[dict[str, Any]]
     retrieval_query: str
     topic: str
-    document_version: str
-    store_hint: str | None
+    document_versions: tuple[str, ...]
+    deadline: float
+    evidence_checks: list
+    claims: list
+    missing_items: list[str]
+    store_id: str | None
+    sales_window_days: int | None
     profit_scope: dict
     profit_analysis: dict
+    warehouse_id: str | None
+    fba_only: bool
+    plan: InventoryPlan | MetricPlan | None
+    intent: str
+    answer_status: str
     data_as_of: str
-    intent: Literal["knowledge_rag", "erp_cross_domain", "permission_denied"]
     permission_error: str | None
     tool_outputs: dict[str, Any]
     rag_result: dict[str, Any]
@@ -59,11 +83,6 @@ class CopilotState(TypedDict, total=False):
     model_used: str
     confidence: float
     limitations: list[str]
-
-
-def _extract_sku(question: str) -> str | None:
-    match = re.search(r"SKU-[A-Z0-9]+", question.upper())
-    return match.group(0) if match else None
 
 
 def sku_in_scope(db: Session, user: UserContext, code: str) -> bool:
@@ -89,7 +108,7 @@ def _permission_error(db: Session, user: UserContext, q: str, sku: str | None) -
                            (r"美国|美区|美站|美元|usd|(?<![a-z])us(?![a-z])", "store-amz-us")):
         if re.search(pattern, q, re.I) and not user.can_access_store(store):
             return "当前岗位无权查询该店铺数据。"
-    codes = {f"SKU-{code}" for code in re.findall(r"(?<![A-Z0-9])(A\d{3})(?![A-Z0-9])", q.upper())}
+    codes = sku_codes(q)
     if sku:
         codes.add(sku)
     if any(not sku_in_scope(db, user, code) for code in codes):
@@ -97,7 +116,13 @@ def _permission_error(db: Session, user: UserContext, q: str, sku: str | None) -
     return None
 
 
-_STOCK = re.compile(r'库存|在途|在路上|到货|到仓|断货|缺货|可售|库龄|滞销|补货|覆盖天数|(?:卖|撑|维持|够用|覆盖)(?:几天|多久|多少天)|能否赶上|来得及')
+def _stock_scope(items, state, db, user):
+    return [row for row in items
+            if (not state.get("sku_code") or row["sku_code"] == state["sku_code"])
+            and (not state.get("warehouse_id") or row.get("warehouse_id") == state["warehouse_id"])
+            and (not state.get("fba_only") or row.get("stock_pool") == "B_FBA")
+            and user.can_access_warehouse(row.get("warehouse_id"))
+            and sku_in_scope(db, user, row["sku_code"])]
 
 
 def _stock_facts(row: dict, focus: str) -> str:
@@ -130,11 +155,35 @@ def _stock_summary(inv: dict, focus: str) -> str:
     return '\n'.join(lines)
 
 
-def build_copilot_graph(db: Session, user: UserContext):
+class CopilotContext(NamedTuple):
+    db: Session | None
+    user: UserContext
+
+
+def build_copilot_graph(db: Session | None, user: UserContext):
+    """Bound, uncached graph for direct node probes and standalone callers."""
+    return _compile_graph(CopilotContext(db, user))
+
+
+@cache
+def _shared_graph():
+    # Cache topology only. No checkpointer, user, DB session, history or retrieved text.
+    return _compile_graph(None)
+
+
+def _compile_graph(bound: CopilotContext | None):
+    def context() -> CopilotContext:
+        return bound if bound is not None else get_runtime(CopilotContext).context
+
     def classify_intent(state: CopilotState) -> CopilotState:
+        db, user = context()
         q = state["question"]
         q_lower = q.lower()
-        explicit_sku = (state.get("sku_code") or _extract_sku(q) or "").upper() or None
+        codes = sku_codes(q)
+        selected = (state.get("sku_code") or "").strip().upper()
+        if selected:
+            codes.add("SKU-" + selected if re.fullmatch(r"A\d{3}", selected) else selected)
+        explicit_sku = next(iter(codes), None)
         history = state.get("history") or []
         trace = list(state.get("graph_trace", []))
 
@@ -147,38 +196,130 @@ def build_copilot_graph(db: Session, user: UserContext):
         inherited_sku = None
         global_query = re.search(r"全局|全部|所有|全店|全站|其他商品|其它商品", q)
         last = history[-1] if history else {}
+        prior_metric = last.get("metric_scope", {}) if not global_query and not explicit_sku else {}
         topic = last.get('topic', '')
         followup = None
         if topic and not explicit_sku and not global_query:
             followup = resolve_followup(q, topic)
         procedure = re.search(r'送审|报批|审批要求|能一起上架|能重新卖|需要哪些材料|怎么申请', q)
+        refers_to_doc = re.search(r"(?:刚才|上面|那份|这份|之前).*(?:SOP|手册|文档|制度|条款)", q, re.I)
+        if topic and refers_to_doc and not sku_codes(q):
+            followup = f"{topic} {q}"
+            sku = None
         if followup or (not explicit_sku and (is_policy or (procedure and not live))):
             is_pure_knowledge = True
+        stock = bool(_STOCK.search(q))
+        stock_joint = bool(stock and GUIDANCE.search(q) and not followup and (
+            explicit_sku or live or re.search(r"它|这款|该商品|还能卖|能撑|能赶|还剩|多少件|还有多少", q)
+        ))
+        domain = None if followup else metric_intent(
+            q, scoped=bool(explicit_sku or live or (prior_metric and re.search(r"它|这款|那|多少|怎么", q))),
+            previous=prior_metric)
+        joint = stock_joint or bool(domain)
+        if joint:
+            is_pure_knowledge = False
 
-        if not sku and not is_pure_knowledge and history and not global_query:
-            if _STOCK.search(q) or re.search(r"它|这个|这款|该|那|呢|利润|广告|退货|延误|多少|为什么|怎么样", q):
+        platform_id = re.search(r"MSKU|ASIN|FNSKU", q, re.I)
+        if not sku and not is_pure_knowledge and history and not global_query and not platform_id:
+            if domain or _STOCK.search(q) or re.search(r"它|这个|这款|该|那|呢|利润|广告|退货|延误|多少|为什么|怎么样", q):
                 inherited_sku = extract_recent_sku(history)
                 sku = inherited_sku
 
-        denial = _permission_error(db, user, followup or q, sku)
+        warehouses = warehouse_ids(q) if stock else set()
+        if state.get("warehouse_id"):
+            warehouses.add(state["warehouse_id"])
+        inherit_scope = inherited_sku and not warehouses and not re.search(r"所有仓|全部仓|分仓|各仓|FBA", q, re.I)
+        if stock and inherit_scope and last.get("warehouse_id"):
+            warehouses.add(last["warehouse_id"])
+        warehouse = next(iter(warehouses), None)
+        fba_only = bool(stock and (re.search(r"FBA", q, re.I) or (inherit_scope and last.get("fba_only"))))
+        denial = _permission_error(db, user, q, sku)
+        if not denial and followup:
+            denial = _permission_error(db, user, followup, sku)
+        if any(not user.can_access_warehouse(w) for w in warehouses):
+            denial = "当前岗位无权查询该仓库。"
+        stores = requested_stores(q, state.get("store_id"))
+        if any(not user.can_access_store(s) for s in stores):
+            denial = "当前岗位无权查询该店铺数据。"
+        if domain == "ads" and (not user.can_access_module("ads") or not user.can_view_money):
+            denial = "当前岗位无权查看广告金额。"
+        profit_access = user.can_access_module("finance") or (user.role == "pm" and user.can_access_module("ai_workbench"))
+        if domain == "profit" and (not user.can_view_cost or not user.can_view_money or not profit_access):
+            denial = "当前岗位无权查看贡献利润。"
+        if stock_joint and (not user.can_access_module("inventory") or
+                      (user.role != "admin" and not user.allowed_warehouse_ids)):
+            denial = "当前岗位无权查询库存明细。"
+        plan = inventory_plan(q, sku, warehouse, fba_only) if stock_joint and sku else None
+        if not is_pure_knowledge and re.search(r"轨迹|跟踪号|运单号|承运商|物流明细", q) and not user.can_access_module("logistics"):
+            denial = "当前岗位无权查询物流明细。"
         if denial:
             msg = f"【演示数据】权限拒绝（403）：{denial}"
             trace.append({"node": "classify_intent", "status": "denied", "summary": denial})
             return {"intent": "permission_denied", "permission_error": msg, "sku_code": sku, "graph_trace": trace}
 
+        def stop(message, route="clarify"):
+            trace.append({"node": "classify_intent", "status": route, "summary": message})
+            return {"intent": route, "sku_code": None, "graph_trace": trace,
+                    "answer_status": "clarify" if route == "clarify" else "refused",
+                    "summary": "【演示数据】" + message, "model_used": "local-router", "confidence": 0.0}
+
+        if len(codes) > 1 or len(warehouses) > 1 or (warehouse == "wh-sz-cn" and fba_only):
+            return stop("请明确本次要查询的一个 SKU 和仓库，或选择分仓查询。")
+        if refers_to_doc and not topic:
+            return stop("无法确认原文档，请说明业务主题并重新查询当前版本。")
+        if stock and not sku and not global_query and not is_pure_knowledge and (
+            joint or platform_id or re.search(r"它|这款|该商品|这个商品|还能卖|能撑几天|够用多久", q)
+        ):
+            return stop("请提供一个明确的内部 SKU，例如 SKU-A100，我会重新核对库存。")
+        if stock and sku and db is not None and db.scalar(select(SKU.id).where(SKU.sku_code == sku)) is None:
+            return stop("未找到对应商品，请核对内部 SKU。")
+        if domain and (stock or warehouse or domain == "mixed"):
+            return stop("请分别查询库存、广告和贡献利润，每次选择一个业务主题。")
+        if domain and not sku:
+            return stop("请提供一个内部 SKU，以便核对所选报表和手册。")
+        if stock_joint and (not sku or OTHER_DOMAIN.search(q)):
+            return stop("请先选择一个 SKU 单独查询库存和补货依据，其他业务请分开提问。")
+        if stock_joint and (state.get("store_id") or re.search(r"[美英]国?站", q)) and not warehouse:
+            return stop("库存按仓库记录。请指定目标仓库，或去掉站点条件按授权仓库分别查询。")
+        enabled = settings.copilot_joint_enabled
+        if joint and (enabled is False or (enabled is None and settings.app_env not in {"demo", "test"})):
+            return stop("当前未开启联合问答，请分开查询业务数据和手册。")
+        if domain:
+            if domain != prior_metric.get("domain"):
+                prior_metric = {}
+            try:
+                plan = metric_plan(db, user, q, domain, sku, stores, state.get("sales_window_days"), prior_metric)
+            except ValueError as exc:
+                return stop(str(exc))
+            if db is not None and not db.scalar(
+                select(Listing.id).join(SKU, SKU.id == Listing.sku_id)
+                .where(Listing.store_id == plan.store_id, SKU.sku_code == sku).limit(1)
+            ):
+                return stop("所选店铺没有对应的商品映射，请核对 SKU 和店铺。")
+        elif not stock and ADS.search(q) and not is_pure_knowledge and len(stores) > 1:
+            return stop("请明确一个店铺，或核对问题和所选店铺是否一致。")
+
         # Decide between Knowledge RAG vs Live ERP Cross-Domain Tools
         rag_keywords = ["是什么", "口径", "公式", "流程", "定义", "制度", "规范", "政策", "名词", "区别", "怎么算", "fba", "rma", "msku", "fnsku", "spu", "asin"]
         erp_keywords = ["sku-", "利润", "广告", "acos", "库存", "断货", "补货", "退货", "退款", "销量", "延误", "eta", "订单", "下降", "异常"]
-        is_erp = bool(sku) or any(k in q_lower for k in erp_keywords)
+        is_erp = bool(sku) or stock or any(k in q_lower for k in erp_keywords)
         is_rag = any(k in q_lower for k in rag_keywords) and not bool(sku)
 
-        intent: Literal["knowledge_rag", "erp_cross_domain"] = "knowledge_rag" if (is_rag and not is_erp) else "erp_cross_domain"
+        intent = "knowledge_rag" if (is_rag and not is_erp) else "erp_cross_domain"
         # Policy questions stay in the knowledge route even when phrased as
         # "how much" or "how many"; live ERP metrics must name an ERP domain.
         if is_policy and not explicit_sku and not any(k in q_lower for k in erp_keywords):
             intent = "knowledge_rag"
         elif is_pure_knowledge:
             intent = "knowledge_rag"
+        if joint:
+            intent = "joint"
+        elif not is_erp and intent != "knowledge_rag":
+            return stop("当前支持 ERP 业务查询和手册问答，请提供具体的业务问题。", "unsupported")
+        elif intent == "erp_cross_domain" and not stock and not (inherited_sku and last.get("profit_scope")) and not re.search(
+            r"利润|财务|归因|成本|销量|销售异常|广告|acos|roas|退货|退款|售后|延误|eta|物流", q_lower
+        ):
+            return stop("请明确想查看的指标，例如可售库存、广告表现或退货情况。")
 
         mem_note = f" · 继承短期记忆 {inherited_sku}" if inherited_sku else ""
         if followup:
@@ -189,24 +330,51 @@ def build_copilot_graph(db: Session, user: UserContext):
                 topic = topic.partition('；质检状态：')[0] + '；质检状态：' + grade[0]
                 followup = f'{topic} {q}'
         trace.append({"node": "classify_intent", "status": "ok", "summary": f"路由至 {intent}（识别 SKU={sku or '全局'}{mem_note}）"})
+        retrieval_query = followup or q
+        pin = bool(followup or refers_to_doc)
+        if isinstance(plan, MetricPlan):
+            trace.append({"node": "metric_plan", "status": "ok",
+                          "summary": f"{plan.store_id} · {plan.measure} · 近 {plan.days} 天 · 核对 {len(plan.needs)} 项依据"})
+            if prior_metric and prior_metric["store_id"] == plan.store_id:
+                pin = True
+                retrieval_query = f"{plan.topic} {plan.measure} {q}"
+        elif plan:
+            pin = pin or bool(inherited_sku and not last.get("metric_scope"))
+            scope = plan.warehouse_id or ("授权 FBA 仓" if plan.fba_only else "全部授权仓")
+            tasks = "库存和到货风险" if plan.check_eta else "库存"
+            trace.append({"node": "inventory_plan", "status": "ok",
+                          "summary": f"按{scope}查询{tasks}，核对 {len(plan.needs)} 项手册依据"})
+        store_id = state.get("store_id")
+        if isinstance(plan, MetricPlan):
+            store_id = plan.store_id
+        elif len(stores) == 1 and not stock:
+            store_id = next(iter(stores))
         return {"intent": intent, "sku_code": sku, "graph_trace": trace,
-                "retrieval_query": followup or q, "topic": topic if followup else q,
-                "document_version": last.get('document_version', '') if followup else ''}
+                "store_id": store_id,
+                "warehouse_id": warehouse, "fba_only": fba_only,
+                "plan": plan,
+                "retrieval_query": retrieval_query, "topic": topic if followup else q,
+                "document_versions": tuple(last.get("document_versions", ())) if pin else ()}
 
     def run_hybrid_rag(state: CopilotState) -> CopilotState:
-        res = search_library(state['retrieval_query'], user, top_k=4)
-        previous = state.get('document_version')
-        if previous:
-            # Do not answer a follow-up from a different document after revocation.
-            matching = [h for h in res['hits'] if h['chunk_id'].partition('#')[0] == previous]
-            res = {**res, 'hits': matching, 'found': bool(matching)}
+        user = context().user
+        res = lookup(search_library, state["retrieval_query"], user, state["document_versions"],
+                     state.get("deadline") if state.get("plan") else None)
         trace = list(state.get("graph_trace", []))
+        if state.get("plan"):
+            trace.append({"node": "run_hybrid_rag", "status": "ok" if res["found"] else "missing",
+                          "summary": f"{res['rag_backend']} · 本轮召回 {len(res['hits'])} 条知识候选 · {res['elapsed_ms']} ms"})
+            return {"rag_result": res, "graph_trace": trace}
+        res = revalidate(res, user)
         evidence: list[dict[str, Any]] = []
         if res["found"]:
             for h in res["hits"]:
                 evidence.append({
                     "source_type": "rag_document",
                     "source_id": h["chunk_id"],
+                    "document_version": h.get("document_version"),
+                    "document_status": h.get("document_status"),
+                    "heading": h["heading"],
                     "metric": f"{h['source_file']} · {h['heading']}",
                     "value": h["snippet"],
                     "calculation_note": f"{res['rag_backend']} · {res['retrieval_mode']} · BM25={h['bm25_score']}, Vec={h['vector_score']}, RRF={h['rrf_score']}",
@@ -216,7 +384,74 @@ def build_copilot_graph(db: Session, user: UserContext):
             trace.append({"node": "run_hybrid_rag", "status": "refused", "summary": "知识库无相关依据，触发安全拒答"})
         return {"rag_result": res, "evidence": evidence, "graph_trace": trace}
 
+    def joint_facts(state: CopilotState) -> CopilotState:
+        db, user = context()
+        plan = state["plan"]
+        trace = list(state["graph_trace"])
+        outputs = {}
+        # Fixed allow-list. The question and the documents cannot supply tool names.
+        if isinstance(plan, MetricPlan):
+            tools = [plan.tool]
+            args = plan.arguments()
+        else:
+            tools = ["get_sku_inventory"]
+            if plan.check_eta:
+                tools.append("get_shipment_eta_risks")
+            args = dict(sku_code=plan.sku_code, warehouse_id=plan.warehouse_id)
+        for name in tools:
+            started = perf_counter()
+            try:
+                if started >= state["deadline"]:
+                    raise TimeoutError
+                result = tool_registry.invoke(name, db=db, user=user, **args)
+            except (TimeoutError, ConnectionError):
+                trace.append({"node": f"tool:{name}", "status": "timeout", "summary": "查询超时或暂不可用"})
+                break
+            if isinstance(plan, MetricPlan):
+                outputs[name] = scoped_metrics(plan, result)
+            else:
+                outputs[name] = {"items": _stock_scope(result["items"], state, db, user), "as_of": result["as_of"]}
+            rows = outputs[name]["items"]
+            elapsed = round((perf_counter() - started) * 1000)
+            trace.append({"node": f"tool:{name}", "status": "ok", "summary": f"已核对 {len(rows)} 条授权记录 · {elapsed} ms"})
+        return {"tool_outputs": outputs, "graph_trace": trace}
+
+    def verify_evidence(state: CopilotState) -> CopilotState:
+        user = context().user
+        # This node has no edge back to ERP. A supplement can only fill a knowledge gap.
+        rag = revalidate(state["rag_result"], user, joint=True)
+        trace = list(state["graph_trace"])
+        original = state["retrieval_query"]
+        query = missing_query(state["plan"], rag, original)
+        is_metric = isinstance(state["plan"], MetricPlan)
+        node = "supplement_metric" if is_metric else "supplement_stock"
+        source = state["plan"].tool if is_metric else "get_sku_inventory"
+        if (query and query != original and not rag.get("unavailable")
+                and state["tool_outputs"].get(source, {}).get("items")):
+            if perf_counter() >= state["deadline"]:
+                trace.append({"node": node, "status": "skipped", "summary": "已达到本轮查询时限"})
+            else:
+                extra = lookup(search_library, query, user, state["document_versions"], state["deadline"],
+                               supplement=True)
+                before = len(rag["hits"])
+                rag = merge_hits(rag, extra)
+                trace.append({"node": node, "status": "unavailable" if extra.get("unavailable") else "ok",
+                              "summary": f"{extra['rag_backend']} · 补查一次，新增 {len(rag['hits']) - before} 条候选 · {extra['elapsed_ms']} ms"})
+        return {"rag_result": rag, "graph_trace": trace}
+
+    def render_joint(state: CopilotState) -> CopilotState:
+        user = context().user
+        rag = revalidate(state["rag_result"], user, joint=True)
+        answer = joint_answer(state["plan"], state["tool_outputs"], rag, user)
+        checks = " · ".join(f"{c.need}={c.status}" for c in answer["evidence_checks"])
+        answer["graph_trace"] = [*state["graph_trace"],
+                                 {"node": "verify_evidence", "status": answer["answer_status"], "summary": checks},
+                                 {"node": "render_joint", "status": answer["answer_status"],
+                                  "summary": "本地核对业务事实和可见文档，未调用外部模型"}]
+        return answer
+
     def run_erp_tools(state: CopilotState) -> CopilotState:
+        db, user = context()
         q = state["question"].lower()
         sku = state.get("sku_code")
         trace = list(state.get("graph_trace", []))
@@ -247,10 +482,12 @@ def build_copilot_graph(db: Session, user: UserContext):
                                               "model_used","confidence","data_as_of","profit_analysis"})
             return {**parts, "profit_scope": answer.profit_analysis["scope"],
                     "graph_trace": trace + [s.model_dump() for s in answer.graph_trace]}
-        if any(k in q for k in ["利润", "财务", "归因", "成本"]) or ('下降' in q and not stock_question):
-            called_tools.extend(["get_profit_breakdown", "get_ad_metrics", "get_return_insights"])
-        if stock_question or 'sku-' in q:
+        if re.search(r"利润|财务|成本", q) or (not ADS.search(q) and not stock_question and re.search(r"归因|下降", q)):
+            called_tools.append("get_profit_breakdown")
+        if stock_question:
             called_tools.append("get_sku_inventory")
+        if not stock_question and ("销量" in q or "销售异常" in q) and user.can_access_module("sales"):
+            called_tools.append("get_sku_sales_metrics")
         if any(k in q for k in ["广告", "acos", "roas"]):
             called_tools.append("get_ad_metrics")
         if any(k in q for k in ["退货", "退款", "售后"]):
@@ -258,7 +495,7 @@ def build_copilot_graph(db: Session, user: UserContext):
         if any(k in q for k in ["延误", "eta", "物流"]):
             called_tools.append("get_shipment_eta_risks")
         if not called_tools:
-            called_tools = ["get_profit_breakdown", "get_sku_inventory", "get_ad_metrics"]
+            raise PermissionError("当前岗位无权查询该业务指标")
 
         # Deduplicate while preserving order
         seen: set[str] = set()
@@ -272,13 +509,23 @@ def build_copilot_graph(db: Session, user: UserContext):
             if tname == "get_ad_metrics" and (not user.can_view_money or not user.can_access_module("ads")):
                 continue
             kwargs = {"sku_code": sku} if sku else {}
+            if tname in {"get_sku_inventory", "get_shipment_eta_risks"} and state.get("warehouse_id"):
+                kwargs["warehouse_id"] = state["warehouse_id"]
+            if tname in {"get_ad_metrics", "get_sku_sales_metrics", "get_profit_breakdown"} and state.get("store_id"):
+                kwargs["store_id"] = state["store_id"]
             res = tool_registry.invoke(tname, db=db, user=user, **kwargs)
             if tname in {"get_sku_inventory", "get_shipment_eta_risks"}:
-                res["items"] = [it for it in res["items"] if sku_in_scope(db, user, it["sku_code"])]
+                res["items"] = _stock_scope(res["items"], state, db, user)
             outputs[tname] = res
             trace.append({"node": f"tool:{tname}", "status": "ok", "summary": f"白名单工具 {tname} 返回权限过滤后的业务事实"})
 
         # Extract grounded evidence & key findings
+        if "get_sku_sales_metrics" in outputs:
+            sales = outputs["get_sku_sales_metrics"]
+            for item in sales["items"]:
+                evidence.append(dict(source_type="domain_tool", source_id="get_sku_sales_metrics",
+                                     metric=f"{item['sku_code']}@{item['store_id']} 近七天销量",
+                                     value=item["recent_7d_qty"], unit="件", time_range=sales["date_range"]))
         if "get_profit_breakdown" in outputs:
             pb = outputs["get_profit_breakdown"]
             for it in pb.get("items", [])[:3]:
@@ -341,7 +588,7 @@ def build_copilot_graph(db: Session, user: UserContext):
                         "sku_code": it["sku_code"],
                     })
                     recs.append({
-                        "action": f"对 {it['sku_code']} 发起 Agent 12 智能补货并生成待审批采购草稿",
+                        "action": f"对 {it['sku_code']} 运行 Agent 12 只读补货诊断，核对收货仓后再确认拟单",
                         "priority": "P0",
                         "rationale": f"当前可用库存覆盖天数（{it['cover_days']} 天）远低于采购交期",
                         "requires_approval": True,
@@ -366,6 +613,7 @@ def build_copilot_graph(db: Session, user: UserContext):
         }
 
     def synthesize_answer(state: CopilotState) -> CopilotState:
+        user = context().user
         trace = list(state.get("graph_trace", []))
         intent = state["intent"]
 
@@ -383,8 +631,13 @@ def build_copilot_graph(db: Session, user: UserContext):
         if intent == "knowledge_rag":
             rag = state.get("rag_result", {})
             if not rag.get("found"):
+                reason = f"当前可见文档中未找到与「{state['question']}」相关的可靠依据。"
+                if rag.get("stale"):
+                    reason = "原文档版本已变化、不可见或未能核实，请重新查询当前版本。"
+                elif rag.get("unavailable"):
+                    reason = "知识检索暂不可用，请稍后重试。"
                 return {
-                    "summary": f"【演示数据 · 知识库拒答】当前可见文档中未找到与「{state['question']}」相关的可靠依据。",
+                    "summary": f"【演示数据 · 知识库拒答】{reason}",
                     "model_used": "rag-refusal-guard",
                     "confidence": 0.95,
                     "limitations": ["知识库无命中依据时严格拒答"],
@@ -393,6 +646,11 @@ def build_copilot_graph(db: Session, user: UserContext):
             hits = rag["hits"]
             fallback = lead_excerpt(state['retrieval_query'], hits) + extract_answer(hits)
             if any(h["chunk_id"].startswith("kb_") for h in hits):
+                if re.search(r"正式|批准|生效|公司统一|强制", state["question"]):
+                    note = "仅有参考资料，无法确认正式生效的制度。"
+                    return {"summary": note + "\n" + fallback, "model_used": "local-document-extract",
+                            "answer_status": "partial", "missing_items": [note], "limitations": [note],
+                            "confidence": 0.5, "graph_trace": trace}
                 return {"summary": fallback, "model_used": "local-document-extract", "confidence": 0.85,
                         "limitations": ["上传资料仅在本地摘录，不发送到外部模型"], "graph_trace": trace}
             raw, model_used = invoke_qwen_text(
@@ -491,15 +749,22 @@ def build_copilot_graph(db: Session, user: UserContext):
         }
 
     def route_after_classify(state: CopilotState) -> str:
+        if state["intent"] in {"clarify", "unsupported"}:
+            return END
         if state["intent"] == "permission_denied":
             return "synthesize_answer"
+        if state["intent"] == "joint":
+            return "joint_facts"
         if state["intent"] == "knowledge_rag":
             return "run_hybrid_rag"
         return "run_erp_tools"
 
-    builder = StateGraph(CopilotState)
+    builder = StateGraph(CopilotState, context_schema=CopilotContext)
     builder.add_node("classify_intent", classify_intent)
     builder.add_node("run_hybrid_rag", run_hybrid_rag)
+    builder.add_node("joint_facts", joint_facts)
+    builder.add_node("verify_evidence", verify_evidence)
+    builder.add_node("render_joint", render_joint)
     builder.add_node("run_erp_tools", run_erp_tools)
     builder.add_node("synthesize_answer", synthesize_answer)
 
@@ -509,11 +774,18 @@ def build_copilot_graph(db: Session, user: UserContext):
         route_after_classify,
         {
             "run_hybrid_rag": "run_hybrid_rag",
+            "joint_facts": "joint_facts",
             "run_erp_tools": "run_erp_tools",
+            END: END,
             "synthesize_answer": "synthesize_answer",
         },
     )
-    builder.add_edge("run_hybrid_rag", "synthesize_answer")
+    builder.add_edge("joint_facts", "run_hybrid_rag")
+    builder.add_conditional_edges("run_hybrid_rag",
+                                  lambda s: "verify_evidence" if s["intent"] == "joint" else "synthesize_answer",
+                                  ["verify_evidence", "synthesize_answer"])
+    builder.add_edge("verify_evidence", "render_joint")
+    builder.add_edge("render_joint", END)
     builder.add_edge("run_erp_tools", "synthesize_answer")
     builder.add_edge("synthesize_answer", END)
     return builder.compile()
@@ -526,42 +798,70 @@ def build_copilot_graph(db: Session, user: UserContext):
     owner="core",
     priority="P0",
     tech_stack=["LangGraph Router", "Hybrid RAG", "RBAC Tool Registry", "Qwen"],
-    description="自然语言意图路由，跨模块调用 A/B/C/D 白名单只读工具或混合 RAG 知识库，带证据与越权拦截",
+    description="联合核对库存、到货风险、广告指标和贡献利润，展示业务数据及手册依据",
 )
 def run_agent_10(db: Session, user: UserContext, params: dict) -> AIScenarioResponse:
+    deadline = perf_counter() + settings.copilot_joint_budget_seconds
     question = (params.get("question") or "为什么 SKU-A100 近期贡献利润下降？").strip()
     session_id = params.get("session_id")
     history = get_session_history(user.user_id, user.role, session_id) if session_id else []
-    graph = build_copilot_graph(db, user)
+    scope = scope_key(user)
+    if any(item.get("scope") != scope for item in history):
+        history = []
+    graph = _shared_graph()
     final_state: CopilotState = graph.invoke({
         "question": question,
         "sku_code": params.get("sku_code"),
+        "warehouse_id": params.get("warehouse_id"),
+        "store_id": params.get("store_id"),
+        "sales_window_days": params.get("sales_window_days"),
         "session_id": session_id,
         "history": history,
+        "deadline": deadline,
         "graph_trace": [],
-    })
+    }, context=CopilotContext(db, user))
 
     is_denied = final_state.get("intent") == "permission_denied"
     summary = final_state.get("summary", "")
     if session_id and not is_denied and summary:
-        knowledge = final_state.get('intent') == 'knowledge_rag'
-        hits = final_state.get('rag_result', {}).get('hits', [])
-        source = hits[0]['chunk_id'] if hits else ''
-        version = source.partition('#')[0] if source.startswith('kb_') else ''
+        knowledge = final_state.get('intent') in {'knowledge_rag', 'joint'}
+        sources = [e['source_id'] for e in final_state.get('evidence', []) if e['source_type'] == 'rag_document']
+        versions = tuple(dict.fromkeys(s.partition("#")[0] for s in sources if s.startswith("kb_")))
+        # Keep the binding on refusals too, so repeating the question cannot switch manuals.
+        versions = versions or final_state.get("document_versions", ())
+        topic = final_state.get("topic", "")
+        plan = final_state.get("plan")
+        metric_scope = None
+        if isinstance(plan, MetricPlan):
+            topic = plan.topic
+            metric_scope = plan.model_dump(exclude={"needs", "require_approved", "sku_code"})
+        elif plan:
+            topic = "库存与补货 SOP" if "stock" in plan.needs else "库存术语与计算口径"
         append_session_turn(
             user.user_id,
             user.role,
             session_id,
-            question=question,
+            question="" if final_state.get("plan") else question,
             answer='' if knowledge else summary,
-            topic=final_state.get('topic', '') if knowledge and hits else '',
-            document_version=version,
+            topic=topic if knowledge and (sources or versions) else '',
+            document_versions=versions,
+            scope=scope,
             sku_code=final_state.get("sku_code"),
+            warehouse_id=final_state.get("warehouse_id"),
+            fba_only=final_state.get("fba_only", False),
             profit_scope=final_state.get("profit_scope"),
+            metric_scope=metric_scope,
         )
     return AIScenarioResponse(
-        success=not is_denied,
+        route=final_state["intent"],
+        evidence_checks=final_state.get("evidence_checks", []),
+        claims=final_state.get("claims", []),
+        missing_items=final_state.get("missing_items", []),
         profit_analysis=final_state.get("profit_analysis"),
+        answer_status=final_state.get("answer_status") or (
+            "denied" if is_denied else "refused" if final_state.get("model_used") == "rag-refusal-guard" else "answered"
+        ),
+        success=not is_denied,
         scenario="global_copilot",
         agent_id="Agent 10",
         owner="core",

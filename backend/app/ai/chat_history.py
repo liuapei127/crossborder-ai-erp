@@ -6,6 +6,7 @@ preserving the existing managed-document redaction and per-user isolation.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timezone
 from typing import Any
@@ -15,12 +16,38 @@ from sqlalchemy.orm import Session
 
 from app.core.security import UserContext
 from app.models.entities import AIAnalysis
+from app.ai.schemas import AIScenarioResponse
 
 CHAT_SCENARIO = "global_copilot"
 _ROLE_KEY = "_role"
 _SCAN_LIMIT = 2000
 _MAX_SESSIONS = 50
 _MAX_TURNS = 200
+HIDDEN = "授权范围已变化或无法核实，请按当前权限重新查询"
+
+
+def scope_key(user: UserContext) -> str:
+    grants = [sorted(set(items)) for items in (
+        user.allowed_store_ids, user.allowed_warehouse_ids, user.allowed_modules, user.allowed_actions,
+    )]
+    values = [user.user_id, user.role, user.explicit_identity, user.can_view_cost, user.can_view_money, grants]
+    return hashlib.sha256(json.dumps(values).encode()).hexdigest()
+
+
+def placeholder(trace_id: str, summary: str) -> AIScenarioResponse:
+    # Start empty so future fields cannot accidentally persist excerpts or ERP facts.
+    return AIScenarioResponse(scenario=CHAT_SCENARIO, agent_id="Agent 10", owner="core",
+                              summary=summary, trace_id=trace_id, data_as_of="", confidence=0,
+                              model_used="history-redacted")
+
+
+def trace_summary(row: AIAnalysis, user: UserContext) -> str:
+    if row.scenario == CHAT_SCENARIO:
+        payload = _payload(row) or {}
+        if (row.user_id != user.user_id or payload.get(_ROLE_KEY) != user.role
+                or payload.get("_scope") != scope_key(user)):
+            return HIDDEN
+    return row.summary[:160]
 
 
 def clean_session_id(value: Any) -> str:
@@ -43,20 +70,19 @@ def _payload(row: AIAnalysis) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
-def _context(row: AIAnalysis, user: UserContext) -> tuple[str, str, dict[str, Any]] | None:
+def _context(row: AIAnalysis, user: UserContext, scope: str) -> tuple[str, str, bool] | None:
     payload = _payload(row)
     if payload is None:
         return None
     role = payload.get(_ROLE_KEY)
-    # Legacy rows did not store a role. They remain visible only to the same
-    # demo user; all new rows are strictly separated by the stored role.
     if role is not None and role != user.role:
         return None
     session_id = clean_session_id(payload.get("session_id"))
     if not session_id:
         return None
-    question = str(payload.get("question") or "").strip()
-    return session_id, question, payload
+    allowed = role == user.role and payload.get("_scope") == scope
+    question = str(payload.get("question") or "").strip() if allowed else HIDDEN
+    return session_id, question, allowed
 
 
 def _rows(db: Session, user: UserContext) -> list[AIAnalysis]:
@@ -72,8 +98,9 @@ def _rows(db: Session, user: UserContext) -> list[AIAnalysis]:
 def list_sessions(db: Session, user: UserContext, limit: int = 30) -> list[dict[str, Any]]:
     limit = max(1, min(int(limit), _MAX_SESSIONS))
     sessions: dict[str, dict[str, Any]] = {}
+    scope = scope_key(user)
     for row in _rows(db, user):
-        context = _context(row, user)
+        context = _context(row, user, scope)
         if context is None:
             continue
         session_id, question, _ = context
@@ -100,12 +127,13 @@ def get_session(db: Session, user: UserContext, session_id: str, limit: int = _M
         return None
     limit = max(1, min(int(limit), _MAX_TURNS))
     turns: list[dict[str, Any]] = []
+    scope = scope_key(user)
     for row in _rows(db, user):
-        context = _context(row, user)
+        context = _context(row, user, scope)
         if context is None or context[0] != session_id:
             continue
         try:
-            result = json.loads(row.response_json or "")
+            result = json.loads(row.response_json or "") if context[2] else placeholder(row.trace_id, HIDDEN).model_dump()
         except (TypeError, ValueError):
             result = None
         if not isinstance(result, dict) or not isinstance(result.get("summary"), str):

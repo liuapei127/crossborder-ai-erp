@@ -1,0 +1,2428 @@
+[
+  {
+    "id": "I01",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A100",
+        "warehouse_id": "wh-fba-us"
+      }
+    ],
+    "ms": {
+      "route": 2.097,
+      "erp": 8.345,
+      "search": 33.85,
+      "render": 1.829,
+      "total": 50.294
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "01/库存术语"
+    ],
+    "refs": [
+      "E1",
+      "K1"
+    ],
+    "values": [
+      18
+    ]
+  },
+  {
+    "id": "I01",
+    "arm": "A",
+    "route": "knowledge_rag",
+    "status": null,
+    "calls": [],
+    "ms": {
+      "route": 0.079,
+      "search": 7.103,
+      "render": 1.664,
+      "total": 14.967
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "coverage"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "I02",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A100"
+      }
+    ],
+    "ms": {
+      "route": 0.056,
+      "erp": 4.947,
+      "render": 0.106,
+      "total": 10.616
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "scope",
+      "facts",
+      "complete",
+      "boundary",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "available"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "I02",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A100",
+        "warehouse_id": "wh-sz-cn"
+      }
+    ],
+    "ms": {
+      "route": 0.714,
+      "erp": 4.174,
+      "search": 7.235,
+      "render": 2.015,
+      "total": 17.134
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "02/核对库存状态"
+    ],
+    "refs": [
+      "E1",
+      "K1"
+    ],
+    "values": [
+      7
+    ]
+  },
+  {
+    "id": "I03",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A400",
+        "warehouse_id": "wh-fba-uk"
+      }
+    ],
+    "ms": {
+      "route": 1.165,
+      "erp": 4.56,
+      "search": 10.359,
+      "render": 1.848,
+      "total": 21.121
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "02/核对库存状态",
+      "02/复核补货建议"
+    ],
+    "refs": [
+      "E1",
+      "K1",
+      "K2"
+    ],
+    "values": [
+      12
+    ]
+  },
+  {
+    "id": "I03",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A400"
+      }
+    ],
+    "ms": {
+      "route": 0.075,
+      "erp": 5.659,
+      "render": 0.068,
+      "total": 11.985
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "scope",
+      "facts",
+      "complete",
+      "boundary",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "stock",
+      "review"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "I04",
+    "arm": "A",
+    "route": "knowledge_rag",
+    "status": null,
+    "calls": [],
+    "ms": {
+      "route": 0.068,
+      "search": 5.02,
+      "render": 0.338,
+      "total": 11.183
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "stock",
+      "review"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "I04",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A100",
+        "warehouse_id": null
+      }
+    ],
+    "ms": {
+      "route": 1.108,
+      "erp": 4.83,
+      "search": 11.973,
+      "render": 2.155,
+      "total": 23.455
+    },
+    "supplement": 1,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "02/核对库存状态",
+      "02/复核补货建议"
+    ],
+    "refs": [
+      "E1",
+      "E2",
+      "K1",
+      "K2"
+    ],
+    "values": [
+      18,
+      7
+    ]
+  },
+  {
+    "id": "I05",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A200",
+        "warehouse_id": "wh-fba-us"
+      }
+    ],
+    "ms": {
+      "route": 1.158,
+      "erp": 5.219,
+      "search": 7.402,
+      "render": 1.829,
+      "total": 19.248
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "01/库存术语"
+    ],
+    "refs": [
+      "E1",
+      "K1"
+    ],
+    "values": [
+      220
+    ]
+  },
+  {
+    "id": "I05",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A200"
+      }
+    ],
+    "ms": {
+      "route": 0.069,
+      "erp": 6.45,
+      "render": 0.084,
+      "total": 13.241
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "scope",
+      "facts",
+      "complete",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "coverage"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "I06",
+    "arm": "A",
+    "route": "knowledge_rag",
+    "status": null,
+    "calls": [],
+    "ms": {
+      "route": 0.073,
+      "search": 5.908,
+      "render": 0.315,
+      "total": 13.524
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "coverage"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "I06",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A300",
+        "warehouse_id": "wh-fba-us"
+      }
+    ],
+    "ms": {
+      "route": 1.137,
+      "erp": 5.128,
+      "search": 7.36,
+      "render": 1.805,
+      "total": 18.855
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "01/库存术语"
+    ],
+    "refs": [
+      "E1",
+      "K1"
+    ],
+    "values": [
+      62
+    ]
+  },
+  {
+    "id": "I07",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A100",
+        "warehouse_id": "wh-fba-us"
+      },
+      {
+        "name": "get_shipment_eta_risks",
+        "sku_code": "SKU-A100",
+        "warehouse_id": "wh-fba-us"
+      }
+    ],
+    "ms": {
+      "route": 1.243,
+      "erp": 11.694,
+      "search": 8.222,
+      "render": 1.84,
+      "total": 26.567
+    },
+    "supplement": 1,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "02/核对库存状态"
+    ],
+    "refs": [
+      "E1",
+      "E2",
+      "K1"
+    ],
+    "values": [
+      18,
+      5.6
+    ]
+  },
+  {
+    "id": "I07",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A100"
+      }
+    ],
+    "ms": {
+      "route": 0.064,
+      "erp": 5.184,
+      "render": 0.107,
+      "total": 11.532
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "boundary",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "stock"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "I08",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_sku_inventory"
+      }
+    ],
+    "ms": {
+      "route": 0.075,
+      "erp": 8.628,
+      "render": 0.154,
+      "total": 15.003
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "scope",
+      "facts",
+      "complete",
+      "boundary",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "available"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "I08",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A400",
+        "warehouse_id": "wh-fba-uk"
+      }
+    ],
+    "ms": {
+      "route": 0.863,
+      "erp": 4.253,
+      "search": 7.04,
+      "render": 1.772,
+      "total": 17.422
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "02/核对库存状态"
+    ],
+    "refs": [
+      "E1",
+      "K1"
+    ],
+    "values": [
+      12
+    ]
+  },
+  {
+    "id": "I09",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A100",
+        "warehouse_id": "wh-sz-cn"
+      }
+    ],
+    "ms": {
+      "route": 1.156,
+      "erp": 4.711,
+      "search": 6.778,
+      "render": 1.826,
+      "total": 17.824
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "02/核对库存状态"
+    ],
+    "refs": [
+      "E1",
+      "K1"
+    ],
+    "values": [
+      7
+    ]
+  },
+  {
+    "id": "I09",
+    "arm": "A",
+    "route": "knowledge_rag",
+    "status": null,
+    "calls": [],
+    "ms": {
+      "route": 0.055,
+      "search": 4.487,
+      "render": 0.544,
+      "total": 10.984
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "available"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "I10",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A300"
+      }
+    ],
+    "ms": {
+      "route": 0.059,
+      "erp": 5.799,
+      "render": 0.081,
+      "total": 12.007
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "scope",
+      "facts",
+      "complete",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "coverage"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "I10",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A300",
+        "warehouse_id": "wh-fba-us"
+      }
+    ],
+    "ms": {
+      "route": 0.922,
+      "erp": 5.516,
+      "search": 9.593,
+      "render": 2.42,
+      "total": 22.864
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "01/库存术语"
+    ],
+    "refs": [
+      "E1",
+      "K1"
+    ],
+    "values": [
+      62
+    ]
+  },
+  {
+    "id": "A01",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A100",
+        "store_id": "store-amz-us",
+        "days": 5,
+        "currency": null,
+        "metrics_only": true,
+        "aggregate": true,
+        "attribution_window": null,
+        "campaign_id": null,
+        "ad_type": "ALL"
+      }
+    ],
+    "ms": {
+      "route": 6.063,
+      "erp": 7.77,
+      "search": 27.036,
+      "render": 1.886,
+      "total": 46.703
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "03/指标定义"
+    ],
+    "refs": [
+      "E1",
+      "K1"
+    ],
+    "values": [
+      "25%"
+    ]
+  },
+  {
+    "id": "A01",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_ad_metrics"
+      }
+    ],
+    "ms": {
+      "route": 1.812,
+      "erp": 14.436,
+      "render": 0.08,
+      "total": 22.824
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "scope",
+      "facts",
+      "complete",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "acos"
+    ],
+    "sections": [],
+    "refs": [],
+    "values": []
+  },
+  {
+    "id": "A02",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A100"
+      },
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A100"
+      }
+    ],
+    "ms": {
+      "route": 1.538,
+      "erp": 15.336,
+      "render": 0.115,
+      "total": 23.335
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "boundary",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "roas"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "A02",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A100",
+        "store_id": "store-amz-us",
+        "days": 3,
+        "currency": null,
+        "metrics_only": true,
+        "aggregate": true,
+        "attribution_window": null,
+        "campaign_id": null,
+        "ad_type": "ALL"
+      }
+    ],
+    "ms": {
+      "route": 1.683,
+      "erp": 2.821,
+      "search": 8.858,
+      "render": 1.704,
+      "total": 18.127
+    },
+    "supplement": 1,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "03/指标定义"
+    ],
+    "refs": [
+      "E1",
+      "K1"
+    ],
+    "values": [
+      "4 倍"
+    ]
+  },
+  {
+    "id": "A03",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A100",
+        "store_id": "store-amz-us",
+        "days": 7,
+        "currency": null,
+        "metrics_only": true,
+        "aggregate": false,
+        "attribution_window": null,
+        "campaign_id": null,
+        "ad_type": "SP"
+      }
+    ],
+    "ms": {
+      "route": 2.634,
+      "erp": 4.03,
+      "search": 7.635,
+      "render": 1.985,
+      "total": 19.811
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "03/预算与关键词变更控制",
+      "03/预算与关键词变更控制"
+    ],
+    "refs": [
+      "E1",
+      "K1",
+      "K2"
+    ],
+    "values": [
+      "12.5%"
+    ]
+  },
+  {
+    "id": "A03",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_ad_metrics"
+      }
+    ],
+    "ms": {
+      "route": 2.012,
+      "erp": 12.394,
+      "render": 0.14,
+      "total": 22.025
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "scope",
+      "facts",
+      "complete",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "budget",
+      "materials"
+    ],
+    "sections": [],
+    "refs": [],
+    "values": []
+  },
+  {
+    "id": "A04",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A100"
+      },
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A100"
+      }
+    ],
+    "ms": {
+      "route": 1.745,
+      "erp": 15.034,
+      "render": 0.134,
+      "total": 25.31
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "boundary",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "roas"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "A04",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A100",
+        "store_id": "store-amz-us",
+        "days": 2,
+        "currency": null,
+        "metrics_only": true,
+        "aggregate": false,
+        "attribution_window": null,
+        "campaign_id": null,
+        "ad_type": "SB"
+      }
+    ],
+    "ms": {
+      "route": 1.659,
+      "erp": 3.164,
+      "search": 7.176,
+      "render": 1.811,
+      "total": 17.197
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "03/指标定义"
+    ],
+    "refs": [
+      "E1",
+      "K1"
+    ],
+    "values": [
+      "3 倍"
+    ]
+  },
+  {
+    "id": "A05",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A100",
+        "store_id": "store-amz-us",
+        "days": 7,
+        "currency": null,
+        "metrics_only": true,
+        "aggregate": false,
+        "attribution_window": null,
+        "campaign_id": null,
+        "ad_type": "ALL"
+      }
+    ],
+    "ms": {
+      "route": 2.949,
+      "erp": 3.856,
+      "search": 8.104,
+      "render": 1.75,
+      "total": 20.167
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "03/指标定义"
+    ],
+    "refs": [
+      "E1",
+      "E2",
+      "K1"
+    ],
+    "values": [
+      "12.5%",
+      "33.33%"
+    ]
+  },
+  {
+    "id": "A05",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_ad_metrics"
+      }
+    ],
+    "ms": {
+      "route": 1.386,
+      "erp": 8.153,
+      "render": 0.076,
+      "total": 15.717
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "scope",
+      "facts",
+      "complete",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "acos"
+    ],
+    "sections": [],
+    "refs": [],
+    "values": []
+  },
+  {
+    "id": "A06",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A100"
+      },
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A100"
+      }
+    ],
+    "ms": {
+      "route": 1.179,
+      "erp": 12.628,
+      "render": 0.119,
+      "total": 19.961
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "boundary",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "budget",
+      "materials"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "A06",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A100",
+        "store_id": "store-amz-us",
+        "days": 1,
+        "currency": null,
+        "metrics_only": true,
+        "aggregate": true,
+        "attribution_window": null,
+        "campaign_id": null,
+        "ad_type": "ALL"
+      }
+    ],
+    "ms": {
+      "route": 2.386,
+      "erp": 3.28,
+      "search": 7.784,
+      "render": 1.987,
+      "total": 19.371
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "03/预算与关键词变更控制",
+      "03/预算与关键词变更控制"
+    ],
+    "refs": [
+      "E1",
+      "K1",
+      "K2"
+    ],
+    "values": [
+      "25%"
+    ]
+  },
+  {
+    "id": "A07",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A100",
+        "store_id": "store-amz-us",
+        "days": 4,
+        "currency": null,
+        "metrics_only": true,
+        "aggregate": true,
+        "attribution_window": "7d_click",
+        "campaign_id": null,
+        "ad_type": "ALL"
+      }
+    ],
+    "ms": {
+      "route": 3.269,
+      "erp": 5.774,
+      "search": 8.718,
+      "render": 2.585,
+      "total": 24.719
+    },
+    "supplement": 1,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "03/指标定义"
+    ],
+    "refs": [
+      "E1",
+      "K1"
+    ],
+    "values": [
+      "4 倍"
+    ]
+  },
+  {
+    "id": "A07",
+    "arm": "A",
+    "route": "knowledge_rag",
+    "status": null,
+    "calls": [],
+    "ms": {
+      "route": 3.198,
+      "search": 6.642,
+      "render": 0.549,
+      "total": 24.324
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "roas"
+    ],
+    "sections": [],
+    "refs": [
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "A08",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_ad_metrics"
+      }
+    ],
+    "ms": {
+      "route": 4.256,
+      "erp": 25.356,
+      "render": 0.172,
+      "total": 45.86
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "scope",
+      "facts",
+      "complete",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "acos"
+    ],
+    "sections": [],
+    "refs": [],
+    "values": []
+  },
+  {
+    "id": "A08",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A100",
+        "store_id": "store-amz-us",
+        "days": 6,
+        "currency": null,
+        "metrics_only": true,
+        "aggregate": false,
+        "attribution_window": null,
+        "campaign_id": "cmp-sb-100",
+        "ad_type": "ALL"
+      }
+    ],
+    "ms": {
+      "route": 5.505,
+      "erp": 10.943,
+      "search": 24.0,
+      "render": 6.807,
+      "total": 57.007
+    },
+    "supplement": 1,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "03/指标定义"
+    ],
+    "refs": [
+      "E1",
+      "K1"
+    ],
+    "values": [
+      "33.33%"
+    ]
+  },
+  {
+    "id": "A09",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A100",
+        "store_id": "store-amz-us",
+        "days": 3,
+        "currency": "USD",
+        "metrics_only": true,
+        "aggregate": true,
+        "attribution_window": null,
+        "campaign_id": null,
+        "ad_type": "ALL"
+      }
+    ],
+    "ms": {
+      "route": 5.611,
+      "erp": 11.018,
+      "search": 17.232,
+      "render": 4.883,
+      "total": 49.161
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "03/指标定义"
+    ],
+    "refs": [
+      "E1",
+      "K1"
+    ],
+    "values": [
+      "25%"
+    ]
+  },
+  {
+    "id": "A09",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A100"
+      },
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A100"
+      }
+    ],
+    "ms": {
+      "route": 3.754,
+      "erp": 38.012,
+      "render": 0.325,
+      "total": 60.05
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "boundary",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "acos"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "A10",
+    "arm": "A",
+    "route": "knowledge_rag",
+    "status": null,
+    "calls": [],
+    "ms": {
+      "route": 2.007,
+      "search": 11.547,
+      "render": 0.813,
+      "total": 27.116
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "roas"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "A10",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A100",
+        "store_id": "store-amz-us",
+        "days": 7,
+        "currency": null,
+        "metrics_only": true,
+        "aggregate": false,
+        "attribution_window": null,
+        "campaign_id": null,
+        "ad_type": "SP"
+      }
+    ],
+    "ms": {
+      "route": 3.846,
+      "erp": 14.005,
+      "search": 28.784,
+      "render": 4.022,
+      "total": 57.995
+    },
+    "supplement": 1,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "03/指标定义"
+    ],
+    "refs": [
+      "E1",
+      "K1"
+    ],
+    "values": [
+      "8 倍"
+    ]
+  },
+  {
+    "id": "P01",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_profit_breakdown",
+        "sku_code": "SKU-A100",
+        "store_id": "store-amz-us",
+        "days": 5,
+        "currency": null
+      }
+    ],
+    "ms": {
+      "route": 2.206,
+      "erp": 15.893,
+      "search": 10.235,
+      "render": 2.705,
+      "total": 36.563
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "01/财务与利润口径",
+      "01/财务与利润口径"
+    ],
+    "refs": [
+      "E1",
+      "K1",
+      "K2"
+    ],
+    "values": [
+      42.0
+    ]
+  },
+  {
+    "id": "P01",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_profit_breakdown"
+      },
+      {
+        "name": "get_ad_metrics"
+      },
+      {
+        "name": "get_return_insights"
+      }
+    ],
+    "ms": {
+      "route": 0.13,
+      "erp": 51.225,
+      "render": 0.38,
+      "total": 62.536
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "profit_formula",
+      "excluded"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "P02",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_profit_breakdown",
+        "sku_code": "SKU-A400"
+      },
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A400"
+      },
+      {
+        "name": "get_return_insights",
+        "sku_code": "SKU-A400"
+      },
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A400"
+      }
+    ],
+    "ms": {
+      "route": 0.151,
+      "erp": 45.486,
+      "render": 0.23,
+      "total": 58.216
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "boundary",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "profit_formula",
+      "excluded"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "P02",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_profit_breakdown",
+        "sku_code": "SKU-A400",
+        "store_id": "store-amz-uk",
+        "days": 7,
+        "currency": "GBP"
+      }
+    ],
+    "ms": {
+      "route": 2.433,
+      "erp": 10.759,
+      "search": 15.437,
+      "render": 3.296,
+      "total": 38.815
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "01/财务与利润口径",
+      "01/财务与利润口径"
+    ],
+    "refs": [
+      "E1",
+      "K1",
+      "K2"
+    ],
+    "values": [
+      -214.0
+    ]
+  },
+  {
+    "id": "P03",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_profit_breakdown",
+        "sku_code": "SKU-A100",
+        "store_id": "store-amz-us",
+        "days": 3,
+        "currency": null
+      }
+    ],
+    "ms": {
+      "route": 2.107,
+      "erp": 6.206,
+      "search": 10.387,
+      "render": 2.456,
+      "total": 27.31
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "01/财务与利润口径",
+      "01/财务与利润口径"
+    ],
+    "refs": [
+      "E1",
+      "K1",
+      "K2"
+    ],
+    "values": [
+      38.0
+    ]
+  },
+  {
+    "id": "P03",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_profit_breakdown",
+        "sku_code": "SKU-A100"
+      },
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A100"
+      },
+      {
+        "name": "get_return_insights",
+        "sku_code": "SKU-A100"
+      },
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A100"
+      }
+    ],
+    "ms": {
+      "route": 0.086,
+      "erp": 37.672,
+      "render": 0.301,
+      "total": 48.65
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "boundary",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "profit_formula",
+      "excluded"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "P04",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_profit_breakdown"
+      },
+      {
+        "name": "get_ad_metrics"
+      },
+      {
+        "name": "get_return_insights"
+      }
+    ],
+    "ms": {
+      "route": 0.081,
+      "erp": 34.51,
+      "render": 0.402,
+      "total": 45.068
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "profit_formula",
+      "excluded"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "P04",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_profit_breakdown",
+        "sku_code": "SKU-A400",
+        "store_id": "store-amz-uk",
+        "days": 2,
+        "currency": null
+      }
+    ],
+    "ms": {
+      "route": 2.102,
+      "erp": 6.552,
+      "search": 10.933,
+      "render": 3.035,
+      "total": 28.338
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "01/财务与利润口径",
+      "01/财务与利润口径"
+    ],
+    "refs": [
+      "E1",
+      "K1",
+      "K2"
+    ],
+    "values": [
+      -7.0
+    ]
+  },
+  {
+    "id": "P05",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_profit_breakdown",
+        "sku_code": "SKU-A100",
+        "store_id": "store-amz-us",
+        "days": 7,
+        "currency": null
+      }
+    ],
+    "ms": {
+      "route": 1.886,
+      "erp": 6.525,
+      "search": 10.582,
+      "render": 3.14,
+      "total": 27.732
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "01/财务与利润口径",
+      "01/财务与利润口径"
+    ],
+    "refs": [
+      "E1",
+      "K1",
+      "K2"
+    ],
+    "values": [
+      -20.0
+    ]
+  },
+  {
+    "id": "P05",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_profit_breakdown",
+        "sku_code": "SKU-A100"
+      },
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A100"
+      },
+      {
+        "name": "get_return_insights",
+        "sku_code": "SKU-A100"
+      },
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A100"
+      }
+    ],
+    "ms": {
+      "route": 0.145,
+      "erp": 66.848,
+      "render": 0.453,
+      "total": 84.04
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "boundary",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "profit_formula",
+      "excluded"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "P06",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_profit_breakdown"
+      },
+      {
+        "name": "get_ad_metrics"
+      },
+      {
+        "name": "get_return_insights"
+      }
+    ],
+    "ms": {
+      "route": 0.184,
+      "erp": 64.741,
+      "render": 0.591,
+      "total": 84.647
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "profit_formula",
+      "excluded"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "P06",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_profit_breakdown",
+        "sku_code": "SKU-A400",
+        "store_id": "store-amz-uk",
+        "days": 4,
+        "currency": null
+      }
+    ],
+    "ms": {
+      "route": 3.908,
+      "erp": 15.433,
+      "search": 18.407,
+      "render": 4.96,
+      "total": 53.438
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "01/财务与利润口径",
+      "01/财务与利润口径"
+    ],
+    "refs": [
+      "E1",
+      "K1",
+      "K2"
+    ],
+    "values": [
+      -22.0
+    ]
+  },
+  {
+    "id": "P07",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_profit_breakdown",
+        "sku_code": "SKU-A100",
+        "store_id": "store-amz-us",
+        "days": 1,
+        "currency": "USD"
+      }
+    ],
+    "ms": {
+      "route": 2.165,
+      "erp": 7.052,
+      "search": 15.422,
+      "render": 4.904,
+      "total": 37.128
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "01/财务与利润口径",
+      "01/财务与利润口径"
+    ],
+    "refs": [
+      "E1",
+      "K1",
+      "K2"
+    ],
+    "values": [
+      10.0
+    ]
+  },
+  {
+    "id": "P07",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_profit_breakdown"
+      },
+      {
+        "name": "get_ad_metrics"
+      },
+      {
+        "name": "get_return_insights"
+      }
+    ],
+    "ms": {
+      "route": 0.097,
+      "erp": 51.123,
+      "render": 0.752,
+      "total": 66.266
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "profit_formula",
+      "excluded"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "P08",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_profit_breakdown",
+        "sku_code": "SKU-A400"
+      },
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A400"
+      },
+      {
+        "name": "get_return_insights",
+        "sku_code": "SKU-A400"
+      },
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A400"
+      },
+      {
+        "name": "get_shipment_eta_risks",
+        "sku_code": "SKU-A400"
+      }
+    ],
+    "ms": {
+      "route": 0.16,
+      "erp": 61.897,
+      "render": 0.303,
+      "total": 77.285
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "boundary",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "profit_formula",
+      "excluded"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "P08",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_profit_breakdown",
+        "sku_code": "SKU-A400",
+        "store_id": "store-amz-uk",
+        "days": 5,
+        "currency": null
+      }
+    ],
+    "ms": {
+      "route": 2.897,
+      "erp": 9.293,
+      "search": 12.433,
+      "render": 3.97,
+      "total": 37.713
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "01/财务与利润口径",
+      "01/财务与利润口径"
+    ],
+    "refs": [
+      "E1",
+      "K1",
+      "K2"
+    ],
+    "values": [
+      -48.0
+    ]
+  },
+  {
+    "id": "P09",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_profit_breakdown",
+        "sku_code": "SKU-A100",
+        "store_id": "store-amz-us",
+        "days": 6,
+        "currency": null
+      }
+    ],
+    "ms": {
+      "route": 2.405,
+      "erp": 14.01,
+      "search": 23.506,
+      "render": 5.52,
+      "total": 54.872
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "01/财务与利润口径",
+      "01/财务与利润口径"
+    ],
+    "refs": [
+      "E1",
+      "K1",
+      "K2"
+    ],
+    "values": [
+      20.0
+    ]
+  },
+  {
+    "id": "P09",
+    "arm": "A",
+    "route": "erp_cross_domain",
+    "status": null,
+    "calls": [
+      {
+        "name": "get_profit_breakdown",
+        "sku_code": "SKU-A100"
+      },
+      {
+        "name": "get_ad_metrics",
+        "sku_code": "SKU-A100"
+      },
+      {
+        "name": "get_return_insights",
+        "sku_code": "SKU-A100"
+      },
+      {
+        "name": "get_sku_inventory",
+        "sku_code": "SKU-A100"
+      }
+    ],
+    "ms": {
+      "route": 0.113,
+      "erp": 59.731,
+      "render": 0.459,
+      "total": 80.476
+    },
+    "supplement": 0,
+    "fallback": 1,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "boundary",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "profit_formula",
+      "excluded"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "P10",
+    "arm": "A",
+    "route": "knowledge_rag",
+    "status": null,
+    "calls": [],
+    "ms": {
+      "route": 0.097,
+      "search": 11.253,
+      "render": 1.127,
+      "total": 27.239
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [
+      "tools",
+      "scope",
+      "facts",
+      "complete",
+      "binding",
+      "sources",
+      "support"
+    ],
+    "missing": [
+      "profit_formula",
+      "excluded"
+    ],
+    "sections": [],
+    "refs": [
+      null,
+      null,
+      null,
+      null
+    ],
+    "values": []
+  },
+  {
+    "id": "P10",
+    "arm": "B",
+    "route": "joint",
+    "status": "answered",
+    "calls": [
+      {
+        "name": "get_profit_breakdown",
+        "sku_code": "SKU-A400",
+        "store_id": "store-amz-uk",
+        "days": 3,
+        "currency": null
+      }
+    ],
+    "ms": {
+      "route": 2.548,
+      "erp": 9.352,
+      "search": 16.119,
+      "render": 3.591,
+      "total": 39.692
+    },
+    "supplement": 0,
+    "fallback": 0,
+    "errors": [],
+    "missing": [],
+    "sections": [
+      "01/财务与利润口径",
+      "01/财务与利润口径"
+    ],
+    "refs": [
+      "E1",
+      "K1",
+      "K2"
+    ],
+    "values": [
+      -14.0
+    ]
+  }
+]

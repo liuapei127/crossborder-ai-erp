@@ -60,7 +60,21 @@ def get_sku_sales_metrics(db: Session, user: UserContext, sku_code: str | None =
     mode="calc",
     description="按店铺/SKU/币种/归因窗口先聚合 spend 与 attributed_sales，再计算 ACOS 与 ROAS（含近7天对比前7天）",
 )
-def get_ad_metrics(db: Session, user: UserContext, sku_code: str | None = None, store_id: str | None = None) -> dict:
+def get_ad_metrics(db: Session, user: UserContext, sku_code: str | None = None, store_id: str | None = None,
+                   *, metrics_only: bool = False, days: int = 7, aggregate: bool = False,
+                   currency: str | None = None, attribution_window: str | None = None,
+                   campaign_id: str | None = None, ad_type: str = "ALL") -> dict:
+    if metrics_only:
+        user.require_module_access("ads")
+        if not user.can_view_money:
+            raise PermissionError("当前岗位无金额查看权")
+        if not sku_code or not store_id or not 1 <= days <= 30:
+            raise ValueError("请指定一个店铺、SKU 和 1–30 天的统计周期")
+        facts = svc.AdFacts(db, user, store_id, ad_type=ad_type, days=days, sku_code=sku_code,
+                            scoped_end=True, campaign_id=campaign_id,
+                            currency=currency, attribution_window=attribution_window)
+        return dict(date_range=facts.date_range, as_of=str(facts.end) if facts.end else None,
+                    items=facts.metric_rows(aggregate), sources=sorted(facts.sources))
     report = svc.AdReport(db, user, store_id, sku_code=sku_code)
     rows = svc.keywords(db, user, store_id, sku_code=sku_code)
     waste, protected = defaultdict(list), []

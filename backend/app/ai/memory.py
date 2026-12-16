@@ -100,8 +100,12 @@ def append_session_turn(
     sku_code: str | None = None,
     max_turns: int = 6,
     topic: str = '',
-    document_version: str = '',
+    document_versions: tuple[str, ...] = (),
+    scope: str = "",
+    warehouse_id: str | None = None,
+    fba_only: bool = False,
     profit_scope: dict | None = None,
+    metric_scope: dict | None = None,
 ) -> list[dict[str, Any]]:
     """Append a user+assistant turn pair and keep the most recent max_turns pairs."""
     if not session_id or not session_id.strip():
@@ -110,10 +114,20 @@ def append_session_turn(
     ttl = max(60, settings.redis_memory_ttl_seconds)
     history = get_session_history(user_id, role, session_id)
     context = {"sku_code": sku_code}
+    if scope:
+        if any(item.get("scope") != scope for item in history):
+            history = []
+        context["scope"] = scope
+    if warehouse_id:
+        context["warehouse_id"] = warehouse_id
     if profit_scope:
         context["profit_scope"] = profit_scope
+    if metric_scope:
+        context["metric_scope"] = metric_scope
+    if fba_only:
+        context["fba_only"] = True
     if topic:
-        context.update(topic=topic[:300], document_version=document_version)
+        context.update(topic=topic[:300], document_versions=list(document_versions))
     history.append({"role": "user", "content": question[:500], **context})
     # Never reuse generated answers as facts or retain knowledge excerpts.
     history.append({"role": "assistant", "content": '' if topic else answer[:800], **context})

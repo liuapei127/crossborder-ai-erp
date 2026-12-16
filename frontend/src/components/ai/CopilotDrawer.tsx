@@ -6,6 +6,7 @@ import {
 import { apiFetch, type AIScenarioResponse, type UserProfile } from "@/lib/api";
 import { AccessibleModal, Badge, Button } from "@/components/ui/primitives";
 import { AIMarkdownReport } from "./AIMarkdownReport";
+import { JointReply, jointView, QueryActions } from "./CopilotEvidence";
 import { AIPanel, CopySummaryButton } from "./AIPanel";
 import "./copilot.css";
 
@@ -28,6 +29,7 @@ function starterQuestions(profile: UserProfile | null) {
     questions.push({ icon: FileSearch, question: `${warehouse}各商品的库存和库龄是多少？` });
   };
   if (profile?.role === "buyer" && inventory) {
+    if (exampleSku) questions.push({ icon: BookOpen, question: `${exampleSku} 还能卖几天？按补货 SOP 下一步该核对什么？` });
     questions.push({ icon: PackageSearch, question: "哪些商品库存不足 7 天，需要优先补货？" });
     if (modules.includes("logistics")) questions.push({ icon: FileSearch, question: "在途货件延误会影响哪些商品的库存？" });
   }
@@ -36,12 +38,19 @@ function starterQuestions(profile: UserProfile | null) {
   }
   if (["warehouse", "buyer", "pm"].includes(profile?.role ?? "")) stock();
   if (profile?.can_view_cost && profile.can_view_money && modules.includes("finance")) {
+    if (profile.role === "finance" && canSee("store-amz-us")) {
+      questions.push({ icon: FileSearch, question: "美国站 SKU-A100 近 7 天贡献利润变化多少？按口径扣过头程了吗？" });
+    }
     if (canSee("store-amz-us")) questions.push({ icon: TrendingDown, question: "为什么 SKU-A100 近期利润下降？" });
     if (canSee("store-amz-uk") && warehouses.some(w => w === "*" || w === "wh-fba-uk")) {
       questions.push({ icon: PackageSearch, question: "查询英国站 SKU-A400 的库存和利润" });
     }
   }
   if (modules.includes("ads") && profile?.can_view_money && exampleSku) {
+    if (canSee("store-amz-us")) {
+      questions.push({ icon: FileSearch, question: "美国站 SKU-A100 近 7 天 ACOS 是多少？按规范能直接调预算吗？" });
+      questions.push({ icon: BookOpen, question: "美国站 SKU-A100 近7天汇总 ACOS 多少，怎么算的？" });
+    }
     questions.push({ icon: TrendingDown, question: `${exampleSku} 近期的广告 ACOS 有什么变化？` });
   }
   if (modules.includes("rma")) {
@@ -121,7 +130,26 @@ function Starters({ profile, onAsk }: { profile: UserProfile | null; onAsk: (que
   );
 }
 
-const Answer = memo(function Answer({ result, latest }: { result: AIScenarioResponse; latest: boolean }) {
+type AnswerProps = {
+  result: AIScenarioResponse;
+  latest: boolean;
+  edit: () => void;
+  requery?: () => void;
+};
+
+function Answer(props: AnswerProps) {
+  const view = jointView(props.result);
+  if (view) return <JointReply {...props} view={view} />;
+  if (props.result.model_used === "history-redacted") {
+    return <>
+      <div className="cp-bubble">{props.result.summary}</div>
+      <div className="cp-tools"><QueryActions edit={props.edit} requery={props.requery} /></div>
+    </>;
+  }
+  return <LegacyAnswer {...props} />;
+}
+
+const LegacyAnswer = memo(function LegacyAnswer({ result, latest, edit, requery }: AnswerProps) {
   const [expanded, setExpanded] = useState(false);
   const [showFull, setShowFull] = useState<boolean>();
   const [long, setLong] = useState(false);
@@ -165,6 +193,9 @@ const Answer = memo(function Answer({ result, latest }: { result: AIScenarioResp
           <ChevronDown size={14} />
         </button>
         <CopySummaryButton text={result.summary} />
+        {(result.answer_status === "partial" || result.answer_status === "refused") &&
+          <QueryActions edit={edit} requery={requery} />}
+        {result.answer_status === "clarify" && <QueryActions edit={edit} />}
         {result.requires_approval && <Badge tone="amber">需人工复核</Badge>}
       </div>
       {expanded && (
@@ -176,7 +207,9 @@ const Answer = memo(function Answer({ result, latest }: { result: AIScenarioResp
   );
 });
 
-function ChatLog({ turns, onRetry }: { turns: Turn[]; onRetry: () => void }) {
+const ChatLog = memo(function ChatLog({ turns, onEdit, onAsk }: {
+  turns: Turn[]; onEdit: (question: string) => void; onAsk: (question: string, retry?: boolean) => void;
+}) {
   const log = useRef<HTMLDivElement>(null);
   const [showJump, setShowJump] = useState(false);
   const readingHistory = useRef(false);
@@ -221,7 +254,8 @@ function ChatLog({ turns, onRetry }: { turns: Turn[]; onRetry: () => void }) {
             <div className="cp-reply">
               <div className="cp-byline">
                 <Sparkles size={16} /> Copilot
-                {turn.status === "answered" && !turn.result.summary.includes("演示数据") && <Badge tone="amber">演示数据</Badge>}
+                {turn.status === "answered" && (turn.result.route === "joint" || !turn.result.summary.includes("演示数据")) &&
+                  <Badge tone="amber">演示数据</Badge>}
               </div>
               {turn.status === "pending" && (
                 <div role="status" className="cp-bubble cp-pending">
@@ -231,10 +265,13 @@ function ChatLog({ turns, onRetry }: { turns: Turn[]; onRetry: () => void }) {
               {turn.status === "failed" && (
                 <div role="alert" className="cp-bubble cp-failed">
                   <span>回答失败，{turn.error}</span>
-                  {turn === latest && <button type="button" onClick={onRetry}><RotateCcw size={14} />重试</button>}
+                  {turn === latest && <button type="button" onClick={() => onAsk(turn.question, true)}><RotateCcw size={14} />重试</button>}
                 </div>
               )}
-              {turn.status === "answered" && <Answer result={turn.result} latest={turn === latest} />}
+              {turn.status === "answered" && <Answer result={turn.result} latest={turn === latest}
+                edit={() => onEdit(turn.question === turn.result.summary ? "" : turn.question)}
+                requery={turn === latest && turn.question !== turn.result.summary
+                  ? () => onAsk(turn.question) : undefined} />}
             </div>
           </article>
         ))}
@@ -246,7 +283,7 @@ function ChatLog({ turns, onRetry }: { turns: Turn[]; onRetry: () => void }) {
       )}
     </>
   );
-}
+});
 
 function HistoryPanel({ sessions, loading, error, current, restoring, onBack, onRefresh, onOpen }: {
   sessions: SessionSummary[];
@@ -311,7 +348,11 @@ export function CopilotDrawer({
   const input = useRef<HTMLTextAreaElement>(null);
   const request = useRef<AbortController | null>(null);
   const historyRequest = useRef(0);
-  const identity = profile ? `${profile.user_id}:${profile.role}` : "";
+  const identity = profile ? JSON.stringify([
+    profile.user_id, profile.role, profile.can_view_cost, profile.can_view_money,
+    ...[profile.allowed_store_ids, profile.allowed_warehouse_ids, profile.allowed_modules, profile.allowed_actions]
+      .map(values => [...(values ?? [])].sort()),
+  ]) : "";
   const identityRef = useRef(identity);
   const loading = turns.at(-1)?.status === "pending";
 
@@ -380,6 +421,15 @@ export function CopilotDrawer({
     setQuestion("");
   }
 
+  const editQuestion = useCallback((original: string) => {
+    setQuestion(draft => draft.trim() ? draft : original);
+    input.current?.focus();
+    requestAnimationFrame(() => {
+      const field = input.current;
+      if (field) field.setSelectionRange(field.value.length, field.value.length);
+    });
+  }, []);
+
   function reset() {
     request.current?.abort();
     request.current = null;
@@ -420,7 +470,14 @@ export function CopilotDrawer({
             question: turn.question,
             sentAt: Number.isNaN(sentAt) ? Date.now() : sentAt,
             status: "answered" as const,
-            result: turn.result,
+            result: {
+              ...turn.result,
+              evidence: turn.result.evidence ?? [],
+              graph_trace: turn.result.graph_trace ?? [],
+              limitations: turn.result.limitations ?? [],
+              findings: turn.result.findings ?? [],
+              recommendations: turn.result.recommendations ?? [],
+            },
           };
         });
       setSessionId(detail.session_id || id);
@@ -502,7 +559,7 @@ export function CopilotDrawer({
             restoring={restoring} onBack={() => setShowHistory(false)} onRefresh={() => void loadSessions()}
             onOpen={(id) => void openSession(id)} />
         : turns.length
-        ? <ChatLog turns={turns} onRetry={() => void ask(turns.at(-1)!.question, true)} />
+        ? <ChatLog turns={turns} onEdit={editQuestion} onAsk={ask} />
         : <Starters profile={profile} onAsk={ask} />}
     </AccessibleModal>
   );

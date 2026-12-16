@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     rag_chunk_size: int = 500
     rag_chunk_overlap: int = 80
     rag_backend: Literal["local", "milvus"] = "local"
+    copilot_joint_enabled: bool | None = None  # unset: local demo/test only
+    copilot_joint_budget_seconds: float = 5.0  # check before starting each synchronous lookup
     milvus_uri: str = "http://127.0.0.1:19530"
     milvus_token: str = Field(default="", repr=False)
     bge_model_path: str = "BAAI/bge-large-zh-v1.5"

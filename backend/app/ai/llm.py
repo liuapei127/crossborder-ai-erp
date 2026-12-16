@@ -19,7 +19,8 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
 
-def get_qwen_chat_model(*, fast: bool = False, temperature: float = 0.2) -> ChatOpenAI | None:
+def get_qwen_chat_model(*, fast: bool = False, temperature: float = 0.2,
+                        timeout: float | None = None, max_retries: int = 1) -> ChatOpenAI | None:
     if not settings.qwen_enabled:
         return None
     model_name = settings.llm_fast_model if fast else settings.llm_model
@@ -28,8 +29,8 @@ def get_qwen_chat_model(*, fast: bool = False, temperature: float = 0.2) -> Chat
         api_key=settings.dashscope_api_key,
         base_url=settings.llm_base_url,
         temperature=temperature,
-        timeout=settings.llm_timeout_seconds,
-        max_retries=1,
+        timeout=timeout or settings.llm_timeout_seconds,
+        max_retries=max_retries,
         extra_body={"enable_thinking": settings.llm_enable_thinking},
     )
 

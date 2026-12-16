@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     llm_model: str = "qwen-plus"
     llm_fast_model: str = "qwen-turbo"
+    agent08_mode: Literal["auto", "rules", "shadow"] = "auto"
+    agent08_timeout_seconds: float = Field(25, ge=1, le=90)
     embedding_model: str = "text-embedding-v3"
     llm_timeout_seconds: int = 30
     llm_enable_thinking: bool = False

@@ -149,6 +149,7 @@ export function exportCsv(filename: string, headers: string[], rows: (string | n
 }
 
 export interface EvidenceItem {
+  evidence_id?: string | null;
   source_type: string;
   source_id: string;
   metric: string;
@@ -190,6 +191,7 @@ export interface DraftRef {
 }
 
 export interface AIScenarioResponse {
+  profit_analysis?: import("@/components/ai/ProfitAnalysisPanel").ProfitAnalysis | null;
   success: boolean;
   demo: boolean;
   scenario: string;

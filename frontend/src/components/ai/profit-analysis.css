@@ -1,0 +1,25 @@
+.profit-controls,.profit-report,.profit-bridge {
+  --profit-ink:#173249; --profit-muted:#53687a; --profit-accent:#09695e;
+  color:var(--profit-ink); font-size:12px; font-variant-numeric:tabular-nums;
+}
+.profit-controls {display:flex; flex-wrap:wrap; align-items:end; gap:10px; padding:12px 0}
+.profit-controls label {display:grid; gap:5px; color:var(--profit-muted); min-width:0; max-width:100%}
+.profit-controls :is(select,input) {height:34px; padding:0 9px; min-width:0; width:100%; border:1px solid #ced8e2; border-radius:7px; background:white; color:var(--profit-ink)}
+.profit-controls .profit-question {flex:1 1 235px}
+.profit-controls :focus-visible,.profit-bridge button:focus-visible {outline:2px solid var(--profit-accent); outline-offset:2px}
+.profit-report {padding:14px; background:white; border:1px solid #dce4eb; border-radius:12px; overflow-wrap:anywhere}
+.profit-report header {display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; font-weight:650; margin-bottom:10px}
+.profit-report header span,.profit-report p,.profit-bridge p {color:var(--profit-muted); font-weight:400; line-height:1.65; margin:6px 0}
+.profit-report details {border-top:1px solid #e1e8ed; padding:9px 0}
+.profit-report summary {cursor:pointer; font-weight:600}
+.profit-bridge {container-type:inline-size; min-width:0}
+.profit-numbers {display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:3px}
+.profit-numbers button {background:#f5f8fb; padding:6px 2px; border-radius:5px; font-size:11px; overflow-wrap:anywhere}
+.profit-numbers button:hover,.profit-numbers button[aria-pressed=true] {box-shadow:inset 0 0 0 1px #78acaa; background:#edf8f6}
+.profit-numbers strong {display:block; color:var(--profit-accent)}
+.profit-numbers strong[data-negative=true] {color:#af354a}
+@container (max-width:440px) {
+  .profit-waterfall {display:none}
+  .profit-numbers {grid-template-columns:1fr}
+  .profit-numbers button {display:flex; justify-content:space-between; padding:7px 10px; font-size:12px}
+}

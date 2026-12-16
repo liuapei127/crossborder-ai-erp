@@ -101,6 +101,7 @@ def append_session_turn(
     max_turns: int = 6,
     topic: str = '',
     document_version: str = '',
+    profit_scope: dict | None = None,
 ) -> list[dict[str, Any]]:
     """Append a user+assistant turn pair and keep the most recent max_turns pairs."""
     if not session_id or not session_id.strip():
@@ -109,6 +110,8 @@ def append_session_turn(
     ttl = max(60, settings.redis_memory_ttl_seconds)
     history = get_session_history(user_id, role, session_id)
     context = {"sku_code": sku_code}
+    if profit_scope:
+        context["profit_scope"] = profit_scope
     if topic:
         context.update(topic=topic[:300], document_version=document_version)
     history.append({"role": "user", "content": question[:500], **context})

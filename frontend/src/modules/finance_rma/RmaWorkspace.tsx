@@ -159,6 +159,15 @@ export function RmaWorkspace({
     else if (deepLink.refId?.startsWith("RMA-")) setTab("returns");
   }, [deepLink]);
 
+  useEffect(()=>{
+    if(deepLink?.module!=="rma" || !deepLink.refId || !/^(RF-|RMA-)/.test(deepLink.refId))return;
+    const target=document.getElementById("rma-ref-"+deepLink.refId);
+    if(!target)return;
+    target.scrollIntoView({block:"center"});
+    const highlight=target.animate([{backgroundColor:"#d1fae5"},{backgroundColor:"transparent"}],{duration:2800});
+    return ()=>highlight.cancel();
+  },[deepLink,refunds,returns,tab]);
+
   function availableSkus(items: any[]) {
     const bySku = new Map<string, {sku_id: string; sku_code: string; returnable_qty: number}>();
     for (const line of items) {
@@ -590,7 +599,7 @@ export function RmaWorkspace({
                 {returns.map((r) => (
                   <tr key={r.id} className="hover:bg-slate-50/70">
                     <td className="px-4 py-3">
-                      <CopyCode text={r.return_no} />
+                      <span id={"rma-ref-"+r.return_no}><CopyCode text={r.return_no} /></span>
                     </td>
                     <td className="px-4 py-3 font-mono">
                       {r.sku_code} <span className="text-[#64748B]">@ {r.warehouse_id || "wh-sz-cn"}</span>
@@ -676,7 +685,7 @@ export function RmaWorkspace({
                 {refunds.map((rf) => (
                   <tr key={rf.id} className="hover:bg-slate-50/70">
                     <td className="px-4 py-3">
-                      <CopyCode text={rf.refund_no} />
+                      <span id={"rma-ref-"+rf.refund_no}><CopyCode text={rf.refund_no} /></span>
                       <div className="mt-0.5 text-[11px] text-[#64748B]">{rf.refund_type === "cancel_refund" ? "未发货整单取消退款" : rf.refund_type}</div>
                     </td>
                     <td className="px-4 py-3 font-mono">

@@ -1,7 +1,8 @@
 import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { useWorkspace } from "@/components/ui/WorkspaceContext";
 import { DataState, Head, ChartCard, Metrics, Plot, Ring, Switch, Delta } from "@/components/ui/Workspace";
-import { useCallback, useEffect, useState } from "react";
+import { initialProfitFilters, ProfitControls, ProfitBridge, profitPayload } from "@/components/ai/ProfitAnalysisPanel";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   FileSpreadsheet,
@@ -63,6 +64,12 @@ export function FinanceWorkspace({
   const [suppliers, setSuppliers] = useState<any[]>([]);
   const [orders, setOrders] = useState<any[]>([]);
 
+  const [filters, setFilters] = useState(initialProfitFilters);
+  const [stores,setStores]=useState<{id:string;name:string}[]>([]);
+  const [selectedSku, selectSku]=useState("");
+  const request = useRef(0);
+  const loadingRequest=useRef(0);
+  const [optionsOpen, showOptions]=useState(false);
   const [aiResult, setAiResult] = useState<AIScenarioResponse | null>(null);
   const [loadingAi, setLoadingAi] = useState(false);
   const [ready, setReady] = useState(false);
@@ -95,11 +102,15 @@ export function FinanceWorkspace({
   const canSales = !profile || profile.allowed_modules.includes("sales");
 
   const loadAll = useCallback(async () => {
+    const seq=++loadingRequest.current;
+    request.current++;
+    setLoadingAi(false);
+    setAiResult(null);
     setLoading(true);
     setErr(null);
     try {
       const [pRes, opRes, sRes, prRes, lRes, cashRes, iRes, fxRes, supRes, ordRes] = await Promise.all([
-        apiFetch<any>("/api/finance-rma/profit?days=7"),
+        apiFetch<any>("/api/finance-rma/profit?days="+filters.days+(filters.date?"&as_of="+filters.date:"")),
         apiFetch<any>("/api/finance-rma/order-profits"),
         apiFetch<{ items: any[] }>("/api/finance-rma/settlements"),
         apiFetch<{ items: any[]; payable_orders?: any[] }>("/api/finance-rma/payment-requests"),
@@ -112,7 +123,10 @@ export function FinanceWorkspace({
           ? apiFetch<{ items: any[] }>("/api/sales-ads/orders?limit=25").catch(() => ({ items: [] }))
           : Promise.resolve({ items: [] }),
       ]);
+      if(seq!==loadingRequest.current) return;
       setProfit(pRes);
+      if (!filters.date) setStores(Array.from(new Map<string,{id:string;name:string}>(
+        pRes.items.map((r:any)=>[r.store_id,{id:r.store_id,name:r.store_name}])).values()));
       setOrderProfits(opRes);
       setSettlements(sRes.items || []);
       setPayments(prRes.items || []);
@@ -133,35 +147,52 @@ export function FinanceWorkspace({
       setOrders(ordRes.items?.length ? ordRes.items : fallbackOrders);
       setReady(true);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      if(seq===loadingRequest.current) {
+        setProfit(null);
+        setErr(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setLoading(false);
+      if(seq===loadingRequest.current) setLoading(false);
     }
-  }, [canSales]);
+  }, [canSales,filters.days,filters.date]);
 
   useEffect(() => {
     setAiResult(null);
     void loadAll();
+    return ()=>{ request.current++; loadingRequest.current++; };
   }, [loadAll, userVersion]);
 
   useEffect(() => {
     if (!deepLink || deepLink.module !== "finance") return;
-    if (deepLink.refId?.startsWith("SET-") || deepLink.refId?.startsWith("AD-SET-")) {
+    if (deepLink.refId?.startsWith("SKU-")) {
+      setTab("profit"); selectSku(deepLink.refId);
+      const target=profit?.items.find((r:any)=>r.sku_code===deepLink.refId);
+      if(target) choose(target.currency);
+    } else if (deepLink.refId?.startsWith("SET-") || deepLink.refId?.startsWith("AD-SET-")) {
       setTab("settlements");
     } else if (deepLink.refId?.startsWith("REQ-") || deepLink.refId?.startsWith("AP-")) {
       setTab("payments");
     }
-  }, [deepLink]);
+  }, [deepLink,profit]);
 
-  async function runProfitAgent() {
-    setLoadingAi(true);
-    setErr(null);
+  function invalidate() {
+    request.current++; setAiResult(null); setLoadingAi(false); setErr(null);
+  }
+  async function runProfitAgent(row?:any) {
+    const seq=++request.current;
+    if(row) selectSku(row.sku_code);
+    setLoadingAi(true); setAiResult(null); setErr(null);
+    requestAnimationFrame(()=>document.getElementById("profit-result")?.scrollIntoView({block:"start"}));
     try {
-      setAiResult(await runAIScenario("profit_attribution"));
+      const payload=profitPayload({...filters,currency:site,store:row?.store_id||filters.store,
+        date:row?.as_of||filters.date||(rows.length===1?rows[0].as_of:"")});
+      const result=await runAIScenario("profit_attribution", {...payload,...(row&&{sku_code:row.sku_code})});
+      if(!result.profit_analysis) throw new Error("当前服务尚未加载 Agent 08 自主分析，未展示旧版归因。");
+      if(seq===request.current) setAiResult(result);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      if(seq===request.current) setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoadingAi(false);
+      if(seq===request.current) setLoadingAi(false);
     }
   }
 
@@ -314,11 +345,17 @@ export function FinanceWorkspace({
   const [invoicePane,setInvoicePane]=useState(0);
   const [choice,choose]=useState("USD");
   const [mode,setMode]=useState("资金收支");
-  const sites=Object.keys(profit?.totals_by_currency??{}).sort().reverse();
+  const allRows:any[]=profit?.items??[];
+  const scoped=allRows.filter(x=>!filters.store||x.store_id===filters.store);
+  const sites=Array.from(new Set<string>(scoped.map(x=>x.currency))).sort().reverse();
   const site=sites.includes(choice)?choice:sites[0]||choice;
-  const totals=profit?.totals_by_currency[site];
-  const rows:any[]=(profit?.items??[]).filter((d:any)=>d.currency===site);
-  const focus=rows.find(d=>d.sku_code==="SKU-A100")||rows[0];
+  const rows=scoped.filter(d=>d.currency===site);
+  const totals=filters.store&&rows.length ? Object.fromEntries(
+    ["contribution_profit","revenue","ad_spend","cogs","platform_fee","refund"]
+      .map(k=>[k,rows.reduce((n,r)=>n+Math.round(r[k]*100),0)/100])) : rows.length?profit?.totals_by_currency[site]:null;
+  const focus=rows.find(d=>d.sku_code===selectedSku)||rows[0];
+  const partial=rows.some(r=>r.comparable===false);
+  const period=Array.from(new Set(rows.map(r=>r.recent_range||profit?.recent_range))).join(" / ");
   const amounts=[totals?.contribution_profit,totals?.revenue,totals?.ad_spend];
   const parts=["profit_delta","revenue_delta","ad_spend_delta"].map(key=>rows.reduce((a,d)=>a+d[key],0));
   const cash = cashLedger?.totals_by_currency?.[site];
@@ -326,13 +363,11 @@ export function FinanceWorkspace({
   const net = Number(cash?.net_cash_flow ?? 0);
   const cashTotals = Object.entries(cashLedger?.totals_by_currency ?? {}) as [string, any][];
   const receivables = settlements.filter(s => s.batch_type === "platform_settlement");
-  const ranked=focus?[focus.revenue_delta,-focus.ad_spend_delta,-focus.refund_delta,focus.profit_delta]:[];
-  const bridge=["收入变化","广告变化","退款变化","净变动"];
   if (!ready) return <DataState title="财务中心" loading={loading} error={err} retry={loadAll}/>;
   return (
     <div className="v214 finance" data-pane={tab}>
       {loading && <div className="workspace-refresh" role="status">正在更新财务中心…</div>}
-      <Head title="财务中心" sub={tab==="profit"?"按站点原币核算 · 近 7 天快照与本轮资金流水分列":"多币种利润核算、平台结算对账、应收应付请款、资金流水、成本分摊与未来汇率锁定 · 本地演示 · "+(profile?.display_name||"")} info={<>
+      <Head title="财务中心" sub={tab==="profit"?"按站点原币核算 · 近 "+filters.days+" 天快照与本轮资金流水分列":"多币种利润核算、平台结算对账、应收应付请款、资金流水、成本分摊与未来汇率锁定 · 本地演示 · "+(profile?.display_name||"")} info={<>
               <p>1. 贡献利润 = 销售净收入 - COGS - 平台费用 - 广告费用 - 退款（严禁等同于最终净利润）。</p>
               <p>2. 未计入项：头程物流费、FBA 长期仓储费、公司人工管理费、税费与汇兑损益。</p>
               <p>3. 严禁跨币种直接相加；请款遵循职责分离：老板终审批准，财务专员登记水单付款。</p>
@@ -342,7 +377,7 @@ export function FinanceWorkspace({
             <CsvExportButton
               filename="finance_sku_profit.csv"
               headers={["SKU", "币种", "净收入", "COGS", "平台费", "广告费", "退款", "贡献利润", "环比变动"]}
-              rows={profit.items.map((x: any) => [
+              rows={rows.map((x: any) => [
                 x.sku_code,
                 x.currency,
                 x.revenue,
@@ -361,14 +396,14 @@ export function FinanceWorkspace({
           </Button>
       </>}>
         {profile?.allowed_modules.includes("catalog")&&<button onClick={()=>go("catalog","pricing")}>商品中心 · 定价与贡献利润测算</button>}
-        <button className="bi-primary" onClick={()=>void runProfitAgent()} disabled={loadingAi}>✦ Agent 08 利润归因</button>
+        <button className="bi-primary" onClick={()=>void runProfitAgent()} disabled={loadingAi||loading||!rows.length}>✦ Agent 08 分析当前范围</button>
       </Head>
       {(aiResult || loadingAi) && (
-        <AIPanel title="Agent 08 · SKU 贡献利润下滑多因子归因 (P0)" result={aiResult} loading={loadingAi} error={null} />
+        <div id="profit-result"><AIPanel title="Agent 08 · SKU 贡献利润分析" result={aiResult} loading={loadingAi} error={null} /></div>
       )}
 
       {tab!=="profit"&&<div className="d-grid f-metrics">
-        <button onClick={()=>setTab("profit")}>历史快照贡献利润（7d）<strong>{sites.map(c=>fmtMoney(profit.totals_by_currency[c].contribution_profit,c)).join(" / ")||"—"}</strong><small>各币种独立快照，按交易原币核算</small></button>
+        <button onClick={()=>setTab("profit")}>历史快照贡献利润（{filters.days}d）<strong>{Object.keys(profit?.totals_by_currency??{}).map(c=>fmtMoney(profit.totals_by_currency[c].contribution_profit,c)).join(" / ")||"—"}</strong><small>各币种独立快照，按交易原币核算</small></button>
         <button onClick={()=>setTab("ledger")}>本轮资金流水净额<strong>{cashTotals.map(([c,t])=>fmtMoney(t.net_cash_flow,c)).join(" / ") || "暂无实际收付"}</strong><small>已入账收支，按币种汇总</small></button>
         <button onClick={()=>setTab("settlements")}>待核结算差异行<strong>{pendingSettlements} 条</strong><small>{settlements.filter(t=>t.status!=="reconciled").map(t=>fmtMoney(t.diff_amount,t.currency)).join(" · ")||"暂无待核差异"}</small></button>
         <button onClick={()=>setTab("payments")}>待审请款 / 待付数<strong>{pendingPayCount} 笔</strong><small>终审与付款分离，登记水单后确认支付</small></button>
@@ -399,21 +434,26 @@ export function FinanceWorkspace({
       {tab === "profit" && profit && (
         <div className="space-y-4">
           <div className="vzBoard">
-            <div className="vzFilter"><Switch options={sites} value={site} onChange={choose}/>近 7 天　·　{profit.recent_range}</div>
-            <Metrics items={["贡献利润","销售收入","广告花费","资金净流量"].map((label,i)=>{
+            <div className="vzFilter"><Switch options={sites} value={site} onChange={c=>{invalidate();choose(c);selectSku("")}}/>
+              {period||"当前范围无流水"}
+              <button className="v-link" aria-expanded={optionsOpen} onClick={()=>showOptions(v=>!v)}>分析条件与提问 {optionsOpen?"−":"+"}</button>
+            </div>
+            {optionsOpen&&<ProfitControls stores={stores} value={filters}
+              change={v=>{invalidate();setFilters(v);selectSku("")}}/>}
+            {!totals ? <p className="p-4 text-sm">{rows.length?"各店截止日不同，请选择店铺或共同截止日。":"当前范围暂无入账流水，请调整店铺或截止日。"}</p> : <>
+            <Metrics items={[partial?"已入账小计":"贡献利润","销售收入","广告花费","资金净流量"].map((label,i)=>{
               const diff=parts[i],base=amounts[i]-diff;
               const weights=[[15,12,17,16,12,13,15],[12,14,13,15,15,16,15],[11,14,15,13,14,17,16]];
               return {label,color:[1,0,2,4][i],value:fmtMoney(i===3?net:amounts[i],site),
-                sub:i===3?"本轮已入账":<Delta value={base>0?diff/base*100:null} bad={i===2}/>,
-                data:i===3?[0,inflow,net]:weights[i].map(w=>w*amounts[i]/100),hint:i===3?"实际入账减出账":"周额按日模拟分摊"};
+                sub:i===3?"本轮已入账":partial?"待核对":<Delta value={base>0?diff/base*100:null} bad={i===2}/>,
+                data:i===3?[0,inflow,net]:weights[i].map(w=>w*amounts[i]/100),hint:i===3?"本币全部授权店铺实际收付":"期间金额按权重模拟分摊"};
             })}/>
             <div className="vzPair">
-              <ChartCard title={(focus?.sku_code||"SKU")+" · 贡献利润桥"} sub={site+" · 近 7 天对比前 7 天 · 仅含已披露变动"}>
-                <Plot kind="bridge" labels={["收入增加","费用与退款","合计"]} palette={[1,3,0]} rows={ranked.map((n,i)=>({
-                  name:bridge[i],v:[n],color:i===3?0:n<0?3:1,hint:bridge[i]+" · "+fmtMoney(n,site)
-                }))}/>
+              <ChartCard title={(focus?.sku_code||"SKU")+" · 贡献利润桥"} sub={site+" · "+filters.days+" 天对比上期"}
+                actions={<button className="v-link" disabled={loadingAi||loading} onClick={()=>void runProfitAgent(focus)}>分析此 SKU</button>}>
+                {focus&&<ProfitBridge group={{...focus,previous:focus.prev_contribution_profit,current:focus.contribution_profit}}/>}
               </ChartCard>
-              <ChartCard title="资金流水" sub={site+" · 已入账 · 出账以负数展示"}
+              <ChartCard title="资金流水" sub={site+" · 全部授权店铺 · 已入账 · 出账以负数展示"}
                 actions={<Switch options={["资金收支","费用结构"]} value={mode} onChange={setMode}/>}>
                 {mode==="资金收支"?<Plot kind="cash" labels={["回款入账","付款出账","净流量"]} palette={[1,3,0]}
                   rows={cash?["回款入账","付款出账","净流量"].map((name,i)=>{
@@ -424,13 +464,14 @@ export function FinanceWorkspace({
             </div>
             <details className="vzDetail"><summary>核对{site} 收支与费用构成 · {focus?.sku_code} 利润桥</summary>
               <p>{profit.formula}。未计入 {profit.excluded_items?.join("、")}。</p>
-              {focus&&<p>收入变化 {fmtMoney(ranked[0],site)} · 广告变化 {fmtMoney(ranked[1],site)} · 退款变化 {fmtMoney(ranked[2],site)} · 采购与平台费影响 {fmtMoney(ranked[3]-ranked[0]-ranked[1]-ranked[2],site)} · 净变动 {fmtMoney(ranked[3],site)}</p>}
+              {focus&&<p>上期 {fmtMoney(focus.prev_contribution_profit,site)} · 本期 {fmtMoney(focus.contribution_profit,site)} · {focus.comparable?"净变动 "+fmtMoney(focus.profit_delta,site):"待核对"}</p>}
             </details>
+            </>}
           </div>
 
           <Card>
             <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-sm font-semibold text-[#171826]">SKU 贡献利润核算表（{profit.recent_range}）</span>
+              <span className="text-sm font-semibold text-[#171826]">SKU 贡献利润核算表（{period||"暂无数据"}）</span>
               <span className="text-xs text-[#64748B]">{profit.notice}</span>
             </CardHeader>
             <CardContent className="overflow-x-auto p-0">
@@ -449,11 +490,12 @@ export function FinanceWorkspace({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {profit.items.map((x: any) => (
-                    <tr key={`${x.sku_code}-${x.currency}`} className="hover:bg-slate-50/70">
+                  {rows.map((x: any) => (
+                    <tr key={[x.store_id,x.sku_code,x.currency].join(":")} className="hover:bg-slate-50/70">
                       <td className="px-4 py-3">
                         <CopyCode text={x.sku_code} />
-                        <div className="mt-0.5 text-[11px] text-[#64748B]">{x.sku_title}</div>
+                        <div className="mt-0.5 text-[11px] text-[#64748B]">{x.store_name} · {x.sku_title}</div>
+                        <button className="v-link" disabled={loadingAi||loading} onClick={()=>void runProfitAgent(x)}>分析本行</button>
                       </td>
                       <td className="px-4 py-3 font-mono">{x.currency}</td>
                       <td className="px-4 py-3 text-right tabular-nums">{x.revenue.toFixed(2)}</td>
@@ -462,11 +504,11 @@ export function FinanceWorkspace({
                       <td className="px-4 py-3 text-right tabular-nums text-amber-700">{x.ad_spend.toFixed(2)}</td>
                       <td className="px-4 py-3 text-right tabular-nums text-rose-600">{x.refund.toFixed(2)}</td>
                       <td className="px-4 py-3 text-right font-bold text-[#171826] tabular-nums">
-                        {x.contribution_profit.toFixed(2)} ({x.contribution_margin_pct}%)
+                        {x.comparable?x.contribution_profit.toFixed(2)+" ("+(x.contribution_margin_pct==null?"—":x.contribution_margin_pct+"%")+")":"已入账小计 "+x.contribution_profit.toFixed(2)}
                       </td>
                       <td className="px-4 py-3 text-right">
                         <Badge tone={x.profit_delta < 0 ? "rose" : "emerald"}>
-                          {x.profit_delta >= 0 ? `+${x.profit_delta.toFixed(2)}` : x.profit_delta.toFixed(2)}
+                          {!x.comparable?"待核":x.profit_delta >= 0 ? `+${x.profit_delta.toFixed(2)}` : x.profit_delta.toFixed(2)}
                         </Badge>
                       </td>
                     </tr>

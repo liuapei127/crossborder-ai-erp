@@ -96,7 +96,7 @@ export function renderPlot(spec, width, uid) {
    const h=222,l=doc?34:43,r=w-5,step=(r-l)/data.length,b=190,top=23
    let running=0
    const bars=data.map(([name,v,c,t],i)=>{
-    let from=bridge&&i<3?running:0
+    let from=bridge&&i<data.length-1?running:0
     running=round(from+v);return {name,v,c,t,from,to:running}
    })
    const vals=bars.flatMap(d=>[d.from,d.to]),max=Math.max(0,...vals),min=Math.min(0,...vals)

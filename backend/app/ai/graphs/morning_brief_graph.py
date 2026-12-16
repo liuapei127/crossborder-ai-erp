@@ -19,6 +19,7 @@ from app.ai.llm import invoke_qwen_text
 from app.ai.registry import agent_registry, tool_registry
 from app.ai.schemas import AIScenarioResponse, EvidenceItem, FindingItem, GraphStepTrace, RecommendationItem
 from app.core.security import UserContext
+from app.domains.finance_rma.profit import describe
 
 
 class MorningBriefState(TypedDict):
@@ -133,14 +134,15 @@ def build_morning_brief_graph(db: Session, user: UserContext):
 
     def branch_finance_rma(_state: MorningBriefState) -> dict[str, Any]:
         profit = tool_registry.invoke("get_profit_breakdown", db=db, user=user)
-        rma = tool_registry.invoke("get_return_insights", db=db, user=user)
-        drops = [x for x in profit["items"] if x["profit_delta"] < 0]
+        rma = (tool_registry.invoke("get_return_insights", db=db, user=user)
+               if user.can_access_module("rma") else {"sample_count": 0})
+        drops = [x for x in profit["items"] if x["comparable"] and x["profit_delta"] < 0]
 
         findings = [
             {
                 "title": f"[利润下滑] {d['sku_code']} 近7天贡献利润环比下降 {abs(d['profit_delta']):.2f} {d['currency']}",
                 "severity": "high",
-                "detail": f"收入 {d['revenue_delta']:+.2f}，但广告费 {d['ad_spend_delta']:+.2f}、退款 {d['refund_delta']:+.2f} {d['currency']}。",
+                "detail": describe(d),
                 "sku_code": d["sku_code"],
             }
             for d in drops
@@ -152,11 +154,15 @@ def build_morning_brief_graph(db: Session, user: UserContext):
                 "metric": f"{d['sku_code']} 贡献利润环比",
                 "value": d["profit_delta"],
                 "currency": d["currency"],
-                "time_range": profit["recent_range"],
+                "time_range": d["recent_range"],
                 "calculation_note": f"本期={d['contribution_profit']}, 上期={d['prev_contribution_profit']}",
             }
             for d in drops
         ]
+        for row in profit["items"]:
+            if not row["comparable"]:
+                findings.append(dict(title=f"[利润待核] {row['sku_code']} · {row['currency']}",
+                                     severity="medium", detail=describe(row), sku_code=row["sku_code"]))
         if rma["sample_count"] > 0:
             evidence.append({
                 "source_type": "domain_tool",
@@ -176,11 +182,8 @@ def build_morning_brief_graph(db: Session, user: UserContext):
     def executive_synthesis(state: MorningBriefState) -> dict[str, Any]:
         high_cnt = sum(1 for f in state["findings"] if f["severity"] == "high")
         fallback = (
-            f"【演示数据 · 今日 AI 经营晨报】并行扫描销售广告、库存物流与财务售后三大域，"
-            f"共识别 {len(state['findings'])} 项经营关注点（其中高危 {high_cnt} 项）：\n"
-            f"1) 核心利润告警：SKU-A100 收入微增但广告 ACOS 暴涨且尺寸退货抬头，导致贡献利润显著下滑；\n"
-            f"2) 供应链断货告警：SKU-A100 美西 FBA 与 SKU-A400 英国 FBA（叠加头程延误）均面临断货风险，建议立即启动补货审批；\n"
-            f"3) 库存结构告警：SKU-A500 库龄高达 142 天，需关注滞销仓储费。"
+            f"【演示数据 · 今日 AI 经营晨报】共 {len(state['findings'])} 项关注点，其中高危 {high_cnt} 项。\n"
+            + "\n".join(f"{f['title']} · {f['detail']}" for f in state["findings"])
         )
         summary, model_used = invoke_qwen_text(
             "你是跨境电商公司总经理的 AI 经营参谋。请将三大并行域的发现总结为简洁、按 P0/P1 排优的每日晨报，必须保留原币种，严禁虚构指标。",

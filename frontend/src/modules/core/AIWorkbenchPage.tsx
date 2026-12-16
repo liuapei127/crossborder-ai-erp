@@ -5,7 +5,8 @@ import { IndexDialog, BatchPanel } from "./WorkbenchTools";
 import type { NavModuleKey } from "@/lib/api";
 import { useWorkspace } from "@/components/ui/WorkspaceContext";
 import { DataState, Head, actor } from "@/components/ui/Workspace";
-import { useCallback, useEffect, useState } from "react";
+import { initialProfitFilters, ProfitControls, profitPayload } from "@/components/ai/ProfitAnalysisPanel";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   BookOpen,
@@ -102,6 +103,20 @@ export function AIWorkbenchPage({
   const [coordBusy, setCoordBusy] = useState(false);
 
   const [selectedScenario, setSelectedScenario] = useState("morning_brief");
+  const [profitFilters,setProfitFilters]=useState(initialProfitFilters);
+  const [profitStores,setProfitStores]=useState<{id:string;name:string;currency:string}[]>([]);
+  const scenarioSeq=useRef(0);
+  function clearAnalysis() {
+    scenarioSeq.current++; setRunResult(null); setRunBusy(false); setErr(null);
+  }
+  useEffect(()=>{
+    let active=true;
+    setProfitStores([]); setProfitFilters(initialProfitFilters);
+    if(profile?.can_view_cost) void apiFetch<{items:{id:string;store_name:string;currency:string}[]}>("/api/catalog/stores")
+      .then(data=>{if(active)setProfitStores(data.items.map(s=>({id:s.id,name:s.store_name,currency:s.currency})))})
+      .catch(()=>{if(active)setProfitStores([])});
+    return ()=>{active=false;scenarioSeq.current++};
+  },[userVersion,profile?.can_view_cost]);
   const [skuParam, setSkuParam] = useState("SKU-A100");
   const [runResult, setRunResult] = useState<AIScenarioResponse | null>(null);
   const [runBusy, setRunBusy] = useState(false);
@@ -149,7 +164,7 @@ export function AIWorkbenchPage({
     setTab(deepLink?.tab === "runner" && isAdmin ? "runner" : deepLink?.tab === "agents" ? "agents" :
       deepLink?.tab === "approvals" || profile?.role === "approver" ? "approvals" : "agents");
     if (deepLink?.tab === "agents" && deepLink.refId) setSelectedScenario(deepLink.refId);
-    setRunResult(null);
+    clearAnalysis();
     void loadAll();
   }, [loadAll, profile?.role, userVersion, deepLink, isAdmin]);
 
@@ -214,23 +229,28 @@ export function AIWorkbenchPage({
   }
 
   async function executeScenario(scenarioKey: string) {
+    const seq=++scenarioSeq.current;
+    setRunResult(null);
     setSelectedScenario(scenarioKey);
     setRunBusy(true);
     requestAnimationFrame(()=>document.getElementById("agent-result")?.scrollIntoView({block:"center"}));
     setErr(null);
     try {
       const payload: Record<string, unknown> = {};
+      if(scenarioKey==="profit_attribution") Object.assign(payload,profitPayload(profitFilters));
       if (skuParam.trim()) payload.sku_code = skuParam.trim();
       if (scenarioKey === "global_copilot") {
         payload.question = `请综合分析 ${skuParam || "SKU-A100"} 的库存覆盖与利润表现`;
       }
       const res = await runAIScenario(scenarioKey, payload);
+      if(seq!==scenarioSeq.current) return;
+      if(scenarioKey==="profit_attribution"&&!res.profit_analysis) throw new Error("当前服务尚未加载 Agent 08 自主分析，未展示旧版归因。");
       setRunResult(res);
       await loadAll();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      if(seq===scenarioSeq.current) setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setRunBusy(false);
+      if(seq===scenarioSeq.current) setRunBusy(false);
     }
   }
 
@@ -771,7 +791,7 @@ export function AIWorkbenchPage({
               <CardHeader className="flex flex-wrap items-center justify-between gap-2">
                 <div>智能助手 · {visibleAgents.length} 个<p className="text-xs">选择商品和任务，查看授权范围内的分析与建议。</p></div>
                 <div className="flex flex-wrap gap-2">
-                  <input style={{width:105}} list="sku-targets" aria-label="分析目标 SKU" value={skuParam} onChange={e=>setSkuParam(e.target.value)}/>
+                  <input style={{width:105}} list="sku-targets" aria-label="分析目标 SKU" value={skuParam} onChange={e=>{clearAnalysis();setSkuParam(e.target.value)}}/>
                   <datalist id="sku-targets">{["SKU-A100","SKU-A200","SKU-A300","SKU-A500",...(profile?.allowed_store_ids.some(v=>v==="*"||v==="store-amz-uk")?["SKU-A400"]:[])].map(k=><option value={k} key={k}/>)}</datalist>
                   <select aria-label="任务域" value={owner} onChange={e=>setOwner(e.target.value)}><option value="">全部任务域</option>
                     {Array.from(new Set(visibleAgents.map(a=>a.owner))).map(k=><option key={k} value={k}>{taskDomains[k]||k}</option>)}</select>
@@ -786,6 +806,12 @@ export function AIWorkbenchPage({
                   return <div key={a.scenario_key} id={"scenario-"+a.scenario_key} className={"flex min-h-[180px] flex-col gap-2 rounded-xl border border-[#dfe6f4] bg-white p-4 "+(deepLink?.refId===a.scenario_key?"ring-2 ring-indigo-500":"")}>
                     <div className="flex items-center gap-2"><Badge tone="indigo">{a.agent_id.slice(-2)}</Badge><b className="text-[14px]">{a.name}</b><Badge>{a.priority}</Badge></div>
                     <p className="grow text-slate-600">{descriptions[a.scenario_key] ?? a.description}</p>
+                    {a.scenario_key==="profit_attribution"&&<details>
+                      <summary className="cursor-pointer text-xs font-medium text-teal-800">分析条件与提问 · 每期 {profitFilters.days} 天</summary>
+                      <ProfitControls value={profitFilters} stores={profitStores}
+                        currencies={Array.from(new Set(profitStores.map(s=>s.currency)))}
+                        change={v=>{clearAnalysis();setProfitFilters(v)}}/>
+                    </details>}
                     <p className="text-xs text-slate-500">{roles[i]} · {taskDomains[a.owner] || a.owner}</p>
                     <div className="flex items-center justify-between gap-2">
                       {profile?.allowed_modules.includes(routes[i])&&<button className="v-link" onClick={()=>go(routes[i],undefined,skuParam)}>{linkNames[i]} ↗</button>}

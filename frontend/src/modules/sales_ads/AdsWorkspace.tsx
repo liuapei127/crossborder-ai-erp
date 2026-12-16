@@ -218,6 +218,10 @@ export function AdsWorkspace({
   useEffect(() => {
     if (!deepLink || deepLink.module !== "ads") return;
     if (deepLink.tab === "keywords") {
+      if(deepLink.refId?.includes("|")){
+        const [store,sku]=deepLink.refId.split("|");
+        setStoreId(store);setKwSkuFilter(sku);
+      }
       setTab("keywords");
       setKwPill("search_term");
     } else if (deepLink.tab === "billing") {

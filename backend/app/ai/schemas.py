@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 
 
 class EvidenceItem(BaseModel):
+    evidence_id: str | None = None
     source_type: str  # erp_table | domain_tool | rag_document | formula
     source_id: str
     metric: str
@@ -16,6 +17,7 @@ class EvidenceItem(BaseModel):
 
 
 class FindingItem(BaseModel):
+    evidence_ids: list[str] = Field(default_factory=list)
     title: str
     severity: Literal["high", "medium", "low", "info"] = "info"
     detail: str
@@ -23,6 +25,7 @@ class FindingItem(BaseModel):
 
 
 class RecommendationItem(BaseModel):
+    evidence_ids: list[str] = Field(default_factory=list)
     action: str
     priority: Literal["P0", "P1", "P2"] = "P1"
     rationale: str
@@ -46,6 +49,7 @@ class DraftRef(BaseModel):
 
 
 class AIScenarioResponse(BaseModel):
+    profit_analysis: dict[str, Any] | None = None
     success: bool = True
     demo: bool = True
     scenario: str

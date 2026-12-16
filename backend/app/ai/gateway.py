@@ -26,6 +26,7 @@ from sqlalchemy import desc, select, update
 from sqlalchemy.orm import Session, scoped_session
 
 from app.ai import chat_history
+from app.ai.agents.finance_rma.profit_contracts import ProfitInput, parse_profit_request, validate_question
 from app.ai.agents import register_all_agents_and_tools
 from app.ai.graphs import register_all_graphs
 from app.ai.graphs.copilot_graph import sku_in_scope
@@ -96,6 +97,9 @@ def _record_trace(
     managed = any(e.source_type == "rag_document" and e.source_id.startswith("kb_") for e in response.evidence)
     summary = "知识库检索记录 · 请按当前权限重新查询" if managed else response.summary
     stored_input = input_payload
+    if scenario == "profit_attribution":
+        stored_input = {k: v for k, v in input_payload.items() if k != "question"}
+        stored_input["_role"] = user.role
     if scenario == chat_history.CHAT_SCENARIO:
         stored_input = {**input_payload, "_role": user.role}
         if input_payload.get("session_id"):
@@ -110,7 +114,7 @@ def _record_trace(
         response_json=(response.model_copy(update={"summary": summary, "evidence": []}).model_dump_json()
                        if managed else response.model_dump_json()),
         model_name=response.model_used,
-        prompt_version="v1.3",
+        prompt_version="profit-v2" if scenario == "profit_attribution" else "v1.3",
         latency_ms=latency_ms,
         status="success" if response.success else "denied_or_failed",
     )
@@ -141,6 +145,14 @@ def get_ai_registry(_user: UserContext = Depends(get_current_user)):
     }
 
 
+@router.post("/scenarios/profit_attribution", response_model=AIScenarioResponse)
+def run_profit_scenario(body: ProfitInput, db: Session = Depends(get_db),
+                        user: UserContext = Depends(get_current_user)):
+    # Strict validation before the generic scenario schema can coerce or discard fields.
+    return run_ai_scenario("profit_attribution", ScenarioRunRequest(**body.model_dump(mode="json")),
+                           db=db, user=user)
+
+
 @router.post("/scenarios/{scenario_key}", response_model=AIScenarioResponse)
 def run_ai_scenario(
     scenario_key: str,
@@ -162,6 +174,11 @@ def run_ai_scenario(
     # Keep omission distinct from an explicit 0 so a linked REP can supply its saved transit time.
     if "transit_days" not in body.model_fields_set:
         params.pop("transit_days", None)
+    if scenario_key == "profit_attribution":
+        try:
+            params = parse_profit_request(body.model_dump(exclude_unset=True, exclude_none=True))
+        except ValueError as exc:
+            raise HTTPException(422, "利润参数无效，请核对范围、天数、日期及附加字段") from exc
     if "extra" in params:
         extra = params.pop("extra")
         params.update(extra)
@@ -181,7 +198,11 @@ def run_ai_scenario(
             code = params.get("sku_code")
             if not code and scenario_key in {"product_enrichment", "listing_optimization"}:
                 code = "SKU-A100"
-            if code and not sku_in_scope(db, user, code):
+            if scenario_key == "profit_attribution":
+                validate_question(user, params)
+                # No open request transaction while waiting on the model.
+                db.rollback()
+            elif code and not sku_in_scope(db, user, code):
                 raise PermissionError("该 SKU 不在授权店铺范围")
         if scenario_key == "morning_brief":
             # 并行图的三个只读分支不可共用请求 Session 的连接及 ORM 身份映射。
@@ -198,6 +219,7 @@ def run_ai_scenario(
         db.commit()
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
+        db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     latency_ms = int((time.perf_counter() - t0) * 1000)
@@ -528,7 +550,8 @@ def list_ai_traces(
                 "trace_id": r.trace_id,
                 "user_id": r.user_id,
                 "scenario": r.scenario,
-                "summary": r.summary[:160],
+                "summary": ("利润分析 · 请按当前权限重新查询" if r.scenario == "profit_attribution"
+                            else r.summary[:160]),
                 "model_name": r.model_name,
                 "prompt_version": r.prompt_version,
                 "latency_ms": r.latency_ms,

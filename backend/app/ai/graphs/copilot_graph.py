@@ -28,6 +28,7 @@ from app.ai.rag.library import search_library
 from app.ai.rag.grounding import extract_answer, lead_excerpt, select_answer
 from app.ai.rag.followup import resolve_followup
 from app.ai.rag.hybrid_rag import POLICY_TOPICS
+from app.domains.finance_rma.profit import describe as describe_profit
 from app.ai.registry import agent_registry, tool_registry
 from app.ai.schemas import AIScenarioResponse, EvidenceItem, FindingItem, GraphStepTrace, RecommendationItem
 from app.core.security import UserContext
@@ -43,6 +44,9 @@ class CopilotState(TypedDict, total=False):
     topic: str
     document_version: str
     store_hint: str | None
+    profit_scope: dict
+    profit_analysis: dict
+    data_as_of: str
     intent: Literal["knowledge_rag", "erp_cross_domain", "permission_denied"]
     permission_error: str | None
     tool_outputs: dict[str, Any]
@@ -224,6 +228,25 @@ def build_copilot_graph(db: Session, user: UserContext):
         # Determine which whitelisted domain tools to invoke
         called_tools: list[str] = []
         stock_question = bool(_STOCK.search(q))
+        prior = (state.get("history") or [{}])[-1]
+        saved = prior.get("profit_scope", {}) if prior.get("sku_code") == sku and sku else {}
+        follow_profit = saved and re.search(r"广告|退款|量价|成本|[0-9]+天|那|呢|排除", q)
+        if not stock_question and (re.search(r"利润|利润率|毛利", q) or follow_profit) and not re.search(r"物流|延误|在途|送达", q):
+            from app.ai.agents.finance_rma.profit_contracts import validate_question
+            from app.ai.graphs.profit_attribution_graph import analyze_profit
+            days = re.search(r"(\d+)\s*天", q)
+            params = {"question": state["question"], "sku_code": sku,
+                      "sales_window_days": int(days[1]) if days else saved.get("days", 7)}
+            sid = state.get("store_id") or (saved.get("store_id") if not re.search(r"英|美|全店",q) else None)
+            if sid:
+                params["store_id"] = sid
+            validate_question(user, params)
+            db.rollback()
+            answer = analyze_profit(db, user, params)
+            parts = answer.model_dump(include={"evidence","summary","findings","recommendations","limitations",
+                                              "model_used","confidence","data_as_of","profit_analysis"})
+            return {**parts, "profit_scope": answer.profit_analysis["scope"],
+                    "graph_trace": trace + [s.model_dump() for s in answer.graph_trace]}
         if any(k in q for k in ["利润", "财务", "归因", "成本"]) or ('下降' in q and not stock_question):
             called_tools.extend(["get_profit_breakdown", "get_ad_metrics", "get_return_insights"])
         if stock_question or 'sku-' in q:
@@ -242,6 +265,8 @@ def build_copilot_graph(db: Session, user: UserContext):
         unique_tools = [t for t in called_tools if not (t in seen or seen.add(t))]
 
         for tname in unique_tools:
+            if tname == "get_return_insights" and not user.can_access_module("rma"):
+                continue
             if tname == "get_profit_breakdown" and not user.can_view_cost:
                 continue
             if tname == "get_ad_metrics" and (not user.can_view_money or not user.can_access_module("ads")):
@@ -263,14 +288,14 @@ def build_copilot_graph(db: Session, user: UserContext):
                     "metric": f"{it['sku_code']} 贡献利润",
                     "value": it["contribution_profit"],
                     "currency": it["currency"],
-                    "time_range": pb.get("recent_range"),
-                    "calculation_note": f"环比={it['profit_delta']:+.2f}, 广告费变动={it['ad_spend_delta']:+.2f}, 退款变动={it['refund_delta']:+.2f}",
+                    "time_range": it["recent_range"],
+                    "calculation_note": describe_profit(it),
                 })
-                if it["profit_delta"] < 0:
+                if it["comparable"] and it["profit_delta"] < 0:
                     findings.append({
                         "title": f"{it['sku_code']} 贡献利润环比下滑 {abs(it['profit_delta']):.2f} {it['currency']}",
                         "severity": "high",
-                        "detail": f"收入变化 {it['revenue_delta']:+.2f}，但广告花费增加 {it['ad_spend_delta']:+.2f}、退款增加 {it['refund_delta']:+.2f} {it['currency']}。",
+                        "detail": describe_profit(it),
                         "sku_code": it["sku_code"],
                     })
 
@@ -344,6 +369,8 @@ def build_copilot_graph(db: Session, user: UserContext):
         trace = list(state.get("graph_trace", []))
         intent = state["intent"]
 
+        if state.get("profit_analysis"):
+            return {}
         if intent == "permission_denied":
             return {
                 "summary": state["permission_error"] or "权限不足，拒绝访问。",
@@ -530,9 +557,11 @@ def run_agent_10(db: Session, user: UserContext, params: dict) -> AIScenarioResp
             topic=final_state.get('topic', '') if knowledge and hits else '',
             document_version=version,
             sku_code=final_state.get("sku_code"),
+            profit_scope=final_state.get("profit_scope"),
         )
     return AIScenarioResponse(
         success=not is_denied,
+        profit_analysis=final_state.get("profit_analysis"),
         scenario="global_copilot",
         agent_id="Agent 10",
         owner="core",
@@ -540,7 +569,7 @@ def run_agent_10(db: Session, user: UserContext, params: dict) -> AIScenarioResp
         findings=[FindingItem(**f) for f in final_state.get("findings", [])],
         recommendations=[RecommendationItem(**r) for r in final_state.get("recommendations", [])],
         evidence=[EvidenceItem(**e) for e in final_state.get("evidence", [])],
-        data_as_of=date.today().isoformat(),
+        data_as_of=final_state.get("data_as_of") or date.today().isoformat(),
         confidence=final_state.get("confidence", 0.85),
         requires_approval=any(r.get("requires_approval") for r in final_state.get("recommendations", [])),
         limitations=final_state.get("limitations", []),

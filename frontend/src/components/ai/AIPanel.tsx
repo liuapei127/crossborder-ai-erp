@@ -1,3 +1,5 @@
+import { useWorkspace } from "@/components/ui/WorkspaceContext";
+import { ProfitAnalysisPanel } from "./ProfitAnalysisPanel";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -144,6 +146,7 @@ export function CopySummaryButton({ text }: { text: string }) {
 }
 
 export function AIPanel({ title, result, showReport = true, loading, error, onDraftExecuted, procurementMeta, canApprove }: AIPanelProps) {
+  const {go,user}=useWorkspace();
   const [reportCollapsed, setReportCollapsed] = useState(false);
   const [showAllEvidence, setShowAllEvidence] = useState(false);
 
@@ -401,6 +404,8 @@ export function AIPanel({ title, result, showReport = true, loading, error, onDr
                           </Badge>
                         </div>
                         <p className="mt-1.5 text-xs leading-relaxed text-slate-600">{f.detail}</p>
+                        {result.scenario==="morning_brief" && f.sku_code && f.title.includes("利润") && user?.allowed_modules.includes("finance") &&
+                          <button className="v-link" onClick={()=>go("finance","profit",f.sku_code??undefined)}>查看利润桥 ↗</button>}
                       </div>
                     );
                   })}
@@ -481,6 +486,7 @@ export function AIPanel({ title, result, showReport = true, loading, error, onDr
               )}
             </section>}
 
+            {result.profit_analysis && <ProfitAnalysisPanel data={result.profit_analysis}/>}
             {/* 6. Evidence Table */}
             {result.evidence.length > 0 && (
               <section>

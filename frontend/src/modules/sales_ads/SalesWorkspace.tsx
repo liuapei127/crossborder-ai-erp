@@ -16,8 +16,6 @@ import {
 import {
   apiFetch,
   fmtMoney,
-  runAIScenario,
-  type AIScenarioResponse,
   type DeepLinkTarget,
   type UserProfile,
 } from "@/lib/api";
@@ -31,7 +29,7 @@ import {
   erpInputClass,
   erpSelectClass,
 } from "@/components/ui/primitives";
-import { AIPanel } from "@/components/ai/AIPanel";
+import { SalesInvestigation } from "./SalesInvestigation";
 
 export function SalesWorkspace({
   userVersion,
@@ -63,8 +61,7 @@ export function SalesWorkspace({
   const [reviewFilter, setReviewFilter] = useState("");
   const [storeFilter, setStoreFilter] = useState("");
 
-  const [aiResult, setAiResult] = useState<AIScenarioResponse | null>(null);
-  const [loadingAi, setLoadingAi] = useState(false);
+  const [investigating, setInvestigating] = useState(false);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -129,7 +126,6 @@ export function SalesWorkspace({
   }, [query]);
 
   useEffect(() => {
-    setAiResult(null);
     void loadOrders();
     return () => { loadId.current++; };
   }, [userVersion, loadOrders]);
@@ -148,18 +144,6 @@ export function SalesWorkspace({
     setReviewFilter("");
     setStoreFilter("");
     chooseQueue("all");
-  }
-
-  async function runSalesAgent() {
-    setLoadingAi(true);
-    setErr(null);
-    try {
-      setAiResult(await runAIScenario("sales_anomaly"));
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoadingAi(false);
-    }
   }
 
   const [cancelTarget, setCancelTarget] = useState<Order | null>(null);
@@ -375,13 +359,14 @@ export function SalesWorkspace({
         <p>每次检索最多返回 100 单。导出包含当前筛选结果的所有分页。</p>
       </>}>
         {loading && <span role="status">正在更新订单…</span>}
-        <button className="bi-ai" onClick={runSalesAgent} disabled={loadingAi}>✦ 销售异常诊断</button>
+        <button className="bi-ai" aria-expanded={investigating} onClick={()=>setInvestigating(v=>!v)}>✦ 销售异常诊断</button>
         {canOps && <><button onClick={()=>beginImport(true)}>手工建单</button>
           <button className="bi-primary" onClick={()=>beginImport(false)}>模拟同步平台订单</button></>}
       </Head>
-      {(aiResult || loadingAi) && (
-        <AIPanel title="销售波动与异常订单诊断" result={aiResult} loading={loadingAi} error={null} />
-      )}
+      {investigating && <SalesInvestigation key={`${userVersion}:${query}`} store={storeFilter}
+        onOrder={(value, store)=>{
+          clearFilters(); setStoreFilter(store); setQ(value); setSearch(value); setInvestigating(false);
+        }}/>}
       {err && <div className="data-error" role="alert">{err}</div>}
       {notice && <div className="flex items-center gap-2 rounded-lg bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800" role="status">
         <CheckCircle2 className="h-4 w-4 shrink-0"/>{notice}

@@ -511,9 +511,15 @@ def _compile_graph(bound: CopilotContext | None):
             kwargs = {"sku_code": sku} if sku else {}
             if tname in {"get_sku_inventory", "get_shipment_eta_risks"} and state.get("warehouse_id"):
                 kwargs["warehouse_id"] = state["warehouse_id"]
-            if tname in {"get_ad_metrics", "get_sku_sales_metrics", "get_profit_breakdown"} and state.get("store_id"):
+            if tname in {"get_ad_metrics", "get_sku_sales_metrics", "get_profit_breakdown",
+                         "get_return_insights"} and state.get("store_id"):
                 kwargs["store_id"] = state["store_id"]
             res = tool_registry.invoke(tname, db=db, user=user, **kwargs)
+            if tname == "get_return_insights":
+                # Keep order identifiers and feedback excerpts out of the general synthesis prompt.
+                res = {key: res[key] for key in ("sample_count", "category_distribution")}
+            if tname == "get_sku_sales_metrics":
+                res = {key: res[key] for key in ("items", "date_range", "reports")}
             if tname in {"get_sku_inventory", "get_shipment_eta_risks"}:
                 res["items"] = _stock_scope(res["items"], state, db, user)
             outputs[tname] = res

@@ -10,7 +10,7 @@ ROLES = {"u-admin": 11, "u-boss": 5, "u-us-ops": 5, "u-us-ads": 4,
          "u-cs-amy": 2, "u-buyer": 3, "u-warehouse": 2, "u-finance": 5, "u-pm": 7}
 PAGES = [
     ("商品中心", 7, ".sku-table tbody tr"),
-    ("采购供应链", 3, ".replenishment-queue button"),
+    ("采购供应链", 4, ".replenishment-queue button"),
     ("销售中心", 0, ".order-table tbody tr"),
     ("广告中心", 8, ".vzDonut svg"),
     ("库存仓储", 7, ".stock-summary"),
@@ -69,7 +69,7 @@ DETAILS = {
     0: [(".d-pad", 295), (".d-note", 305), (".v-card", 295), (".v-card", 295),
         (".bi-panel", 295), (".v-card", 295)],
     1: [(".v-card", y) for y in (402, 420, 468, 447, 402, 402)],
-    2: [(".v-card", 208), (".d-pad", 208)],
+    2: [('section[aria-label="采购风险中心"]', 208), (".v-card", 208), (".d-pad", 266)],
     4: [(".v-card", y) for y in (262, 319, 262, 262, 262, 262, 262)],
     5: [(".v-card", 332)] * 6,
     6: [(".v-card", y) for y in (358, 464, 358, 358, 514)],

@@ -16,6 +16,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from decimal import Decimal
+from hashlib import sha256
 import json
 import time
 from typing import Literal
@@ -115,7 +116,7 @@ def _record_trace(
     managed = any(e.source_type == "rag_document" and e.source_id.startswith("kb_") for e in response.evidence)
     summary = "知识库检索记录 · 请按当前权限重新查询" if managed else response.summary
     stored_input = input_payload
-    if scenario in {"profit_attribution", "smart_replenishment"}:
+    if scenario in {"profit_attribution", "smart_replenishment", "sales_anomaly", "ad_diagnosis", "return_insights"}:
         stored_input = {k: v for k, v in input_payload.items() if k != "question"}
         stored_input["_role"] = user.role
     if scenario == chat_history.CHAT_SCENARIO:
@@ -141,6 +142,18 @@ def _record_trace(
                 case.pop("details", None)
         for step in (trace_response.decision.get("investigation") or {}).get("steps", []):
             step.pop("events", None)  # The original supply events are already in decision.
+    response_json = trace_response.model_dump_json()
+    if scenario in {"sales_anomaly", "ad_diagnosis"} and len(response_json.encode()) > 65_535:
+        # Keep the live response intact. Audit summaries fit MySQL TEXT even for many windows.
+        digest = sha256(response_json.encode()).hexdigest()
+        compact = trace_response.model_copy(update={
+            "ad_analysis": None, "summary": summary[:2000], "evidence": [], "findings": [],
+            "claims": [], "recommendations": [], "evidence_checks": [], "missing_items": [],
+            "limitations": [f"大报告仅存审计摘要，完整响应 SHA-256 {digest}",
+                            f"证据 {len(response.evidence)} 条，建议 {len(response.recommendations)} 项"],
+        })
+        response_json = compact.model_dump_json()
+        summary = compact.summary
     record = AIAnalysis(
         id=f"aia-{uuid.uuid4().hex[:10]}",
         trace_id=trace_id,
@@ -148,9 +161,10 @@ def _record_trace(
         scenario=scenario,
         input_json=json.dumps(stored_input, ensure_ascii=False),
         summary=summary,
-        response_json=trace_response.model_dump_json(),
+        response_json=response_json,
         model_name=response.model_used,
-        prompt_version="profit-v2" if scenario == "profit_attribution" else "v1.3",
+        prompt_version={"profit_attribution": "profit-v2", "sales_anomaly": "sales-v2",
+                        "ad_diagnosis": "ad-opt-v2", "return_insights": "returns-v2"}.get(scenario, "v1.3"),
         latency_ms=latency_ms,
         status="success" if response.success else "denied_or_failed",
     )
@@ -229,6 +243,19 @@ def run_ai_scenario(
         if body.extra:
             raise HTTPException(400, "补货参数必须在请求顶层明确提交")
         params = body.model_dump(exclude_none=True, exclude_unset=True, exclude={"extra"})
+    if scenario_key == "return_insights":
+        params = body.model_dump(exclude_unset=True, exclude_none=True)
+        if set(params.get("extra", {})) - {"days", "as_of", "source", "mode"}:
+            raise HTTPException(422, "请在顶层指定售后店铺和 SKU，附加字段仅支持日期、天数、来源和分析方式")
+    if scenario_key in {"sales_anomaly", "ad_diagnosis"}:
+        params = body.model_dump(exclude_none=True, exclude_unset=True)
+        allowed_extra = {"as_of"}
+        if scenario_key == "ad_diagnosis":
+            allowed_extra.update({"ad_type", "currency", "campaign_id", "attribution_window", "analysis_mode", "days"})
+        if set(body.extra) - allowed_extra:
+            raise HTTPException(422, "请在顶层指定店铺、SKU 和窗口，不可通过附加字段覆盖查询范围")
+        if "days" in body.extra and "sales_window_days" in params and body.extra["days"] != body.sales_window_days:
+            raise HTTPException(422, "广告分析的统计天数不一致")
     if "extra" in params:
         extra = params.pop("extra")
         if scenario_key == "global_copilot" and extra.keys() & {
@@ -259,6 +286,8 @@ def run_ai_scenario(
                 db.rollback()
             elif code and not sku_in_scope(db, user, code):
                 raise PermissionError("该 SKU 不在授权店铺范围")
+        if scenario_key == "return_insights":
+            db.rollback()  # The investigation uses short-lived read sessions during inference.
         if scenario_key == "morning_brief":
             # 并行图的三个只读分支不可共用请求 Session 的连接及 ORM 身份映射。
             bind = db.get_bind()
@@ -593,8 +622,8 @@ def approve_or_reject_draft(
             raise HTTPException(status_code=404, detail="关键词记录不存在")
         if any(k.status != "enabled" for k in kws):
             raise HTTPException(409, "关键词已否词或已停用，请驳回旧草稿后重新选择")
-        if any(k.store_id != payload["store_id"] or k.clicks < 10 for k in kws):
-            raise HTTPException(409, "关键词店铺或样本量已变更，请重新提交")
+        if any(k.store_id != payload["store_id"] or k.clicks < 10 or k.term_type != "search_term" for k in kws):
+            raise HTTPException(409, "关键词店铺、类型或样本量已变更，请重新提交")
         for kw in kws:
             kw.status = "negated"
         executed_ref_id = f"negated:{len(kws)}"
@@ -665,6 +694,9 @@ def list_ai_traces(
                 "user_id": r.user_id,
                 "scenario": r.scenario,
                 "summary": ("利润分析 · 请按当前权限重新查询" if r.scenario == "profit_attribution"
+                            else "售后分析 · 请按当前权限重新查询" if r.scenario == "return_insights"
+                            else "广告分析 · 请按当前权限重新查询" if r.scenario == "ad_diagnosis"
+                            else "销售分析 · 请按当前权限重新查询" if r.scenario == "sales_anomaly"
                             else chat_history.trace_summary(r, _user)),
                 "model_name": r.model_name,
                 "prompt_version": r.prompt_version,

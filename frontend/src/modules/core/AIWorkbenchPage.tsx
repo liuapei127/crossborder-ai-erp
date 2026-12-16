@@ -481,7 +481,9 @@ export function AIWorkbenchPage({
     global_copilot: "根据当前岗位权限查询经营数据和知识库，回答时列出依据。",
     smart_replenishment: "查看补货量和断货推演。需要拟单时，请在采购页确认收货仓。",
     profit_attribution: "按币种核对销售、成本和退款，解释贡献利润的变化。",
-    return_insights: "汇总退货原因，识别需要复核的产品质量问题。",
+    sales_anomaly: "比较两期销量，定位变化最大的 SKU，查证库存、广告和客诉等可能原因。",
+    ad_diagnosis: "按活动核对广告效率、利润空间和库存风险。调整预算或否词请到广告中心审批。",
+    return_insights: "归类多语言客诉，核对独立订单和质检记录，追溯可能涉及的采购批次。",
   };
   const taskDomains:Record<string,string>={catalog:"商品",procurement:"采购",sales_ads:"销售与广告",inventory:"库存与物流",finance_rma:"财务与售后",core:"经营管理"};
   if (!registry) return <DataState title="AI 工作台" loading={loading} error={err} retry={loadAll}/>;

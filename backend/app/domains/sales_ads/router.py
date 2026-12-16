@@ -555,11 +555,29 @@ def draft_dict(d):
                 payload=json.loads(d.payload_json), evidence=json.loads(d.evidence_json))
 
 
-def draft(db, user, action, title, payload, evidence):
+def _same_draft_payload(action: str, existing: dict, incoming: dict) -> bool:
+    if existing.get("reason", "") != incoming.get("reason", ""):
+        return False
+    if action == "ad_budget_update":
+        return (
+            existing.get("store_id") == incoming.get("store_id")
+            and existing.get("campaign_id") == incoming.get("campaign_id")
+            and existing.get("currency") == incoming.get("currency")
+            and existing.get("new_budget") == incoming.get("new_budget")
+        )
+    if action == "ad_negative_keywords":
+        return (
+            existing.get("store_id") == incoming.get("store_id")
+            and sorted(existing.get("keyword_ids") or []) == sorted(incoming.get("keyword_ids") or [])
+        )
+    return existing == incoming
+
+
+def draft(db, user, action, title, payload, evidence, *, request_key: str | None = None):
     user.require_action("ads")
     user.require_store_access(payload["store_id"])
     d = AIActionDraft(id=uid("ad"), action_type=action, title=title, created_by=user.user_id,
-                      request_key=uid("req"), expires_at=utcnow() + timedelta(days=7),
+                      request_key=request_key or uid("req"), expires_at=utcnow() + timedelta(days=7),
                       payload_json=json.dumps(payload, ensure_ascii=False),
                       evidence_json=json.dumps(evidence, ensure_ascii=False))
     db.add(d)
@@ -570,10 +588,28 @@ def draft(db, user, action, title, payload, evidence):
     return draft_dict(d)
 
 
-def submit(db, user, action, title, payload, evidence):
-    result = draft(db, user, action, title, payload, evidence)
-    db.commit()
-    return {"demo": True, "draft_id": result["id"], "draft": result}
+def submit(db, user, action, title, payload, evidence, *, request_key: str | None = None):
+    def replay():
+        existing = db.scalar(select(AIActionDraft).where(AIActionDraft.request_key == request_key))
+        if existing is None:
+            return None
+        if (existing.created_by != user.user_id or existing.action_type != action
+                or not _same_draft_payload(action, json.loads(existing.payload_json), payload)):
+            raise HTTPException(409, "幂等键已用于其他草稿请求")
+        user.require_store_access(payload["store_id"])
+        return {"demo": True, "idempotent_replay": True, "draft_id": existing.id, "draft": draft_dict(existing)}
+
+    if request_key and (previous := replay()):
+        return previous
+    try:
+        result = draft(db, user, action, title, payload, evidence, request_key=request_key)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if request_key and (previous := replay()):
+            return previous
+        raise
+    return {"demo": True, "idempotent_replay": False, "draft_id": result["id"], "draft": result}
 
 
 class CampaignInput(Input):
@@ -592,6 +628,7 @@ class CampaignPatch(Input):
 class BudgetInput(Input):
     new_budget: Budget = Field(validation_alias=AliasChoices("new_budget", "daily_budget", "new_daily_budget"))
     reason: str = ""
+    request_key: str | None = Field(default=None, min_length=4, max_length=80)
 
 
 def campaign_dict(c):
@@ -630,7 +667,8 @@ def budget_draft(campaign_id: str, body: BudgetInput, db: DB, user: Writer):
     c = scoped_row(db, user, AdCampaign, campaign_id)
     payload = dict(store_id=c.store_id, campaign_id=c.id, currency=c.currency,
                    old_budget=float(c.daily_budget), new_budget=float(body.new_budget), reason=body.reason)
-    return submit(db, user, "ad_budget_update", f"预算调整 · {c.campaign_name}", payload, campaign_dict(c))
+    return submit(db, user, "ad_budget_update", f"预算调整 · {c.campaign_name}", payload, campaign_dict(c),
+                  request_key=body.request_key)
 
 
 @router.get("/ads/keywords")
@@ -648,6 +686,7 @@ def get_keywords(db: DB, user: Reader, campaign_id: str | None = None,
 class Negative(Input):
     keyword_ids: list[str] = Field(min_length=1, max_length=200)
     reason: str = ""
+    request_key: str | None = Field(default=None, min_length=4, max_length=80)
 
 
 def _negative_candidates(db, user, keyword_ids):
@@ -656,6 +695,8 @@ def _negative_candidates(db, user, keyword_ids):
         raise HTTPException(409, "所选关键词已否词或已停用，请刷新后重新选择")
     if any(k.clicks < 10 for k in rows):
         raise HTTPException(400, "小样本保护：点击不足 10 次禁止批量否词")
+    if any(k.term_type != "search_term" for k in rows):
+        raise HTTPException(400, "仅支持对买家搜索词(search_term)提交否词，投放关键词请调整竞价或暂停")
     return rows
 
 
@@ -666,7 +707,9 @@ def negative(body: Negative, db: DB, user: Writer):
         raise HTTPException(400, "请按店铺分别提交")
     evidence = [fields(k, "id", "campaign_id", "keyword_text", "clicks", "orders", "spend", "currency") for k in rows]
     return submit(db, user, "ad_negative_keywords", f"否词审核 · {len(rows)} 条",
-                  dict(store_id=rows[0].store_id, keyword_ids=[k.id for k in rows], reason=body.reason), evidence)
+                  dict(store_id=rows[0].store_id, campaign_id=rows[0].campaign_id,
+                       keyword_ids=[k.id for k in rows], reason=body.reason), evidence,
+                  request_key=body.request_key)
 
 
 @router.get("/ads/keyword-expander")
@@ -927,3 +970,15 @@ def billing(db: DB, user: Reader, store_id: str | None = None):
 def confirm(batch_id: str, db: DB, user: Actor):
     batch, _ = settle_batch(db, user, batch_id, ads_only=True)
     return dict(demo=True, batch=batch_dict(batch))
+
+
+@router.get("/ads/reviews")
+def list_ad_reviews(db: DB, user: Reader, store_id: str | None = None,
+                    campaign_id: str | None = None, sku_code: str | None = None,
+                    days: int = Query(7, ge=1, le=30)):
+    from app.ai.agents.sales_ads.ad_optimization.rules_and_options import collect_post_approval_reviews
+
+    items = collect_post_approval_reviews(
+        db, user, store_id=store_id, campaign_id=campaign_id, sku_code=sku_code, window_days=days,
+    )
+    return dict(demo=True, window_days=days, items=items)

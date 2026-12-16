@@ -15,8 +15,6 @@ import {
 import {
   apiFetch,
   fmtMoney,
-  runAIScenario,
-  type AIScenarioResponse,
   type DeepLinkTarget,
   type UserProfile,
 } from "@/lib/api";
@@ -33,7 +31,7 @@ import {
   erpInputClass,
   erpSelectClass,
 } from "@/components/ui/primitives";
-import { AIPanel } from "@/components/ai/AIPanel";
+import { ReturnInsights } from "./ReturnInsights";
 
 type RmaTab = "messages" | "feedback" | "templates" | "returns" | "refunds" | "tickets" | "reviews";
 type EvidenceTarget = { id: string; refund_no: string; amount: number; currency: string; reason?: string };
@@ -77,8 +75,7 @@ export function RmaWorkspace({
   const [reviews, setReviews] = useState<any[]>([]);
   const [orders, setOrders] = useState<any[]>([]);
 
-  const [aiResult, setAiResult] = useState<AIScenarioResponse | null>(null);
-  const [loadingAi, setLoadingAi] = useState(false);
+  const [analysisOpen, setAnalysisOpen] = useState(false);
   const [ready, setReady] = useState(false);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
@@ -148,7 +145,7 @@ export function RmaWorkspace({
   }, [canSales]);
 
   useEffect(() => {
-    setAiResult(null);
+    setAnalysisOpen(false);
     void loadAll();
   }, [loadAll, userVersion]);
 
@@ -226,18 +223,6 @@ export function RmaWorkspace({
       const message = e instanceof Error ? e.message : String(e);
       if (forReturn) setRetError(message);
       else setRfFieldErr(message);
-    }
-  }
-
-  async function runRmaAgent() {
-    setLoadingAi(true);
-    setErr(null);
-    try {
-      setAiResult(await runAIScenario("return_insights"));
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoadingAi(false);
     }
   }
 
@@ -433,8 +418,13 @@ export function RmaWorkspace({
   const [mail,setMail]=useState({kind:"mail",store_id:"",subject:"",customer_message:""});
   const [stores,setStores]=useState<any[]>([]);
   useEffect(()=>{
-    if(canOps)apiFetch<{items:any[]}>("/api/catalog/stores").then(d=>setStores(d.items)).catch(e=>setErr(e.message));
-  },[canOps]);
+    let current = true;
+    setStores([]);
+    if(canOps) apiFetch<{items:any[]}>("/api/catalog/stores")
+      .then(d=>{if(current) setStores(d.items)})
+      .catch(e=>{if(current) setErr(e.message)});
+    return ()=>{current=false};
+  },[canOps,userVersion]);
   const feedback=tickets.filter(t=>t.ticket_no.startsWith("TKT-FB-"));
   const ticketsShown=(tab==="feedback"?feedback:tickets).filter(t=>!queue||t.status===queue);
   const active=ticketsShown.find(t=>t.id===selected)||ticketsShown[0];
@@ -469,7 +459,7 @@ export function RmaWorkspace({
         </ResponsiveTable>
       </div>}
       <Head title="售后与客服中心">
-        <button className="bi-primary" onClick={()=>void runRmaAgent()} disabled={loadingAi}>✦ Agent 09 售后洞察</button>
+        <button className="bi-primary" aria-expanded={analysisOpen} onClick={()=>setAnalysisOpen(v=>!v)}>✦ Agent 09 售后洞察</button>
         {canOps&&<button disabled={loading} onClick={()=>{setMail({kind:"mail",store_id:stores[0]?.id||"",subject:"",customer_message:""});setInbox(true)}}>＋ 模拟接收买家来信</button>}
         {canApply&&(
               <Button
@@ -528,10 +518,19 @@ export function RmaWorkspace({
           {err&&<p role="alert">{err}</p>}
         </div>
       </AccessibleModal>}
-      {(aiResult || loadingAi) && (
-        <AIPanel title="Agent 09 · 售后退货高频原因聚类与改进建议" result={aiResult} loading={loadingAi} error={null} />
-      )}
-
+      {analysisOpen && !loading && <ReturnInsights key={userVersion}
+        stores={[...new Set([...stores.map(s=>s.id), ...[...returns,...reviews,...tickets].map(r=>r.store_id)].filter(Boolean))]}
+        skus={[...new Set([...returns,...reviews,...tickets].map(r=>r.sku_code).filter(Boolean))]}
+        openSource={(source,number)=>{
+          setQueue("");
+          setTab(source==="ticket"?"tickets":source==="review"?"reviews":"returns");
+          if(source==="ticket") select(tickets.find(t=>t.ticket_no===number)?.id || "");
+          requestAnimationFrame(()=>{
+            const target=document.getElementById("rma-ref-"+number);
+            target?.scrollIntoView({block:"center"});
+            target?.animate([{backgroundColor:"#d1fae5"},{backgroundColor:"transparent"}],{duration:2200});
+          });
+        }}/>}
       <SubTabs active={tab==="refunds"?"returns":tab} onChange={key=>{setQueue("");setTab(key)}} ariaLabel="售后与客服中心子页签"
         tabs={[{key:"tickets",label:"客服工单与邮件"},{key:"messages",label:"多语言消息中心"},{key:"returns",label:"RMA退货与仅退款"},{key:"reviews",label:"商品评论分析"},{key:"feedback",label:"Feedback管理"},{key:"templates",label:"邮件模板与统计"}]}/>
       {(tab==="tickets"||tab==="reviews")&&<Overview title="退货、客诉与工单统计">
@@ -764,7 +763,7 @@ export function RmaWorkspace({
               {["open","evidence_pending","resolved"].map(k=><option key={k} value={k}>{names[k]}</option>)}
             </select>
           </CardHeader>
-          {ticketsShown.map(t=><button key={t.id} onClick={()=>select(t.id)} aria-pressed={active?.id===t.id} className="mb-2 grid w-full gap-1 rounded-xl border border-slate-100 p-3 text-left text-xs aria-pressed:border-indigo-400">
+          {ticketsShown.map(t=><button key={t.id} id={'rma-ref-'+t.ticket_no} onClick={()=>select(t.id)} aria-pressed={active?.id===t.id} className="mb-2 grid w-full gap-1 rounded-xl border border-slate-100 p-3 text-left text-xs aria-pressed:border-indigo-400">
             <b className="text-indigo-700">{t.ticket_no}</b>{t.subject}<small>{t.sku_code} · {names[t.status]||t.status}</small>
           </button>)}
           {!ticketsShown.length&&<p>当前没有匹配记录</p>}
@@ -833,7 +832,7 @@ export function RmaWorkspace({
           </CardHeader>
           <CardContent className="space-y-2.5 text-xs">
             {reviews.map((r) => (
-              <div key={r.id} className="rounded-xl border border-slate-200 p-3.5">
+              <div key={r.id} id={"rma-ref-"+r.review_no} className="rounded-xl border border-slate-200 p-3.5">
                 <div className="flex items-center gap-2">
                   <CopyCode text={r.review_no} />
                   <Badge tone={r.rating <= 2 ? "rose" : "emerald"}>

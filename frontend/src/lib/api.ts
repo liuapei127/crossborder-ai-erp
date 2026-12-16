@@ -275,6 +275,7 @@ export interface ReplenishmentDecision {
 
 export interface AIScenarioResponse {
   profit_analysis?: import("@/components/ai/ProfitAnalysisPanel").ProfitAnalysis | null;
+  ad_analysis?: import("@/modules/sales_ads/AdDecisionPanel").AdOptimizationPayload | null;
   decision?: ReplenishmentDecision | null;
   route?: string | null;
   answer_status?: "answered" | "partial" | "clarify" | "refused" | "denied" | null;

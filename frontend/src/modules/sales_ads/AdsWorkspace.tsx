@@ -35,6 +35,8 @@ import {
 } from "@/components/ui/primitives";
 
 import { AIPanel } from "@/components/ai/AIPanel";
+import { AdDecisionPanel, type BudgetDraftPrefill, type PostApprovalReviewItem } from "./AdDecisionPanel";
+import { AdReviewPanel } from "./AdReviewPanel";
 
 type AdsTab =
   | "dashboard"
@@ -93,7 +95,16 @@ export function AdsWorkspace({
   const [billingData, setBillingData] = useState<{ drafts: any[]; batches: any[] }>({ drafts: [], batches: [] });
 
   const [aiResult, setAiResult] = useState<AIScenarioResponse | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiOpen, setAiOpen] = useState(false);
+  const [aiQuestion, setAiQuestion] = useState("");
+  const [aiMode, setAiMode] = useState<"auto" | "quick">("auto");
   const [loadingAi, setLoadingAi] = useState(false);
+  const aiReqSeq = useRef(0);
+  const [reviews, setReviews] = useState<PostApprovalReviewItem[]>([]);
+  const [loadingReviews, setLoadingReviews] = useState(false);
+  const [budgetRequestKey, setBudgetRequestKey] = useState<string | null>(null);
+  const [budgetCaveat, setBudgetCaveat] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
@@ -147,7 +158,7 @@ export function AdsWorkspace({
         allowedStores.some((s) => s.id === storeId) ? storeId : allowedStores[0]?.id || "store-amz-us";
       if (effectiveStore !== storeId) setStoreId(effectiveStore);
 
-      const [skuRes, lstRes, dRes, cRes, bRes,history,places] = await Promise.all([
+      const [skuRes, lstRes, dRes, cRes, bRes,history,places,revRes] = await Promise.all([
         apiFetch<{ items: any[] }>("/api/catalog/skus").catch(() => ({ items: [] })),
         apiFetch<{ items: any[] }>(`/api/catalog/listings?store_id=${effectiveStore}`).catch(() => ({ items: [] })),
         apiFetch<any>(`/api/sales-ads/ads/dashboard?store_id=${effectiveStore}&ad_type=${adType}&days=${days}`),
@@ -155,6 +166,7 @@ export function AdsWorkspace({
         apiFetch<{ drafts: any[]; batches: any[] }>(`/api/sales-ads/ads/billing?store_id=${effectiveStore}`),
         days===30 ? null : apiFetch<any>("/api/sales-ads/ads/dashboard?store_id="+effectiveStore+"&ad_type="+adType+"&days="+(days===7?14:30)),
         apiFetch<any>("/api/sales-ads/ads/placements-assets?store_id="+effectiveStore+"&ad_type="+adType),
+        apiFetch<{ items: PostApprovalReviewItem[] }>(`/api/sales-ads/ads/reviews?store_id=${effectiveStore}&days=${days}`).catch(() => ({ items: [] })),
       ]);
       if (loadId.current !== version) return;
       setPlacements(places.placements??[]);
@@ -165,6 +177,7 @@ export function AdsWorkspace({
       setCampaigns(cRes.items || []);
       setSelectedCampId(id => cRes.items.some(c => c.id === id) ? id : cRes.items[0]?.id ?? "");
       setBillingData(bRes);
+      setReviews(revRes.items || []);
       setReady(true);
     } catch (e) {
       if (loadId.current === version) setErr(e instanceof Error ? e.message : String(e));
@@ -206,9 +219,15 @@ export function AdsWorkspace({
   }, [canWriteAds, kwPill, kwSkuFilter, storeId, tab]);
 
   useEffect(() => {
+    aiReqSeq.current += 1;
     setAiResult(null);
+    setAiError(null);
+    setLoadingAi(false);
     void loadBase();
-    return () => { loadId.current++; };
+    return () => {
+      loadId.current++;
+      aiReqSeq.current += 1;
+    };
   }, [loadBase, userVersion]);
 
   useEffect(() => {
@@ -229,15 +248,93 @@ export function AdsWorkspace({
     }
   }, [deepLink]);
 
-  async function runAdAgent() {
+  async function runAdAgent(override?: { campaignId?: string; skuCode?: string; question?: string }) {
+    const seq = ++aiReqSeq.current;
+    setAiOpen(true);
     setLoadingAi(true);
+    setAiError(null);
     setErr(null);
     try {
-      setAiResult(await runAIScenario("ad_diagnosis", { store_id: storeId }));
+      const effectiveQuestion = override?.question !== undefined ? override.question : aiQuestion;
+      const payload: Record<string, unknown> = {
+        store_id: storeId,
+        sales_window_days: days,
+        question: effectiveQuestion.trim() || undefined,
+        extra: {
+          ad_type: tab === "dashboard" ? adType : "ALL",
+          analysis_mode: aiMode,
+          ...(override?.campaignId ? { campaign_id: override.campaignId } : {}),
+        },
+      };
+      if (override?.skuCode) payload.sku_code = override.skuCode;
+      const res = await runAIScenario("ad_diagnosis", payload);
+      if (seq !== aiReqSeq.current) return;
+      setAiResult(res);
+    } catch (e) {
+      if (seq === aiReqSeq.current) {
+        const msg = e instanceof Error ? e.message : String(e);
+        setAiError(msg);
+      }
+    } finally {
+      if (seq === aiReqSeq.current) setLoadingAi(false);
+    }
+  }
+
+  async function refreshReviews() {
+    if (!storeId) return;
+    setLoadingReviews(true);
+    try {
+      const res = await apiFetch<{ items: PostApprovalReviewItem[] }>(
+        `/api/sales-ads/ads/reviews?store_id=${storeId}&days=${days}`,
+      );
+      setReviews(res.items || []);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoadingAi(false);
+      setLoadingReviews(false);
+    }
+  }
+
+  function handlePrefillBudgetFromAi(prefill: BudgetDraftPrefill, traceId: string) {
+    const camp = campaigns.find((c) => c.id === prefill.campaign_id) || {
+      id: prefill.campaign_id,
+      campaign_name: prefill.campaign_name,
+      daily_budget: prefill.current_daily_budget,
+      currency: prefill.currency,
+    };
+    setBudgetModalCamp(camp);
+    setNewBudgetVal(String(prefill.suggested_daily_budget));
+    setBudgetReason(prefill.reason);
+    setBudgetCaveat(prefill.caveat);
+    setBudgetRequestKey(`bgt-${traceId}-${prefill.campaign_id}-${prefill.suggested_daily_budget}`.slice(0, 80));
+  }
+
+  async function handleSubmitNegativeFromAi(input: {
+    campaignId: string;
+    keywordIds: string[];
+    reason: string;
+    requestKey: string;
+  }) {
+    setErr(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch<any>("/api/sales-ads/ads/keywords/negative-draft", {
+        method: "POST",
+        body: JSON.stringify({
+          keyword_ids: input.keywordIds,
+          reason: input.reason,
+          request_key: input.requestKey,
+        }),
+      });
+      setNotice(
+        res.idempotent_replay
+          ? `检测到重复提交，已复用原否词草稿 ${res.draft_id}（未重复建单）`
+          : `已提交否词审批草稿 ${res.draft_id}，等待人工终审后生效`,
+      );
+      await loadBase();
+      await loadTabSpecific();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
     }
   }
 
@@ -284,10 +381,20 @@ export function AdsWorkspace({
     try {
       const res = await apiFetch<any>(`/api/sales-ads/ads/campaigns/${budgetModalCamp.id}/budget-draft`, {
         method: "POST",
-        body: JSON.stringify({ new_budget: Number(newBudgetVal), reason: budgetReason }),
+        body: JSON.stringify({
+          new_budget: Number(newBudgetVal),
+          reason: budgetReason,
+          ...(budgetRequestKey ? { request_key: budgetRequestKey } : {}),
+        }),
       });
       setBudgetModalCamp(null);
-      setNotice(`已提交预算调整草稿 ${res.draft_id}，等待老板或管理员终审后生效`);
+      setBudgetRequestKey(null);
+      setBudgetCaveat(null);
+      setNotice(
+        res.idempotent_replay
+          ? `检测到重复提交，已复用原预算草稿 ${res.draft_id}（未重复建单）`
+          : `已提交预算调整草稿 ${res.draft_id}，等待老板或管理员终审后生效`,
+      );
       await loadBase();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -443,6 +550,10 @@ export function AdsWorkspace({
   const axis=rightAxis==="ACOS"?"acos_pct":"tacos_pct";
   const breakdown=split.reduce((n,d)=>n+Number(d.value),0);
   const switchStore=(id:string)=>{
+              aiReqSeq.current += 1;
+              setAiResult(null);
+              setAiError(null);
+              setLoadingAi(false);
               setStoreId(id);
               setKwSkuFilter("");
               setSelectedKwIds([]);
@@ -450,6 +561,7 @@ export function AdsWorkspace({
               setCampaigns([]);
               setDaypartData(null);
               setBillingData({ drafts: [], batches: [] });
+              setReviews([]);
               setNotice(null);
     setDashData(null);setHistory([]);setPlacements([]);
   };
@@ -472,8 +584,32 @@ export function AdsWorkspace({
         <button className="bi-ai" onClick={()=>void runAdAgent()} disabled={loadingAi}>✦ Agent 05 诊断</button>
         {canWriteAds&&<button className="bi-primary" onClick={()=>setNewCampOpen(true)}>新建广告活动</button>}
       </Head>
-      {(aiResult || loadingAi) && (
-        <AIPanel title="Agent 05 · 广告词效与库存联动诊断" result={aiResult} loading={loadingAi} error={null} />
+      {(aiOpen || aiResult || loadingAi || aiError) && (
+        aiResult && !aiResult.ad_analysis ? (
+          <AIPanel title="Agent 05 · 广告词效与库存联动诊断" result={aiResult} loading={loadingAi} error={aiError} />
+        ) : (
+          <AdDecisionPanel
+            result={aiResult}
+            loading={loadingAi}
+            error={aiError}
+            question={aiQuestion}
+            onQuestionChange={setAiQuestion}
+            analysisMode={aiMode}
+            onModeChange={setAiMode}
+            scopeLabel={`${stores.find((s) => s.id === storeId)?.store_name || storeId} · ${tab === "dashboard" ? adType : "ALL"} · 近 ${days} 天`}
+            canWriteAds={canWriteAds}
+            onRun={(override) => void runAdAgent(override)}
+            onClose={() => {
+              aiReqSeq.current += 1;
+              setAiOpen(false);
+              setAiResult(null);
+              setAiError(null);
+              setLoadingAi(false);
+            }}
+            onPrefillBudget={handlePrefillBudgetFromAi}
+            onSubmitNegative={handleSubmitNegativeFromAi}
+          />
+        )
       )}
 
       <SubTabs
@@ -659,9 +795,19 @@ export function AdsWorkspace({
                             <Button
                               size="sm"
                               variant="outline"
+                              onClick={() => void runAdAgent({ campaignId: c.id, skuCode: c.sku_code })}
+                              disabled={loadingAi}
+                            >
+                              AI 诊断
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
                               onClick={() => {
                                 setBudgetModalCamp(c);
                                 setNewBudgetVal(String(Math.max(10, Math.round(c.daily_budget * 0.7))));
+                                setBudgetRequestKey(null);
+                                setBudgetCaveat(null);
                               }}
                             >
                               调预算草稿
@@ -1169,6 +1315,12 @@ export function AdsWorkspace({
             </CardContent>
           </Card>
 
+          <AdReviewPanel
+            items={reviews}
+            loading={loadingReviews}
+            onRefresh={() => void refreshReviews()}
+          />
+
           <Card>
             <CardHeader className="flex items-center justify-between">
               <span className="text-sm font-semibold text-[#171826]">广告扣款发票与结算批次对账</span>
@@ -1235,9 +1387,14 @@ export function AdsWorkspace({
           <div className="space-y-3 text-xs">
             <div className="rounded-lg bg-slate-50 p-3 tabular-nums">
               当前日预算：<b>{fmtMoney(budgetModalCamp.daily_budget, budgetModalCamp.currency)}</b> · 建议新预算：
-              <b className="ml-1 text-indigo-700">{fmtMoney(Number(newBudgetVal || 0), budgetModalCamp.currency)}</b>（差额{" "}
-              {(Number(newBudgetVal || 0) - budgetModalCamp.daily_budget).toFixed(2)} {budgetModalCamp.currency}）
+              <b className="ml-1 text-indigo-700">{fmtMoney(Number(newBudgetVal || 0), budgetModalCamp.currency)}</b>（预算上限差额{" "}
+              {(Number(newBudgetVal || 0) - budgetModalCamp.daily_budget).toFixed(2)} {budgetModalCamp.currency}，非已节省金额）
             </div>
+            {budgetCaveat && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900">
+                {budgetCaveat}
+              </div>
+            )}
             <label className="block space-y-1">
               <span className="font-medium text-slate-700">申请新日预算 ({budgetModalCamp.currency}) *</span>
               <input

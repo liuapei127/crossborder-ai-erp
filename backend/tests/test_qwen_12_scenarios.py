@@ -82,8 +82,8 @@ def test_all_12_scenarios_use_real_qwen(scenario: str):
     )
 
     if scenario == "smart_replenishment":
-        assert body["requires_approval"] is True
-        assert body["draft_ref"]["status"] == "pending_approval"
+        assert body["requires_approval"] is False
+        assert body["draft_ref"] is None and body["decision"]["plan_hash"]
     else:
         assert body["requires_approval"] is False or scenario in {
             "product_enrichment",

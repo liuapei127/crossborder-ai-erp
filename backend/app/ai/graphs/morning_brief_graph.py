@@ -103,7 +103,7 @@ def build_morning_brief_graph(db: Session, user: UserContext):
                     "calculation_note": f"available={x['available']}, daily={x['daily_sales_7d']}",
                 })
                 recs.append({
-                    "action": f"立即通过 Agent 12 为 {x['sku_code']} 生成智能补货采购草稿",
+                    "action": f"通过 Agent 12 核实 {x['sku_code']} 的断货窗口，再决定是否拟单",
                     "priority": "P0",
                     "rationale": f"当前可用库存仅覆盖 {x['cover_days']} 天",
                     "requires_approval": True,

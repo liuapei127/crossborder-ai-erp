@@ -33,6 +33,7 @@ import {
   CardHeader,
   CopyCode,
 } from "@/components/ui/primitives";
+import { ReplenishmentDecision } from "./procurement/ReplenishmentDecision";
 import { AIPanel } from "@/components/ai/AIPanel";
 
 interface RegistryResp {
@@ -239,6 +240,10 @@ export function AIWorkbenchPage({
       const payload: Record<string, unknown> = {};
       if(scenarioKey==="profit_attribution") Object.assign(payload,profitPayload(profitFilters));
       if (skuParam.trim()) payload.sku_code = skuParam.trim();
+      if (scenarioKey === "smart_replenishment") {
+        if (!skuParam.trim()) throw new Error("请选择补货商品");
+        payload.mode = "diagnose";
+      }
       if (scenarioKey === "global_copilot") {
         payload.question = `请综合分析 ${skuParam || "SKU-A100"} 的库存覆盖与利润表现`;
       }
@@ -474,7 +479,7 @@ export function AIWorkbenchPage({
   const filtered=visibleAgents.filter(a=>(!owner||owner===a.owner)&&(!priority||a.priority===priority)&&(!scope||roles[numberOf(a.agent_id)]===scope));
   const descriptions: Record<string, string> = {
     global_copilot: "根据当前岗位权限查询经营数据和知识库，回答时列出依据。",
-    smart_replenishment: "结合销量、可用库存、在途数量和交期计算补货量，生成采购草稿供人工审批。",
+    smart_replenishment: "查看补货量和断货推演。需要拟单时，请在采购页确认收货仓。",
     profit_attribution: "按币种核对销售、成本和退款，解释贡献利润的变化。",
     return_insights: "汇总退货原因，识别需要复核的产品质量问题。",
   };
@@ -776,7 +781,10 @@ export function AIWorkbenchPage({
           )}
 
           {(runResult || runBusy) && (
-            <div id="agent-result"><AIPanel
+            <div id="agent-result">
+              {!runBusy && runResult?.decision && <ReplenishmentDecision key={runResult.trace_id} decision={runResult.decision} asOf={runResult.data_as_of}
+                evidence={runResult.evidence} onChecked={next => setRunResult(prev => prev?.trace_id === runResult.trace_id ? next : prev)}/>}
+              <AIPanel
               title={`执行结果 · ${visibleAgents.find(a=>a.scenario_key===selectedScenario)?.name || "智能助手"}`}
               result={runResult}
               loading={runBusy}

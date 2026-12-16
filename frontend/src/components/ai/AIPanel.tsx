@@ -1,3 +1,4 @@
+import type { PurchaseSelection } from "@/lib/api";
 import { useWorkspace } from "@/components/ui/WorkspaceContext";
 import { ProfitAnalysisPanel } from "./ProfitAnalysisPanel";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -16,7 +17,7 @@ import {
   Table2,
   XCircle,
 } from "lucide-react";
-import { approveDraft, validPurchaseUnitCost, type AIScenarioResponse, type DraftRef, type DraftOverrides, type ProcurementMeta } from "@/lib/api";
+import { apiFetch, approveDraft, validPurchaseUnitCost, type AIScenarioResponse, type DraftRef, type DraftOverrides, type ProcurementMeta } from "@/lib/api";
 import { Badge, Button, Card, CardContent, CardHeader } from "@/components/ui/primitives";
 import { AIMarkdownReport } from "@/components/ai/AIMarkdownReport";
 
@@ -36,6 +37,9 @@ export function PurchaseDraftApproval({ draft, procurementMeta, canApprove = tru
   onExecuted?: (poId?: string) => void; onOpenPO?: (poId: string) => void;
 }) {
   const [approving, setApproving] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [review, setReview] = useState<{ changed: boolean; recommended_qty: number; estimated_amount: number;
+    currency: string; formula: string; blocks: string[] } | null>(null);
   const [approvalMsg, setApprovalMsg] = useState<string | null>(null);
   const [approvalErr, setApprovalErr] = useState<string | null>(null);
   const [poId, setPoId] = useState<string | null>(null);
@@ -48,6 +52,7 @@ export function PurchaseDraftApproval({ draft, procurementMeta, canApprove = tru
   useEffect(() => {
     generation.current += 1;
     setApprovalMsg(null); setApprovalErr(null); setApproving(false); setPoId(null);
+    setChecking(false); setReview(null);
     setQty(String(draft.payload.ordered_qty ?? "")); setCost(String(draft.payload.unit_cost ?? ""));
     setSupplier(String(draft.payload.supplier_id || "")); setWarehouse(String(draft.payload.warehouse_id || "")); setNote("");
     return () => { generation.current += 1; };
@@ -55,21 +60,42 @@ export function PurchaseDraftApproval({ draft, procurementMeta, canApprove = tru
   const isPO = draft.action_type === "create_purchase_order";
   const settled = draft.status !== "pending_approval";
   const numericQty = Number(qty), numericCost = Number(cost);
-  const valid = /^\d+$/.test(qty) && Number.isSafeInteger(numericQty) && numericQty > 0 && validPurchaseUnitCost(cost);
-  const invalidMessage = "数量须为正整数。单价最低 0.01，整数最多 10 位，小数最多 2 位。";
+  const multiple = Number((draft.payload.packing as {multiple?:number} | undefined)?.multiple ?? 1);
+  const valid = /^\d+$/.test(qty) && Number.isSafeInteger(numericQty) && numericQty > 0 && numericQty % multiple === 0 && validPurchaseUnitCost(cost);
+  const invalidMessage = "数量须为 " + multiple + " 的正整数倍。单价最低 0.01，整数最多 10 位，小数最多 2 位。";
+  const selection = draft.payload.selection as PurchaseSelection | undefined;
   const originalQty = Number(draft.payload.ordered_qty || 0);
   const originalCost = Number(draft.payload.unit_cost || 0);
   const currency = String(draft.payload.currency || "USD");
   const control = "mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-2 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100";
 
+  async function refreshPlan() {
+    const current = generation.current;
+    setChecking(true);
+    setApprovalErr(null);
+    try {
+      const data = await apiFetch<NonNullable<typeof review>>(
+        `/api/ai/drafts/${draft.draft_id}/replenishment-review`);
+      if (current === generation.current) setReview(data);
+    } catch (e) {
+      if (current === generation.current) setApprovalErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (current === generation.current) setChecking(false);
+    }
+  }
+
   async function handleDraftDecision(approved: boolean) {
     if (approved && isPO && !valid) { setApprovalErr(invalidMessage); return; }
+    if (approved && isPO && (numericQty !== originalQty || numericCost !== originalCost ||
+      warehouse !== draft.payload.warehouse_id || supplier !== draft.payload.supplier_id) && !note.trim()) {
+      setApprovalErr("调整采购参数时请填写审批备注"); return;
+    }
     const current = generation.current;
     setApproving(true);
     setApprovalMsg(null);
     setApprovalErr(null);
     try {
-      const overrides: DraftOverrides = isPO && approved ? { ordered_qty: numericQty, unit_cost: numericCost,
+      const overrides: DraftOverrides = isPO && approved && !selection ? { ordered_qty: numericQty, unit_cost: numericCost,
         ...(supplier ? { supplier_id: supplier } : {}), ...(warehouse ? { warehouse_id: warehouse } : {}) } : {};
       const res = await approveDraft(draft.draft_id, approved, note, overrides);
       if (current !== generation.current) return;
@@ -90,29 +116,54 @@ export function PurchaseDraftApproval({ draft, procurementMeta, canApprove = tru
         <div className="mt-1 break-all text-xs text-slate-500">草稿编号 {draft.draft_id} · Thread {draft.graph_thread_id || "—"} · request_key {draft.request_key}</div>
       </div>
       <div className="flex flex-wrap gap-2">
-        <Button size="sm" title={isPO ? "恢复 LangGraph HITL 线程，直接生成已审批正式采购单（PO）" : "人工批准草稿并执行"} disabled={!canApprove || settled || approving || !!approvalMsg || (isPO && !valid)} onClick={() => handleDraftDecision(true)}>
+        {isPO && canApprove && !settled && !approvalMsg && <Button size="sm" variant="outline"
+          disabled={approving || checking} onClick={refreshPlan}>{checking ? "复算中…" : "复算最新建议"}</Button>}
+        <Button size="sm" title={isPO ? "恢复 LangGraph HITL 线程，直接生成已审批正式采购单（PO）" : "人工批准草稿并执行"} disabled={!canApprove || settled || approving || checking || !!approvalMsg || (isPO && (!valid || review?.changed || !!review?.blocks.length))} onClick={() => handleDraftDecision(true)}>
           <CheckCircle2 className="h-3.5 w-3.5" />{approving ? "审批中…" : isPO ? "批准并下达采购单" : "批准并执行"}</Button>
         <Button size="sm" variant="outline" disabled={!canApprove || settled || approving || !!approvalMsg} onClick={() => handleDraftDecision(false)}><XCircle className="h-3.5 w-3.5" />驳回</Button>
       </div>
     </div>
     {!canApprove && <p className="mt-3 text-xs text-amber-800">{isPO ? "当前账号无采购草稿审批权限，请由管理员或采购专员处理。" : "当前账号无终审权限，请由老板或系统管理员审批。"}</p>}
-    {isPO && <details className="mt-3 rounded-lg border border-slate-200 bg-white p-3">
+    {review && !settled && !approvalMsg && <div role="status" className="mt-3 space-y-1 rounded-md bg-white p-3 text-xs leading-5">
+      <div className="font-semibold">原建议 {originalQty} 件 · 当前 {review.recommended_qty} 件 · {review.currency} {review.estimated_amount.toFixed(2)}</div>
+      <div>{review.formula}</div>
+      <p className={review.changed || review.blocks.length ? "text-rose-700" : "text-emerald-800"}>
+        {review.changed ? "依据已变化，请驳回后重新诊断。" : "与原计划一致，批准时仍会再次复核。"} {review.blocks.join("。")}
+      </p>
+    </div>}
+    {isPO && <p className="mt-2 text-xs text-slate-600">采购倍数 {multiple} 件 · 起订 {Number(draft.payload.moq ?? 1)} 件</p>}
+    {isPO && Number(draft.payload.overdue_qty) > 0 && <div className="mt-3 rounded-md bg-amber-50 p-3 text-xs text-amber-900">
+      决策日 {String(draft.payload.decision_date)} · 已排除逾期未收 {Number(draft.payload.overdue_qty)} 件，批准前请再核对重复采购风险。
+    </div>}
+    {isPO && selection && <div className="mt-3 space-y-1 rounded-lg bg-white p-3 text-xs leading-5">
+      <strong>{String(draft.payload.formula)}</strong>
+      <p>收货仓 {warehouse} · 计划 {selection.case.order_date} 起算 · 工厂交期 {selection.vendor.lead_time_days} 天。批准即下达，晚于计划日按批准日起算。调整需驳回重选。</p>
+      {selection.rate_source && <p>{selection.case.route === "加急" ? "加急运费 · 人工填报" : selection.rate_source} · 运费 {selection.case.freight?.toFixed(2)} · 对比成本 {selection.case.comparison?.toFixed(2)} · 常规运价版本 {selection.rate_version?.slice(0, 8)}</p>}
+      {selection.case.buffer_gap > 0 && <p className="text-amber-800">采购员已确认期末安全库存差 {selection.case.buffer_gap} 件，请复核。</p>}
+      {selection.transfer_plans.map(m => <p key={m.plan_no} className="break-words text-indigo-800">
+        {m.plan_no} · {m.source} → {m.target} · {m.qty} 件。采购通过后到库存模块单独提交调拨审批。
+      </p>)}
+      {!!selection.deferred.length && <p>另有 {selection.deferred.reduce((n,m) => n + m.qty,0)} 件待到仓，未生成调拨单。</p>}
+      {!settled && !approvalMsg && canApprove && <label>审批备注<input aria-label="审批备注" className={control} value={note}
+        disabled={approving} placeholder="记录复核意见或驳回原因" onChange={e => setNote(e.target.value)} /></label>}
+    </div>}
+    {isPO && !selection && <details className="mt-3 rounded-lg border border-slate-200 bg-white p-3">
       <summary className="cursor-pointer text-xs font-semibold text-indigo-700">审批前微调参数</summary>
       <fieldset disabled={settled || approving || !!approvalMsg || !canApprove} className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4 disabled:opacity-60">
         <label className="text-xs text-slate-600">采购数量<input aria-label="审批采购数量" type="number" min="1" step="1" placeholder="0" className={control} value={qty} onChange={e => setQty(e.target.value.replace(/^0+(?=\d)/, ""))} /></label>
         <label className="text-xs text-slate-600">单价 · {currency}<input aria-label="审批单价" type="number" min="0.01" step="0.01" placeholder="0" className={control} value={cost} onChange={e => setCost(e.target.value.replace(/^0+(?=\d)/, ""))} /></label>
-        {procurementMeta && <><label className="text-xs text-slate-600">供应商<select aria-label="审批供应商" className={control} value={supplier} onChange={e => setSupplier(e.target.value)}><option value="">请选择供应商</option>{procurementMeta.suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</select></label>
-          <label className="text-xs text-slate-600">目标仓库<select aria-label="审批目标仓库" className={control} value={warehouse} onChange={e => setWarehouse(e.target.value)}><option value="">请选择目标仓库</option>{procurementMeta.warehouses.map(w => <option key={w.id} value={w.id}>{w.code} · {w.name}</option>)}</select></label></>}
+        {procurementMeta && <><label className="text-xs text-slate-600">供应商<select disabled={!!draft.payload.plan_hash} title="变更供应商须重新核价" aria-label="审批供应商" className={control} value={supplier} onChange={e => setSupplier(e.target.value)}><option value="">请选择供应商</option>{procurementMeta.suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</select></label>
+          <label className="text-xs text-slate-600">目标仓库<select disabled={!!draft.payload.transit_days} title="变更收货仓须重新确认头程" aria-label="审批目标仓库" className={control} value={warehouse} onChange={e => setWarehouse(e.target.value)}><option value="">请选择目标仓库</option>{procurementMeta.warehouses.map(w => <option key={w.id} value={w.id}>{w.code} · {w.name}</option>)}</select></label></>}
         <label className="text-xs text-slate-600 sm:col-span-2 lg:col-span-4">审批备注<input aria-label="审批备注" className={control} value={note} placeholder="记录调整依据或驳回原因" onChange={e => setNote(e.target.value)} /></label>
       </fieldset>
       <div className="mt-3 text-sm font-semibold tabular-nums text-slate-900">调整后预估金额 · {currency} {valid ? (numericQty * numericCost).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : "—"}</div>
       <p className="mt-1 text-xs text-slate-500">原始建议：{originalQty} 件 × {currency} {originalCost.toFixed(2)}
-        {(numericQty !== originalQty || numericCost !== originalCost || supplier !== String(draft.payload.supplier_id || "") || warehouse !== String(draft.payload.warehouse_id || "")) && <span className="ml-2 text-amber-700">参数已调整，原值与调整值均会记录在审计日志中。</span>}</p>
+        {(numericQty !== originalQty || numericCost !== originalCost || supplier !== String(draft.payload.supplier_id || "") || warehouse !== String(draft.payload.warehouse_id || "")) && <span className="ml-2 text-amber-700">参数已调整，请填写审批备注。原值与调整值均会记录在审计日志中。</span>}</p>
       {!valid && <p role="alert" className="mt-2 text-xs text-rose-700">{invalidMessage}</p>}
     </details>}
     {approvalMsg && <div role="status" className="mt-3 rounded-md bg-emerald-100 p-3 text-xs text-emerald-800">{approvalMsg}
       {poId && onOpenPO && <Button size="sm" variant="ghost" onClick={() => onOpenPO(poId)}>查看采购单追溯 →</Button>}</div>}
-    {approvalErr && <div role="alert" className="mt-3 rounded-md bg-rose-100 p-3 text-xs text-rose-800">审批失败：{approvalErr}</div>}
+    {approvalErr && <div role="alert" className="mt-3 rounded-md bg-rose-100 p-3 text-xs text-rose-800">操作未完成 · {approvalErr}</div>}
   </div>;
 }
 
@@ -527,7 +578,7 @@ export function AIPanel({ title, result, showReport = true, loading, error, onDr
                           </td>
                           <td
                             className={
-                              ev.source_type === "rag_document"
+                              ev.source_type === "rag_document" || result.profit_analysis
                                 ? "max-w-[min(52rem,60vw)] whitespace-pre-wrap break-words px-3.5 py-2 font-medium text-slate-700"
                                 : "whitespace-nowrap px-3.5 py-2 font-semibold tabular-nums text-indigo-700"
                             }

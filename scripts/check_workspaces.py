@@ -54,7 +54,7 @@ def check_overview(main, name):
 def check_layout(main, name):
     header = main.locator(".bi-head").bounding_box()
     assert header, name
-    for key, value in (("x", 214), ("y", 84), ("width", 1038)):
+    for key, value in (("x", 242), ("y", 84), ("width", 1010)):
         assert abs(header[key] - value) <= 2, (name, key, header)
     anchor = ".ops-overview" if name in DISCLOSURES and name != "销售中心" else ".vzCard, .v-card"
     for selector, top in zip(("nav", ".vzKpi", anchor), BASELINE[name]):

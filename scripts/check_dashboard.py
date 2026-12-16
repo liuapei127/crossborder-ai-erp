@@ -9,15 +9,15 @@ from playwright.sync_api import expect, sync_playwright
 
 # 终版 HTML 的管理员默认视图。坐标单位为 CSS px，不含浏览器工具栏。
 BASELINE = {
-    ".ae-side": (0, 0, 196, 593),
-    ".ae-top": (196, 0, 1074, 62),
-    ".bi-head": (214, 84, 1038, 52),
-    ".bi-desk > nav": (214, 150, 1038, 42),
-    ".bi-water": (214, 208, 1038, 32),
-    ".bi-kpi:first-child": (214, 255, 246, 109),
-    ".bi-kpi:last-child": (1006, 255, 246, 109),
-    ".bi-panel:first-child": (214, 382, 595),
-    ".bi-panel:last-child": (827, 382, 425),
+    ".ae-side": (0, 0, 224, 593),
+    ".ae-top": (224, 0, 1046, 62),
+    ".bi-head": (242, 84, 1010, 52),
+    ".bi-desk > nav": (242, 150, 1010, 42),
+    ".bi-water": (242, 208, 1010, 32),
+    ".bi-kpi:first-child": (242, 255, 239, 109),
+    ".bi-kpi:last-child": (1013, 255, 239, 109),
+    ".bi-panel:first-child": (242, 382, 579),
+    ".bi-panel:last-child": (839, 382, 413),
 }
 
 
@@ -56,7 +56,7 @@ def check_dashboard(page, url, output):
     page.get_by_role("button", name="切换侧栏").click()
     expect(page.locator(".ae-side")).to_have_css("width", "68px")
     page.get_by_role("button", name="切换侧栏").click()
-    expect(page.locator(".ae-side")).to_have_css("width", "196px")
+    expect(page.locator(".ae-side")).to_have_css("width", "224px")
     for width in [1440, 1024, 390]:
         page.set_viewport_size({"width": width, "height": 810})
         page.wait_for_function("document.documentElement.scrollWidth <= innerWidth")

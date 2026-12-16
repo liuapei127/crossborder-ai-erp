@@ -12,6 +12,9 @@ os.environ["DATABASE_URL"] = DatabaseConfig().test_database_url
 os.environ["DEMO_DATABASE_URL"] = ""
 os.environ["DATABASE_TARGET"] = "configured"
 os.environ["APP_ENV"] = "test"
+# Keep configured live providers outside isolated test runs.
+for key in ("AMAZON_STORE", "AMAZON_CLIENT_SECRET", "AMAZON_REFRESH_TOKEN", "EASYPOST_KEY", "FREIGHT_URL", "FREIGHT_TOKEN"):
+    os.environ["AGENT12_" + key] = ""
 
 # Import only after routing. Refuse a cached engine from an earlier app import.
 from app.core.database import Base, SessionLocal, engine, init_db  # noqa: E402

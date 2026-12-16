@@ -37,6 +37,15 @@ class Settings(BaseSettings):
     agent08_mode: Literal["auto", "rules", "shadow"] = "auto"
     agent08_timeout_seconds: float = Field(25, ge=1, le=90)
     embedding_model: str = "text-embedding-v3"
+    agent12_amazon_store: str = ""
+    agent12_amazon_user: str = ""
+    agent12_amazon_client_id: str = Field(default="", repr=False)
+    agent12_amazon_client_secret: str = Field(default="", repr=False)
+    agent12_amazon_refresh_token: str = Field(default="", repr=False)
+    agent12_easypost_key: str = Field(default="", repr=False)
+    agent12_easypost_routes: str = Field(default="", repr=False)
+    agent12_freight_url: str = Field(default="", repr=False)
+    agent12_freight_token: str = Field(default="", repr=False)
     llm_timeout_seconds: int = 30
     llm_enable_thinking: bool = False
 

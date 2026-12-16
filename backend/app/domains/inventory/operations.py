@@ -1,5 +1,6 @@
 """仓储台与只读智能体共用的权限范围、库存及物流口径。"""
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+import json
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
@@ -7,11 +8,12 @@ from sqlalchemy.orm import Session, selectinload
 from app.core.changes import business_time
 from app.core.security import UserContext
 from app.models.entities import (
-    SKU, FbaPackingBox, FbaShipmentPlan, FbaShipmentPlanItem, InventoryBalance, InventoryTransaction,
+    AIActionDraft, SKU, FbaPackingBox, FbaShipmentPlan, FbaShipmentPlanItem, InventoryBalance, InventoryTransaction,
     PurchaseOrder, ReturnOrder, SalesOrder, SalesOrderItem, Shipment, StocktakeSnapshot, TrackingNode, User,
     Warehouse,
 )
 
+FBA_SETTLEMENT_STORES = {"wh-fba-us": "store-amz-us", "wh-fba-uk": "store-amz-uk"}
 DEFAULT_WAREHOUSE = "wh-sz-cn"
 DEMO_DATE = date(2026, 12, 11)
 FORMULA = "on_hand - reserved - damaged - inspection_hold"
@@ -180,6 +182,46 @@ def plan_row(plan, codes, boxes=None, available=None):
     }
 
 
+def transfer_conflict(db, source, sku_id, *, parent_id=None):
+    """Check pending work under the SKU lock. Sibling allocations belong to one forecast."""
+    plans = db.scalars(select(FbaShipmentPlan).join(FbaShipmentPlanItem).where(
+        FbaShipmentPlan.from_warehouse_id == source, FbaShipmentPlanItem.sku_id == sku_id,
+        (FbaShipmentPlan.status == "submitted") |
+        ((FbaShipmentPlan.status == "draft") &
+         (FbaShipmentPlan.id.startswith("a12-") | FbaShipmentPlan.id.startswith("arr-")))))
+    for other in plans:
+        if not other.id.startswith("a12-"):
+            if parent_id:
+                return True
+            continue
+        owner = other.id[4:].rsplit("-", 1)[0]
+        if owner == parent_id:
+            continue
+        if other.status == "submitted":
+            return True
+        if parent_id:
+            draft = db.get(AIActionDraft, owner, populate_existing=True)
+            if draft and draft.status == "pending_approval" and (
+                    draft.expires_at.replace(tzinfo=timezone.utc) < datetime.now(timezone.utc)):
+                continue
+            return True
+    return False
+
+
+def linked_purchase_ready(db, plan):
+    if not plan.id.startswith("a12-"):
+        return True
+    draft = db.get(AIActionDraft, plan.id[4:].rsplit("-", 1)[0])
+    if not draft or draft.status != "executed" or draft.action_type != "create_purchase_order":
+        return False
+    payload = json.loads(draft.payload_json)
+    links = (payload.get("selection") or {}).get("transfer_plans", [])
+    return len(plan.items) == 1 and plan.items[0].sku_id == payload["sku_id"] and any(
+        link["id"] == plan.id and link["plan_no"] == plan.plan_no and link["store_id"] == plan.store_id
+        and link["source"] == plan.from_warehouse_id and link["target"] == plan.to_warehouse_id
+        and link["qty"] == plan.items[0].planned_qty for link in links)
+
+
 def plan_actions(plan, user):
     actions = []
     if user.can_access_warehouse(plan.from_warehouse_id):
@@ -198,6 +240,9 @@ def plan_actions(plan, user):
     if (plan.status in ("shipped", "partially_received") and user.can_do_action("stock")
             and user.can_access_warehouse(plan.to_warehouse_id)):
         actions.append("receive")
+    if plan.id.startswith(("a12-", "arr-")):
+        actions = [a for a in actions if a != "revise" and not (
+            a == "approve-lock" and plan.status != "submitted")]
     return actions
 
 
@@ -218,7 +263,7 @@ def plans(db, user, pending=False):
                 "fnsku_labeled": b.fnsku_labeled, "note": b.note,
             })
     available = planning_availability(db, rows, user)
-    return [{**plan_row(p, codes, boxes_by_plan.get(p.id, []), available), "actions": plan_actions(p, user)}
+    return [{**plan_row(p, codes, boxes_by_plan.get(p.id, []), available), "actions": plan_actions(p, user) if linked_purchase_ready(db, p) else []}
             for p in rows]
 
 

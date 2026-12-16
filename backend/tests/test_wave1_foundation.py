@@ -4,10 +4,11 @@ from decimal import Decimal
 import json
 
 from fastapi.testclient import TestClient
+from tests.replenishment_requests import confirmation
 import pytest
 from sqlalchemy import func, select
 
-from app.ai.graphs import copilot_graph, replenishment_graph
+from app.ai.graphs import copilot_graph, replenishment_investigation
 from app.core.database import SessionLocal
 from app.core.security import ACTIONS, MODULES, get_current_user
 from app.domains.inventory import service as inventory
@@ -26,8 +27,8 @@ client = TestClient(app)
 
 @pytest.fixture(autouse=True)
 def fresh_db(monkeypatch, fresh_demo_db):
-    for graph in (copilot_graph, replenishment_graph):
-        monkeypatch.setattr(graph, "invoke_qwen_text",
+    monkeypatch.setattr(replenishment_investigation, "_choose", lambda *a: None)
+    monkeypatch.setattr(copilot_graph, "invoke_qwen_text",
                             lambda *args, **kwargs: (kwargs["fallback_text"], "deterministic-fallback"))
 
 
@@ -155,11 +156,14 @@ def test_copilot_rejections_are_audited_before_invoking_tools(monkeypatch):
         assert logs[0]["trace_id"] == answer["trace_id"]
 
 
-def test_allowed_ad_question_has_no_profit_evidence_or_draft_leak():
+def test_allowed_ad_question_has_no_profit_evidence_or_draft_leak(monkeypatch):
+    # Fixed decision day for the Dec 10 seed, including the overdue Dec 15 PO.
+    from datetime import date as snapshot_date
+    monkeypatch.setattr("app.domains.procurement.service.decision_day", lambda: snapshot_date(2026, 12, 16))
     response = api("POST", "ai/chat", "us_ads", {"question": "SKU-A100 广告 ACOS 和库存"})
     assert response["success"] and response["evidence"]
     assert not any(k in str(response) for k in ("get_profit_breakdown", "unit_cost", "GBP", "A400"))
-    draft = api("POST", "ai/scenarios/smart_replenishment", data={"sku_code": "SKU-A100"})["draft_ref"]
+    draft = api("POST", "ai/scenarios/smart_replenishment", data=confirmation(client, {"sku_code": "SKU-A100"}))["draft_ref"]
     assert api("GET", "ai/drafts", "us_ops")["items"] == []
     api("POST", "ai/scenarios/profit_attribution", "us_ops", {}, 403)
     result = api("POST", f"ai/drafts/{draft['draft_id']}/approve", "u-boss", {"approved": True})
@@ -310,10 +314,13 @@ def test_shared_seed_and_repeated_startup():
         assert db.scalar(select(FreightBill.total_amount).where(FreightBill.bill_no == "FRT-US-1206")) == Decimal("85.50")
 
 
-def test_revoked_permissions_block_manual_and_ai_execution():
+def test_revoked_permissions_block_manual_and_ai_execution(monkeypatch):
+    # Fixed decision day for the Dec 10 seed, including the overdue Dec 15 PO.
+    from datetime import date as snapshot_date
+    monkeypatch.setattr("app.domains.procurement.service.decision_day", lambda: snapshot_date(2026, 12, 16))
     path = "procurement/purchase-orders/po-2026-003/"
     api("POST", path + "submit", "buyer", {})
-    draft = api("POST", "ai/scenarios/smart_replenishment", data={"sku_code": "SKU-A100"})["draft_ref"]
+    draft = api("POST", "ai/scenarios/smart_replenishment", data=confirmation(client, {"sku_code": "SKU-A100"}))["draft_ref"]
     api("PUT", "system/roles/approver", data={"allowed_actions": ["download"]})
     api("POST", path + "approve", "boss", {}, 403)
     api("POST", f"ai/drafts/{draft['draft_id']}/approve", "boss", {}, 403)

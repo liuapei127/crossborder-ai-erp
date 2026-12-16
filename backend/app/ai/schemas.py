@@ -67,6 +67,7 @@ class DraftRef(BaseModel):
 
 class AIScenarioResponse(BaseModel):
     profit_analysis: dict[str, Any] | None = None
+    decision: dict[str, Any] | None = None
     route: str | None = None
     answer_status: Literal["answered", "partial", "clarify", "refused", "denied"] | None = None
     evidence_checks: list[EvidenceCheck] = Field(default_factory=list)

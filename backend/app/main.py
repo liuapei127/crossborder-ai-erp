@@ -17,6 +17,7 @@ from app.domains.catalog.router import router as catalog_router
 from app.domains.finance_rma.router import router as finance_router
 from app.domains.inventory.router import router as inventory_router
 from app.domains.procurement.router import router as procurement_router
+from app.domains.procurement.watch import schedule
 from app.domains.sales_ads.router import router as sales_ads_router
 from app.domains.system.coordination import router as coordination_router
 from app.domains.system.goals import router as goals_router
@@ -31,6 +32,7 @@ async def lifespan(_app: FastAPI):
     hybrid_rag.ensure_indexed()
     hybrid_rag.start_warmup()
     monitor = asyncio.create_task(hybrid_rag.monitor()) if hybrid_rag._use_milvus() else None
+    patrol = asyncio.create_task(schedule()) if settings.app_env != "test" else None
     try:
         yield
     finally:
@@ -38,6 +40,10 @@ async def lifespan(_app: FastAPI):
             monitor.cancel()
             with suppress(asyncio.CancelledError):
                 await monitor
+        if patrol:
+            patrol.cancel()
+            with suppress(asyncio.CancelledError):
+                await patrol
         hybrid_rag.close()
 
 

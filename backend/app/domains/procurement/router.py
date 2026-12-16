@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
+import json
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -14,8 +15,9 @@ from app.core.audit import write_audit_log
 
 from app.core.database import get_db
 from app.core.security import UserContext, get_current_user
-from app.domains.procurement import service
-from app.models.entities import PurchaseOrder, SKU, Supplier, Warehouse
+from app.domains.procurement import service, watch, arrivals, packing, adjustments, freight, portfolio, amazon, sales_feed, limits, order_reviews
+from app.domains.procurement.guards import PlanConflict, lock_skus
+from app.models.entities import AuditLog, PurchaseOrder, SKU, Store, Supplier, Warehouse
 
 router = APIRouter(prefix="/api/procurement", tags=["采购供应链全闭环"])
 
@@ -27,7 +29,7 @@ def api_errors(db):
     except PermissionError as exc:
         db.rollback()
         raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except service.ReceiptConflict as exc:
+    except (service.ReceiptConflict, PlanConflict) as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
@@ -54,6 +56,7 @@ class CreatePORequest(BaseModel):
     auto_submit: bool = False
     source_recommendation_id: str | None = None
     manual_stock: bool = False
+    cost_unverified: bool = False
 
 
 class UpdatePORequest(BaseModel):
@@ -82,6 +85,7 @@ class GenerateRequest(BaseModel):
     transit_days: int = 0
     warehouse_id: str | None = None
     only_needed: bool = True
+    store_id: str | None = None
 
 
 class ReasonRequest(BaseModel):
@@ -178,9 +182,67 @@ def update_supplier(supplier_id: str, payload: SupplierUpdate, db: Session = Dep
         return {"demo": True, **_columns(row)}
 
 
+@router.get("/sales-feed")
+def sales_status(store_id: str, db: Session = Depends(get_db), user: UserContext = Depends(get_current_user)):
+    with api_errors(db):
+        return amazon.status(db, user, store_id)
+
+
+@router.post("/sales-feed/retry")
+def retry_sales(store_id: str, db: Session = Depends(get_db), user: UserContext = Depends(get_current_user)):
+    from datetime import datetime, timezone
+    with api_errors(db):
+        sales_feed.require_admin(user)
+        user.require_store_access(store_id)
+        store = db.get(Store, store_id)
+        if not store:
+            raise ValueError("店铺不存在")
+        amazon.run_sync(db, user, store, datetime.now(timezone.utc), manual=True)
+        db.commit()
+        return amazon.status(db, user, store_id)
+
+
+@router.post("/sales-feed")
+def import_report(body: sales_feed.Report, db: Session = Depends(get_db), user: UserContext = Depends(get_current_user)):
+    with api_errors(db):
+        result = sales_feed.ingest(db, user, body)
+        if body.confirm:
+            db.commit()
+        return result
+
+
+@router.post("/freight-quote")
+def request_freight(body: freight.QuoteRequest, db: Session = Depends(get_db),
+                    user: UserContext = Depends(get_current_user)):
+    with api_errors(db):
+        key = freight.request(db, user, body)
+        db.commit()
+        return {"demo": True, "rate_id": key}
+
+
+class PackRequest(BaseModel):
+    sku_id: str
+    supplier_id: str
+    previous: int = Field(gt=0)
+    previous_capacity: int | None = None
+    multiple: int | None = Field(default=None, gt=0, le=100000, strict=True)
+    capacity: int | None = Field(default=None, gt=0, le=10000000, strict=True)
+
+
+@router.put("/packing")
+def set_pack(body: PackRequest, db: Session = Depends(get_db), user: UserContext = Depends(get_current_user)):
+    with api_errors(db):
+        pack = packing.configure(db, user, body)
+        db.commit()
+        return {"demo": True, "packing": pack}
+
+
 @router.get("/meta")
 def procurement_meta(db: Session = Depends(get_db), user: UserContext = Depends(get_current_user)):
     return dict(demo=True,
+        stores=[dict(id=s.id, name=s.store_name, market=s.marketplace)
+                for s in db.scalars(select(Store).where(Store.status == "active").order_by(Store.id))
+                if user.can_access_store(s.id)],
         skus=[_meta_sku(s, user.can_view_cost) for s in db.scalars(select(SKU).where(SKU.status == "active")).all()],
         suppliers=[_columns(s) for s in db.scalars(select(Supplier).where(Supplier.status == "active")).all()],
         warehouses=[_columns(w) for w in db.scalars(select(Warehouse)).all() if user.can_access_warehouse(w.id)])
@@ -188,19 +250,19 @@ def procurement_meta(db: Session = Depends(get_db), user: UserContext = Depends(
 
 @router.get("/replenishment/scan")
 def replenishment_scan(target_cover_days: int = 30, sales_window_days: int = 7, warehouse_id: str | None = None,
-        transit_days: int = 0,
+        transit_days: int = 0, store_id: str | None = None,
         db: Session = Depends(get_db), user: UserContext = Depends(get_current_user)):
     with api_errors(db):
-        return {"demo": True, **service.scan_replenishment_suggestions(db, user, target_cover_days, sales_window_days, warehouse_id, transit_days)}
+        return {"demo": True, **service.scan_replenishment_suggestions(db, user, target_cover_days, sales_window_days, warehouse_id, transit_days, store_id)}
 
 
 @router.get("/replenishment/plan/{sku_code}")
 def api_replenishment_plan(sku_code: str, target_cover_days: int = 30, sales_window_days: int = 7,
-        warehouse_id: str | None = None, transit_days: int = 0,
+        warehouse_id: str | None = None, transit_days: int = 0, store_id: str | None = None,
         db: Session = Depends(get_db), user: UserContext = Depends(get_current_user)):
     with api_errors(db):
         return {"demo": True, **service.compute_replenishment_plan(db, sku_code, target_cover_days,
-                                                                  sales_window_days, warehouse_id, user, transit_days=transit_days)}
+                                                                  sales_window_days, warehouse_id, user, transit_days=transit_days, store_id=store_id)}
 
 
 @router.get("/replenishment/recommendations")
@@ -230,11 +292,16 @@ def recommendation_to_po(rec_id: str, payload: RecommendationPORequest,
         db: Session = Depends(get_db), user: UserContext = Depends(get_current_user)):
     with api_errors(db):
         user.require_roles(["admin", "buyer"])
+        rec = service.require_recommendation_access(db, user, rec_id)
+        lock_skus(db, [rec.sku_id])
         rec = service.require_recommendation_access(db, user, rec_id, for_update=True)
         if rec.status != "open":
             raise ValueError("仅 open 建议单可转为人工 PO")
         plan = service.compute_replenishment_plan(db, db.get(SKU, rec.sku_id).sku_code,
-            rec.target_cover_days, rec.sales_window_days, rec.target_warehouse_id, user, transit_days=rec.transit_days)
+            rec.target_cover_days, rec.sales_window_days, rec.target_warehouse_id, user, transit_days=rec.transit_days,
+            store_id=json.loads(rec.snapshot_json).get("store_id"))
+        if (payload.warehouse_id or rec.target_warehouse_id or "wh-sz-cn") not in plan["receiving_ids"]:
+            raise PlanConflict("收货仓不匹配当前站点")
         po = service.create_purchase_order(db, user=user,
             supplier_id=payload.supplier_id or rec.supplier_id,
             warehouse_id=payload.warehouse_id or rec.target_warehouse_id or "wh-sz-cn",
@@ -319,9 +386,106 @@ def api_receive_po(po_id: str, payload: ReceivePORequest, db: Session = Depends(
         return result
 
 
+@router.get("/order-change-requests")
+def list_order_changes(db: Session = Depends(get_db), user: UserContext = Depends(get_current_user)):
+    with api_errors(db):
+        return order_reviews.pending(db, user)
+
+
+@router.post("/order-change-requests/{key}")
+def review_order_change(key: str, body: adjustments.Review, db: Session = Depends(get_db),
+                        user: UserContext = Depends(get_current_user)):
+    with api_errors(db):
+        result = order_reviews.review(db, user, key, body)
+        db.commit()
+        return result
+
+
 @router.post("/purchase-orders/{po_id}/changes")
 def api_change_po(po_id: str, payload: POChangeRequest, db: Session = Depends(get_db), user: UserContext = Depends(get_current_user)):
     with api_errors(db):
         result = service.apply_purchase_order_change(db, user=user, po_id=po_id, **payload.model_dump())
         db.commit()
         return {"demo": True, **result}
+
+
+class FollowOrder(BaseModel):
+    previous: date
+    expected: date | None = None
+
+
+class ConfirmArrival(BaseModel):
+    version: str = Field(pattern="^[a-f0-9]{64}$")
+
+
+@router.get("/monthly-budget")
+def monthly_budget(warehouse_id: str, currency: str, db: Session = Depends(get_db),
+                   user: UserContext = Depends(get_current_user)):
+    with api_errors(db):
+        return limits.summary(db, user, warehouse_id, currency, service.decision_day())
+
+
+@router.put("/monthly-budget")
+def set_monthly_budget(body: limits.Limit, db: Session = Depends(get_db),
+                       user: UserContext = Depends(get_current_user)):
+    with api_errors(db):
+        result = limits.configure(db, user, body, service.decision_day())
+        db.commit()
+        return result
+
+
+@router.post("/replenishment/budget")
+def allocate_budget(body: portfolio.Budget, db: Session = Depends(get_db),
+                    user: UserContext = Depends(get_current_user)):
+    with api_errors(db):
+        return portfolio.allocate_budget(db, user, body)
+
+
+@router.get("/risk-center")
+def risk_center(db: Session = Depends(get_db), user: UserContext = Depends(get_current_user)):
+    with api_errors(db):
+        report = watch.patrol(db, user)
+        report["adjustments"] = adjustments.pending(db, user)
+        report["can_request"] = user.role == "buyer"
+        log = db.get(AuditLog, watch.daily_id(user))
+        report["last_run"] = log.created_at.replace(tzinfo=watch.timezone.utc).astimezone(watch.CN).isoformat() if log else None
+        return report
+
+
+@router.post("/risk-center/orders/{po_id}")
+def follow_order(po_id: str, body: FollowOrder, db: Session = Depends(get_db),
+                 user: UserContext = Depends(get_current_user)):
+    with api_errors(db):
+        message = watch.follow_po(db, user, po_id, body.previous, body.expected)
+        db.commit()
+        return {"demo": True, "message": message}
+
+
+@router.post("/risk-center/arrivals/{receipt_id}")
+def confirm_arrival(receipt_id: str, body: ConfirmArrival, db: Session = Depends(get_db),
+                    user: UserContext = Depends(get_current_user)):
+    with api_errors(db):
+        watch.require_view(user)
+        result = arrivals.confirm(db, user, receipt_id, body.version)
+        db.commit()
+        return result
+
+
+@router.post("/risk-center/adjustments")
+def propose_adjustment(body: adjustments.Proposal, db: Session = Depends(get_db),
+                       user: UserContext = Depends(get_current_user)):
+    with api_errors(db):
+        watch.require_view(user)
+        message = adjustments.propose(db, user, body)
+        db.commit()
+        return {"demo": True, "message": message}
+
+
+@router.post("/risk-center/adjustments/{key}")
+def review_adjustment(key: str, body: adjustments.Review, db: Session = Depends(get_db),
+                      user: UserContext = Depends(get_current_user)):
+    with api_errors(db):
+        watch.require_view(user)
+        message = adjustments.review(db, user, key, body)
+        db.commit()
+        return {"demo": True, "message": message}

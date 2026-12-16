@@ -6,6 +6,7 @@ from __future__ import annotations
 """
 
 from fastapi.testclient import TestClient
+from tests.replenishment_requests import confirmation
 import pytest
 
 from app.main import app
@@ -81,12 +82,15 @@ def test_b08_multicurrency_profit_isolation():
     assert "USD" in totals and "GBP" in totals
 
 
-def test_a01_langgraph_hitl_replenishment_interrupt_and_resume():
+def test_a01_langgraph_hitl_replenishment_interrupt_and_resume(monkeypatch):
+    # Fixed decision day for the Dec 10 seed, including the overdue Dec 15 PO.
+    from datetime import date as snapshot_date
+    monkeypatch.setattr("app.domains.procurement.service.decision_day", lambda: snapshot_date(2026, 12, 16))
     # 1. Run Agent 12 (LangGraph HITL pauses at interrupt() and creates pending draft)
     r = client.post(
         "/api/ai/scenarios/smart_replenishment",
         headers={"X-Demo-User": "u-admin"},
-        json={"sku_code": "SKU-A100", "target_cover_days": 30},
+        json=confirmation(client, {"sku_code": "SKU-A100", "target_cover_days": 30}),
     )
     assert r.status_code == 200
     data = r.json()

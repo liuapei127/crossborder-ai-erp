@@ -12,6 +12,7 @@
 - 开发指南与跨模块契约（必读）：[AGENTS.md](./AGENTS.md)
 - **Git 安全规范（必读）**：[AI_GIT_RULES.md](./AI_GIT_RULES.md)
 - Hybrid RAG 知识库原文：[docs/业务名词.md](./docs/业务名词.md)、[docs/业务流程.md](./docs/业务流程.md)
+- [Agent 12 风险巡检、补货决策、供应商比价与到仓调拨验收](./docs/Agent12-开发交接与验收.md)
 
 ---
 

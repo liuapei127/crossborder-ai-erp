@@ -90,11 +90,13 @@ def test_payment_overpay_guard_and_po_change_log():
         "reason": "工厂原料涨价并延后交期",
         "expected_date": date(2026, 12, 28).isoformat(),
         "po_item_id": item_id,
-        "new_ordered_qty": 25,
+        "new_ordered_qty": 100,
         "new_unit_cost": 9.5,
     })
-    assert changed["po"]["items"][0]["ordered_qty"] == 25
-    assert changed["po"]["items"][0]["unit_cost"] == 9.5
+    assert changed["pending"]
+    call("POST", f"/api/procurement/order-change-requests/{changed['request_id']}", "boss", {"approved": True, "note": "复核调价"})
+    updated = call("GET", f"/api/procurement/purchase-orders/{po['id']}", "buyer")
+    assert updated["items"][0]["ordered_qty"] == 100 and updated["items"][0]["unit_cost"] == 9.5
     detail = call("GET", f"/api/procurement/purchase-orders/{po['id']}", "buyer")
     assert len(detail["changes"]) == 1 and detail["changes"][0]["reason"] == "工厂原料涨价并延后交期"
 

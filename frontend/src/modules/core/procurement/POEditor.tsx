@@ -6,14 +6,16 @@ import { Modal, inputClass, money, ErrorBox, errorText } from "./ui";
 
 interface Line { sku_id: string; ordered_qty: string; unit_cost: string }
 const emptyLine = (): Line => ({ sku_id: "", ordered_qty: "1", unit_cost: "" });
-export interface POEditorSeed { plan?: ReplenishmentPlanItem; recommendationId?: string; po?: PurchaseOrder }
+export interface POEditorSeed { costUnverified?: boolean; plan?: Pick<ReplenishmentPlanItem,
+  "sku_id" | "supplier_id" | "warehouse_id" | "receiving_ids" | "recommended_qty" | "unit_cost" | "currency" | "slow_moving_alert">; recommendationId?: string; po?: PurchaseOrder }
 export function POEditor({ meta, seed, plans = [], onClose, onSaved }: {
   meta: ProcurementMeta; seed: POEditorSeed; plans?: ReplenishmentPlanItem[]; onClose: () => void; onSaved: (po: PurchaseOrder) => void;
 }) {
   const po = seed.po, plan = seed.plan;
   const activeSupplier = (id?: string | null) => meta.suppliers.find(s => s.id === id)?.id || "";
   const [supplier, setSupplier] = useState(() => activeSupplier(po?.supplier_id || plan?.supplier_id));
-  const [warehouse, setWarehouse] = useState(po?.warehouse_id || plan?.warehouse_id || (meta.warehouses.find(w => w.id === "wh-sz-cn") || meta.warehouses[0])?.id || "");
+  const warehouses = meta.warehouses.filter(w => !plan?.receiving_ids || plan.receiving_ids.includes(w.id));
+  const [warehouse, setWarehouse] = useState(po?.warehouse_id || plan?.warehouse_id || (warehouses.find(w => w.id === "wh-sz-cn") || warehouses[0])?.id || "");
   const [currency, setCurrency] = useState(po?.currency || plan?.currency || "USD");
   const [expected, setExpected] = useState(po?.expected_date || "");
   const [note, setNote] = useState(po?.note || "");
@@ -37,7 +39,8 @@ export function POEditor({ meta, seed, plans = [], onClose, onSaved }: {
   }
   const [busy, setBusy] = useState(false), [error, setError] = useState<string | null>(null);
   const fromRec = !!seed.recommendationId;
-  const manualStock = plan?.recommended_qty === 0 || !!po?.manual_stock;
+  const unverified = !!seed.costUnverified;
+  const manualStock = unverified || plan?.recommended_qty === 0 || !!po?.manual_stock;
   const slowMovingSKUs = [...new Set(lines.filter(line =>
     (seed.plan?.sku_id === line.sku_id && seed.plan.slow_moving_alert) || plans.some(p => p.sku_id === line.sku_id && p.slow_moving_alert))
     .map(line => meta.skus.find(s => s.id === line.sku_id)?.sku_code || line.sku_id))];
@@ -62,7 +65,7 @@ export function POEditor({ meta, seed, plans = [], onClose, onSaved }: {
       const path = po ? `/api/procurement/purchase-orders/${po.id}` : fromRec ? `/api/procurement/replenishment/recommendations/${seed.recommendationId}/to-po` : "/api/procurement/purchase-orders";
       const body = fromRec ? { supplier_id: supplier, warehouse_id: warehouse, ordered_qty: numericLines[0].ordered_qty, unit_cost: numericLines[0].unit_cost, note } : {
         supplier_id: supplier, warehouse_id: warehouse, note, expected_date: expected || null, items: numericLines,
-        ...(!po ? { currency, auto_submit: autoSubmit, manual_stock: manualStock } : {}),
+        ...(!po ? { currency, auto_submit: autoSubmit, manual_stock: manualStock && !unverified, cost_unverified: unverified } : {}),
       };
       const saved = await apiFetch<PurchaseOrder>(path, { method: po ? "PUT" : "POST", body: JSON.stringify(body) });
       onSaved(saved);
@@ -73,7 +76,7 @@ export function POEditor({ meta, seed, plans = [], onClose, onSaved }: {
     const button = (event.nativeEvent as SubmitEvent).submitter;
     if (valid && !busy) void save(button?.getAttribute("value") === "submit");
   }
-  const noteField = <label className="block space-y-1 text-xs text-slate-600">{manualStock ? "人工备货原因（必填）" : "采购备注"}<textarea required={manualStock} aria-label={manualStock ? "人工备货原因" : "采购备注"} className={`${inputClass} h-20 py-2`} value={note} onChange={e => setNote(e.target.value)} placeholder="采购依据、交付要求或调整原因" /></label>;
+  const noteField = <label className="block space-y-1 text-xs text-slate-600">{unverified ? "成本未核实原因（必填）" : manualStock ? "人工备货原因（必填）" : "采购备注"}<textarea required={manualStock} aria-label={unverified ? "成本未核实原因" : manualStock ? "人工备货原因" : "采购备注"} className={`${inputClass} h-20 py-2`} value={note} onChange={e => setNote(e.target.value)} placeholder="采购依据、交付要求或调整原因" /></label>;
   const actions = (
     <div className="po-actions">
       {error && <div className="w-full"><ErrorBox>{error}</ErrorBox></div>}
@@ -91,13 +94,14 @@ export function POEditor({ meta, seed, plans = [], onClose, onSaved }: {
   );
   return <Modal footer={actions} title={po ? `编辑采购单 · ${po.po_no}` : manualStock ? "人工备货 · 采购草稿" : fromRec ? "补货建议 → 采购草稿单" : "新建采购单"} onClose={() => { if (!busy) onClose(); }}>
     <form id={formId} className="space-y-5" onSubmit={submit}>
-      {manualStock && <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">建议补货量为 0。请填写实际采购数量和备货原因，保存后仍需审批。</p>}
+      {unverified && <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">本次未采用成本方案。请核实采购单价、在途和逾期订单，说明尚未核实的成本及采购理由。保存后仍需审批。</p>}
+      {manualStock && !unverified && <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">建议补货量为 0。请填写实际采购数量和备货原因，保存后仍需审批。</p>}
       {manualStock && noteField}
       {slowMovingSKUs.length > 0 && <div role="note" className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900"><b>高库龄/滞销提醒：{slowMovingSKUs.join("、")}</b><p className="mt-1 text-xs">该商品库龄较长，请确认是否仍需下采购单，避免积压与长期仓储费。此提醒不阻止人工采购。</p></div>}
       <fieldset disabled={busy} className="space-y-5 disabled:opacity-60">
         <div className="grid gap-4 sm:grid-cols-2">
           <label className="space-y-1 text-xs text-slate-600">供应商 *<select required aria-label="采购单供应商" className={inputClass} value={activeSupplier(supplier)} onChange={e => setSupplier(e.target.value)}><option value="">请选择供应商</option>{meta.suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</select></label>
-          <label className="space-y-1 text-xs text-slate-600">目标仓库 *<select required aria-label="采购单目标仓库" className={inputClass} value={warehouse} onChange={e => setWarehouse(e.target.value)}><option value="">请选择仓库</option>{meta.warehouses.map(w => <option key={w.id} value={w.id}>{w.code} · {w.name}</option>)}</select></label>
+          <label className="space-y-1 text-xs text-slate-600">目标仓库 *<select required aria-label="采购单目标仓库" className={inputClass} value={warehouse} onChange={e => setWarehouse(e.target.value)}><option value="">请选择仓库</option>{warehouses.map(w => <option key={w.id} value={w.id}>{w.code} · {w.name}</option>)}</select></label>
           <label className="space-y-1 text-xs text-slate-600">整单币种<select aria-label="采购单币种" disabled={!!po || fromRec || manualStock} className={inputClass} value={currency} onChange={e => changeCurrency(e.target.value)}>
             {[...new Set(meta.skus.map(s => s.currency))].map(c => <option key={c}>{c}</option>)}</select></label>
           {!fromRec && <label className="space-y-1 text-xs text-slate-600">预计到货日<input aria-label="预计到货日" type="date" className={inputClass} value={expected} onChange={e => setExpected(e.target.value)} /></label>}

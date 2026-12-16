@@ -183,6 +183,8 @@ export function App() {
             )}
             {activeNav === "procurement" && (
               <ProcurementPage
+                key={deepLink?.nonce}
+                risk={deepLink?.module === "procurement" && deepLink.tab === "risk"}
                 userVersion={userVersion}
                 highlightRef={deepLink?.module === "procurement" ? deepLink.refId : null}
               />

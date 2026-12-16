@@ -195,8 +195,87 @@ export interface DraftRef {
   payload: Record<string, unknown>;
 }
 
+export interface SupplyScenario {
+  name: string; transfer_qty: number; purchase_qty: number; first_gap: number | null;
+  lost_qty: number; gap_days: number; ending: number;
+  daily: { day: number; demand: number; available: number; incoming: number; lost: number }[];
+}
+export interface StrategyOptions {
+  promo_start?: number; seasonal_pct?: number; lost_pct?: number;
+  adaptive?: boolean; lead_deviation?: number; budget?: number;
+  promo_pct: number; promo_days: number; annual_pct: number; currency?: string;
+  rate_id?: string; standard_rate?: number; fast_days?: number; fast_rate?: number; unit_loss?: number;
+}
+
+export type SupplierCase = ReplenishmentStrategy["cases"][number] & {
+  cost_complete: boolean; choice_id: string; order_date: string; comparison: number | null; price_delta: number;
+};
+export interface PackRule {
+  multiple: number; source: string; carton_qty: number | null; capacity: number | null;
+}
+export interface PackSummary {cartons:number|null; gross_kg:number|null; cubic_m:number|null}
+export interface SupplierOffer {
+  packing: PackRule;
+  supplier_id: string; name: string; version: number; unit_cost: number; lead_time_days: number;
+  moq: number; on_time_pct: number; qc_pct: number; base_match: boolean;
+  score: number | null; best: number | null; cases: SupplierCase[];
+}
+export interface PurchaseSelection {
+  rate_version?: string; rate_source?: string; standard_rate?: number;
+  vendor: Omit<SupplierOffer, "cases" | "best">; case: SupplierCase;
+  transfer_plans: {plan_no: string; qty: number; source: string; target: string}[];
+  deferred: {qty: number}[];
+}
+export interface ReplenishmentStrategy {
+  receiving: string[]; offers: SupplierOffer[];
+  live_enabled: boolean; cost_complete: boolean; rate_version: string | null;
+  cost_checks: {name: string; ok: boolean; source: string}[];
+  options: StrategyOptions; horizon: number; demand: number | null; currency: string;
+  issues: string[]; domestic: number; standard_rate: number | null; rate_source: string;
+  unit_loss: number | null; best: number | null; saving?: number; order_date?: string | null;
+  forecasts: { store: string; store_id: string; market: string; observed: number; missing?: number;
+    pending: number; method?: string; trend_pct?: number | null; weekday?: boolean; qty?: number;
+    next_week?: number; base_daily?: number; mae?: number | null; reason?: string;
+    routes: {warehouse: string; qty: number}[] }[];
+  destinations: {warehouse: string; warehouse_id: string; demand?: number; available: number;
+    confirmed: number; safety?: number }[];
+  routes: Record<string, {ready: number; store_id: string | null; ref: string; source: string; target: string; qty: number; day: number}[]>;
+  cases: {boxes: PackSummary; label: string; route: string; transit: number; delay: number | null; arrival: number | null;
+    qty: number; transfer: number; lost: number; ending: number; buffer_gap: number;
+    purchase_amount: number; holding: number; freight: number | null; loss_cost: number | null; total: number | null;
+    details: {warehouse_id: string; purchase: number; lost: number; first_gap: number | null; ending: number; buffer_gap: number}[] }[];
+}
+
+export interface ReplenishmentDecision {
+  packing: PackRule; boxes: PackSummary; freshness: SalesFreshness; shared_supply: boolean; receiving_ids: string[];
+  decision_date: string; historical: boolean; overdue_qty: number; locked_transfer_qty: number;
+  overdue_scenarios: {name: string; qty: number; included_qty: number; lost_before_purchase: number | null}[];
+  strategy?: ReplenishmentStrategy | null;
+  investigation?: {
+    rounds: number; stop: string; reason: string;
+    steps: { round: number; title: string; tool: string; source: "model" | "rules" | "comparison"; summary: string;
+      gaps?: { start: number; end: number; qty: number }[];
+      events?: (ReplenishmentDecision["supply_events"][number] & { available_on: string | null })[];
+    }[];
+    references: { status: string; note: string; topics: string[]; backends: string[] };
+  } | null;
+  inputs: Pick<ReplenishmentPlanItem, "sku_code" | "warehouse_id" | "sales_window_days" | "target_cover_days" | "transit_days">
+    & { store_id: string | null };
+  plan_hash: string; formula_version: string; recommendation_id: string | null;
+  recommended_qty: number; unit_cost: number; estimated_amount: number; currency: string;
+  supplier_name: string; blocks: string[]; pending_review_qty: number; daily_sales: number;
+  total_lead_time_days: number; overseas_available: number;
+  supply_events: { kind: string; ref: string; domestic: boolean; warehouse_id: string;
+    qty: number; eta: string | null; included: boolean; reason: string }[];
+  supplier?: { on_time_rate: number; qc_pass_rate: number; risk_flag: string } | null;
+  sales_windows: Record<string, { qty: number; days: number }>;
+  projection: { warehouse: string; days: number; end_date: string; scenarios: SupplyScenario[];
+    shadow_qty: number; safety_stock: number; purchase_day: number; pre_arrival_lost: number } | null;
+}
+
 export interface AIScenarioResponse {
   profit_analysis?: import("@/components/ai/ProfitAnalysisPanel").ProfitAnalysis | null;
+  decision?: ReplenishmentDecision | null;
   route?: string | null;
   answer_status?: "answered" | "partial" | "clarify" | "refused" | "denied" | null;
   evidence_checks?: { need: string; status: "supported" | "missing" | "stale" | "conflict" | "provisional"; evidence_ids: string[] }[];
@@ -247,7 +326,9 @@ export async function apiFetch<T>(path: string, options: RequestInit = {}): Prom
 }
 
 export function runAIScenario(scenarioKey: string, payload: Record<string, unknown> = {}) {
-  return apiFetch<AIScenarioResponse>(`/api/ai/scenarios/${scenarioKey}`, {
+  // A server without the two-step protocol must never treat diagnosis as a write.
+  const endpoint = scenarioKey === "smart_replenishment" ? "/api/ai/replenishment/v2" : `/api/ai/scenarios/${scenarioKey}`;
+  return apiFetch<AIScenarioResponse>(endpoint, {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -290,6 +371,7 @@ export interface ProcurementWarehouse {
   id: string; code: string; name: string; warehouse_type: string;
 }
 export interface ProcurementMeta {
+  stores?: {id:string; name:string; market:string}[];
   skus: ProcurementSKU[]; suppliers: ProcurementSupplier[]; warehouses: ProcurementWarehouse[];
 }
 export interface WarehouseBreakdown {
@@ -301,11 +383,16 @@ export interface WarehouseBreakdown {
 export interface OpenPODetail {
   po_id: string; po_no: string; status: POStatus; warehouse_id: string; remaining_qty: number; expected_date: string | null;
 }
+export interface SalesFreshness {
+  confirmed_zero_days?:Record<string,string[]>; covered_days?:number; sync_alerts?:Record<string,string>; gaps?:Record<string,string[]>;
+  status: "fresh" | "warning" | "expired" | "missing"; through: string | null; expires: string | null; days_left: number | null;
+}
 export interface ReplenishmentPlanItem {
+  packing?: PackRule; boxes?: PackSummary; store_id?: string | null; freshness?: SalesFreshness; shared_supply?: boolean; receiving_ids?: string[];
   sku_id: string; sku_code: string; sku_title: string; supplier_id: string | null; supplier_name: string;
   warehouse_id: string | null; lead_time_days: number; moq: number; unit_cost: number; currency: string;
   sales_window_qty: number; sales_window_days: number; actual_sample_days: number; daily_sales: number;
-  total_available: number; effective_inbound: number; open_po_qty: number; open_po_details: OpenPODetail[];
+  total_available: number; locked_transfer_qty: number; effective_inbound: number; open_po_qty: number; open_po_details: OpenPODetail[];
   warehouse_breakdown: WarehouseBreakdown[]; cover_days: number; estimated_stockout_date: string | null;
   recommended_qty: number; net_shortage: number; estimated_amount: number; target_cover_days: number;
   priority: "P0" | "P1" | "P2"; risk_level: string; data_limitations: string[]; formula: string; data_as_of: string;
@@ -358,7 +445,7 @@ export interface ProcurementAuditLog {
 export interface PurchaseOrderDetail extends PurchaseOrder {
   receipts: PurchaseReceipt[];
   source_recommendation: ReplenishmentRecommendationItem | { restricted: true; id: string; message: string } | null;
-  source_draft: { id: string; title: string; status: string; payload: Record<string, unknown> } | null;
+  source_draft: { id: string; title: string; status: string; payload: Record<string, unknown> & {replacement_sources?: {po_no: string; qty: number; item_id: string}[]} } | null;
   audit_logs: ProcurementAuditLog[];
 }
 export interface AIActionDraft {

@@ -1,9 +1,11 @@
 """采购补货闭环：真实 seed 口径、权限、状态冲突、缺失/过期、边界与幂等。"""
 from datetime import date, timedelta, datetime, timezone
 from decimal import Decimal
+from uuid import uuid4
 import json
 
 from fastapi.testclient import TestClient
+from tests.replenishment_requests import confirmation
 import pytest
 from sqlalchemy import func, select
 
@@ -11,7 +13,7 @@ from app.main import app
 from app.core.database import SessionLocal
 from app.core.security import get_current_user
 from app.domains.procurement import service
-from app.ai.graphs import replenishment_graph
+from app.ai.graphs import replenishment_investigation
 from app.models import (
     AIActionDraft, AuditLog, InventoryBalance, InventoryTransaction, PurchaseOrder,
     PurchaseReceipt, PurchaseReceiptItem, ReplenishmentRecommendation, SKU, SalesOrder, SalesOrderItem, User,
@@ -23,8 +25,11 @@ BASE = "/api/procurement"
 
 @pytest.fixture(autouse=True)
 def fresh_db(monkeypatch, fresh_demo_db):
-    monkeypatch.setattr(replenishment_graph, "invoke_qwen_text",
-        lambda *args, **kwargs: (kwargs["fallback_text"], "deterministic-fallback"))
+    # These examples assert the Dec 10 snapshot. Live and rollover cases use test_agent12_monitor.
+    from datetime import date as snapshot_date
+    monkeypatch.setattr("app.domains.procurement.service.decision_day", lambda: snapshot_date(2026, 12, 10))
+    monkeypatch.setattr(replenishment_investigation, "_choose",
+        lambda *args: None)
     yield
 
 
@@ -62,8 +67,16 @@ def run_draft(rec=None, **params):
     payload = dict(sku_code="SKU-A100")
     if rec:
         payload["recommendation_id"] = rec["id"]
+    if not rec:
+        payload["transit_days"] = 0
     payload.update(params)
-    return request("POST", "/api/ai/scenarios/smart_replenishment", payload)
+    path = "/api/ai/scenarios/smart_replenishment"
+    result = request("POST", path, payload)
+    if result["decision"]["blocks"]:
+        return result
+    return request("POST", path, dict(payload, mode="create_draft",
+        receiving_warehouse_id="wh-sz-cn", request_key=uuid4().hex,
+        plan_hash=result["decision"]["plan_hash"]))
 
 
 def get_rec(rec_id):
@@ -83,7 +96,7 @@ def test_po_approval_requires_explicit_boolean_and_valid_price():
         assert not db.scalar(select(AuditLog).where(AuditLog.resource_id == draft_id,
                                                    AuditLog.action == "ai.draft_approve_and_execute"))
     assert get_rec(rec["id"])["status"] == "draft_created"
-    approved = request("POST", path, {"approved": True, "unit_cost": 0.01}, user="u-buyer")
+    approved = request("POST", path, {"approved": True, "unit_cost": 0.01, "note": "核实样品折扣"}, user="u-buyer")
     with SessionLocal() as db:
         assert db.get(PurchaseOrder, approved["executed_po_id"]).items[0].unit_cost == Decimal("0.01")
 
@@ -121,11 +134,11 @@ def test_manual_conversion_during_ai_explanation_keeps_the_original_po(monkeypat
                 source_recommendation_id=rec["id"])
             db.commit()
             converted.append(po.id)
-        return kwargs["fallback_text"], "local"
+        return None
 
-    monkeypatch.setattr(replenishment_graph, "invoke_qwen_text", manual_order)
+    monkeypatch.setattr(replenishment_investigation, "_choose", manual_order)
     request("POST", "/api/ai/scenarios/smart_replenishment",
-            dict(sku_code="SKU-A100", recommendation_id=rec["id"]), expected=400)
+            confirmation(client, dict(sku_code="SKU-A100", recommendation_id=rec["id"])), expected=400)
     after = get_rec(rec["id"])
     assert converted == [after["linked_po_id"]]
     assert after["status"] == "converted_to_po" and not after["linked_draft_id"]
@@ -140,11 +153,11 @@ def test_sku_deactivated_during_ai_explanation_leaves_no_claim_or_draft(monkeypa
         with SessionLocal() as db:
             db.get(SKU, "sku-a100").status = "archived"
             db.commit()
-        return kwargs["fallback_text"], "local"
+        return None
 
-    monkeypatch.setattr(replenishment_graph, "invoke_qwen_text", deactivate)
+    monkeypatch.setattr(replenishment_investigation, "_choose", deactivate)
     request("POST", "/api/ai/scenarios/smart_replenishment",
-            dict(sku_code="SKU-A100", recommendation_id=rec["id"]), expected=400)
+            confirmation(client, dict(sku_code="SKU-A100", recommendation_id=rec["id"])), expected=400)
     with SessionLocal() as db:
         assert db.get(SKU, "sku-a100").status == "archived"
         current = db.get(ReplenishmentRecommendation, rec["id"])
@@ -312,12 +325,12 @@ def test_transit_recommendation_snapshot_is_inherited_by_agent_and_prevents_dupl
     assert rec["total_lead_time_days"] == 29 and rec["overseas_available"] == 18
     with SessionLocal() as db:
         assert db.get(ReplenishmentRecommendation, rec["id"]).transit_days == 15
-    result = request("POST", "/api/ai/scenarios/smart_replenishment", {"recommendation_id": rec["id"]})
+    result = request("POST", "/api/ai/scenarios/smart_replenishment", confirmation(client, {"recommendation_id": rec["id"]}))
     draft = result["draft_ref"]
     assert draft["payload"]["ordered_qty"] == 210 and draft["payload"]["transit_days"] == 15
     assert draft["payload"]["total_lead_time_days"] == 29
     assert {e["metric"] for e in result["evidence"]} >= {"overseas_available", "domestic_available", "overseas_cover_days", "transit_days", "total_lead_time_days"}
-    assert any("先发头程" in f["title"] for f in result["findings"])
+    assert any("赶不上首次断货" in f["title"] for f in result["findings"])
     assert any("库存与物流模块" in r["action"] for r in result["recommendations"])
     request("POST", f"/api/ai/drafts/{draft['draft_id']}/approve", {"approved": True})
     after = plan(query="?transit_days=15")
@@ -327,7 +340,7 @@ def test_transit_recommendation_snapshot_is_inherited_by_agent_and_prevents_dupl
 def test_manual_recommendation_conversion_reuses_saved_transit_and_explicit_ai_zero_overrides_it():
     generated = request("POST", f"{BASE}/replenishment/recommendations/generate", {"transit_days": 15})
     rec = next(r for r in generated["items"] if r["sku_code"] == "SKU-A100")
-    result = request("POST", "/api/ai/scenarios/smart_replenishment", {"recommendation_id": rec["id"], "transit_days": 0})
+    result = request("POST", "/api/ai/scenarios/smart_replenishment", confirmation(client, {"recommendation_id": rec["id"], "transit_days": 0}))
     assert result["draft_ref"]["payload"]["ordered_qty"] == 130
     assert result["draft_ref"]["payload"]["transit_days"] == 0
     request("POST", f"/api/ai/drafts/{result['draft_ref']['draft_id']}/approve", {"approved": False})
@@ -499,7 +512,9 @@ def test_ai_warehouse_override_requires_buyer_scope():
         {"approved": True, "warehouse_id": "wh-fba-us"}, user="u-buyer", expected=403)
     with SessionLocal() as db:
         assert db.get(AIActionDraft, draft_id).status == "pending_approval"
-    approved = request("POST", f"/api/ai/drafts/{draft_id}/approve", {"approved": True}, user="u-buyer")
+    # Receiving access alone cannot authorize approval of an all-warehouse decision.
+    request("POST", f"/api/ai/drafts/{draft_id}/approve", {"approved": True}, user="u-buyer", expected=403)
+    approved = request("POST", f"/api/ai/drafts/{draft_id}/approve", {"approved": True}, user="u-admin")
     assert approved["status"] == "executed"
 
 
@@ -510,8 +525,8 @@ def test_manual_multi_sku_full_state_machine_and_admin_only_approval():
     assert po["status"] == "draft" and len(po["items"]) == 2 and po["total_amount"] == 188
     edited = request("PUT", f"{BASE}/purchase-orders/{po_id}",
         dict(note="改采购量", expected_date="2026-12-30", supplier_id="sup-yw-kit", warehouse_id="wh-fba-us",
-             items=[dict(sku_id="sku-a100", ordered_qty=30, unit_cost=9.2)]), user="u-buyer")
-    assert edited["items"][0]["ordered_qty"] == 30
+             items=[dict(sku_id="sku-a100", ordered_qty=60, unit_cost=9.2)]), user="u-buyer")
+    assert edited["items"][0]["ordered_qty"] == 60
     transition(po_id, "submit", user="u-buyer")
     transition(po_id, "reject", {"reason": " "}, expected=400)
     assert transition(po_id, "reject", {"reason": "数量需核实"})["status"] == "rejected"
@@ -657,7 +672,7 @@ def test_missing_sales_supplier_and_stale_data_are_explicit(monkeypatch, fresh_d
         def today(cls):
             return date(2027, 1, 15)
 
-    monkeypatch.setattr(service, "date", LaterDate)
+    monkeypatch.setattr(service, "decision_day", LaterDate.today)
     assert any("数据已过期" in s for s in plan()["data_limitations"])
     plan("SKU-NOT-FOUND", expected=400)
 

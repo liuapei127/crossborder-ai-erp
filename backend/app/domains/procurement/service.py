@@ -11,6 +11,9 @@ from pydantic import Field, TypeAdapter, ValidationError
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from . import markets, packing, limits
+from .guards import PlanConflict, check_manual_submission, lock_skus
+from .projection import inbound_batches, locked_batches
 from app.core.audit import write_audit_log
 from app.core.security import UserContext
 from app.domains.inventory.service import post_inbound
@@ -53,9 +56,21 @@ def _validate_window(target_cover_days, sales_window_days, transit_days=0):
         raise ValueError("头程物流天数必须是 0..90 之间的整数")
 
 
+def eligible_sales():
+    return select(SalesOrder).where(
+        SalesOrder.status.in_(("paid", "partially_shipped", "shipped", "delivered")),
+        SalesOrder.review_status.in_(("reviewed", "pending_verify")))
+
+
+def decision_day():
+    """Server clock, independent of the latest imported sale."""
+    return date.today()
+
+
 def compute_replenishment_plan(db: Session, sku_code: str, target_cover_days: int = 30,
         sales_window_days: int = 7, warehouse_id: str | None = None,
-        user: UserContext | None = None, transit_days: int = 0) -> dict:
+        user: UserContext | None = None, transit_days: int = 0, store_id: str | None = None,
+        historical: bool = False) -> dict:
     _validate_window(target_cover_days, sales_window_days, transit_days)
     if warehouse_id and user:
         user.require_warehouse_access(warehouse_id)
@@ -67,108 +82,203 @@ def compute_replenishment_plan(db: Session, sku_code: str, target_cover_days: in
     supplier = db.get(Supplier, sku.default_supplier_id) if sku.default_supplier_id else None
     lead_time_days = supplier.lead_time_days if supplier else 14
     total_lead_time_days = lead_time_days + transit_days
-    scope_warehouses = {w.id: w for w in db.scalars(select(Warehouse)).all()
-        if (not user or user.can_access_warehouse(w.id)) and (not warehouse_id or w.id == warehouse_id)}
+    all_stores = markets.active_stores(db, sku.id)
+    selling = [s for s in all_stores if (not store_id or s.id == store_id)
+               and (not user or user.can_access_store(s.id))]
+    if (store_id or all_stores) and not selling:
+        raise PermissionError("商品不在所选有效店铺范围")
+    visible = {s.id for s in selling}
+    scope_warehouses = {w.id: w for w in db.scalars(select(Warehouse).where(Warehouse.status == "active"))
+        if (not user or user.can_access_warehouse(w.id)) and (not warehouse_id or w.id == warehouse_id)
+        and (not all_stores or markets.serves(w, selling))}
+    if warehouse_id and warehouse_id not in scope_warehouses and store_id:
+        raise PermissionError("所选仓库不服务该店铺")
     has_overseas_scope = any(w.warehouse_type != "local_cn" for w in scope_warehouses.values())
     all_balances = db.scalars(select(InventoryBalance).where(InventoryBalance.sku_id == sku.id)).all()
-    balances = [b for b in all_balances if (not user or user.can_access_warehouse(b.warehouse_id))
-                and (not warehouse_id or b.warehouse_id == warehouse_id)]
+    balances = [b for b in all_balances if b.warehouse_id in scope_warehouses]
     if user and not warehouse_id and all_balances and not balances:
         raise PermissionError(f"无权访问 SKU {sku_code} 的全部相关仓库")
-    orders = select(SalesOrder).where(SalesOrder.status != "cancelled")
+    orders = eligible_sales()
+    if store_id:
+        if user:
+            user.require_store_access(store_id)
+        orders = orders.where(SalesOrder.store_id == store_id)
     if user and user.role != "admin" and "*" not in user.allowed_store_ids:
         orders = orders.where(SalesOrder.store_id.in_(user.allowed_store_ids))
-    scoped = orders.subquery()
+    if visible:
+        orders = orders.where(SalesOrder.store_id.in_(visible))
+    scoped = orders.where(SalesOrder.order_date <= decision_day()).subquery()
     min_date, max_date = db.execute(select(func.min(scoped.c.order_date), func.max(scoped.c.order_date))).one()
-    sample_days = min(sales_window_days, (max_date - min_date).days + 1) if min_date else 0
-    data_date = max_date or date.today()
+
+    today = decision_day()
+    data_date, samples, freshness = markets.sales_calendar(db, scoped, visible, today, min_date, max_date, sales_window_days, sku.id)
+    sample_days = len(samples[sales_window_days])
+    start = data_date if historical else today
+
+    weights = markets.shares(db, sku.id, all_stores, start, eligible_sales())
+    def share(qty, wid):
+        wh = scope_warehouses[wid]
+        pool = {s.id: weights[s.id] for s in all_stores if markets.serves(wh, [s])}
+        if pool and not sum(pool.values()):
+            pool = dict.fromkeys(pool, 1)
+        return markets.portion(qty, pool, visible)
+
+    assigned = {b.warehouse_id: share(b.available, b.warehouse_id) for b in balances}
 
     def sales(days):
         return int(db.scalar(select(func.coalesce(func.sum(SalesOrderItem.ordered_qty), 0))
             .join(scoped, SalesOrderItem.order_id == scoped.c.id)
-            .where(SalesOrderItem.sku_id == sku.id,
+            .where(SalesOrderItem.sku_id == sku.id, SalesOrderItem.unit_price > 0,
                    scoped.c.order_date >= data_date - timedelta(days=days - 1),
-                   scoped.c.order_date <= data_date)) or 0)
+                   scoped.c.order_date.in_(samples[days]))) or 0)
 
-    sales_qty = sales(sales_window_days)
+    windows = {str(days): {"qty": sales(days), "days": len(samples[days])}
+               for days in (7, 14, 30)}
+    sales_qty = windows[str(sales_window_days)]["qty"]
+    pending_qty = int(db.scalar(select(func.sum(SalesOrderItem.ordered_qty))
+        .join(scoped, SalesOrderItem.order_id == scoped.c.id)
+        .where(SalesOrderItem.sku_id == sku.id, SalesOrderItem.unit_price > 0,
+               scoped.c.review_status == "pending_verify",
+               scoped.c.order_date.in_(samples[sales_window_days]))) or 0)
     daily_sales = round(sales_qty / sample_days, 2) if sample_days else 0.0
     limitations = []
     if sample_days < sales_window_days:
         limitations.append(f"请求 {sales_window_days} 天窗口但历史样本仅 {sample_days} 天，已按实际 {sample_days} 天折算并降低置信度"
                            if sample_days else "缺失销售历史，日均销量暂记 0，不代表无需求，请人工核实")
-    if (date.today() - data_date).days > 7:
-        limitations.append(f"销售数据已过期，数据截至 {data_date}，请更新后复算并降低置信度")
+    if freshness["sync_alerts"]:
+        limitations.append("销量同步异常，当前采用已入库日期：" + "；".join(
+            f"{sid} {reason}" for sid, reason in freshness["sync_alerts"].items()))
+    if freshness["gaps"]:
+        limitations.append("销量日期缺失，请补齐报告再拟单：" + "；".join(
+            f"{store} 缺 {len(days)} 天（{', '.join(days[:3])}）" for store, days in freshness["gaps"].items()))
+    if freshness["status"] == "expired":
+        limitations.append(f"销售数据已过期，数据截至 {freshness['through']}，请更新后复算并降低置信度")
+    if freshness["status"] == "missing":
+        limitations.append("缺少店铺销售日期，请先核实数据")
     if not supplier:
         limitations.append("缺失默认供应商，暂按 14 天交期估算，需人工确认")
     if not balances:
         limitations.append("所选范围缺失库存记录，暂按 0 估算，需人工盘点确认")
-    available = sum(b.available for b in balances)
+    available = sum(assigned.values())
     total_on_hand = sum(b.on_hand for b in balances)
     max_inventory_age_days = max((b.avg_age_days for b in balances), default=None)
     avg_inventory_age_days = round(sum(b.on_hand * b.avg_age_days for b in balances) / total_on_hand) if total_on_hand > 0 else max_inventory_age_days
-    domestic_available = sum(b.available for b in balances if scope_warehouses[b.warehouse_id].warehouse_type == "local_cn")
+    domestic_available = sum(assigned[b.warehouse_id] for b in balances if scope_warehouses[b.warehouse_id].warehouse_type == "local_cn")
     overseas_available = available - domestic_available
     cover_days = round(available / daily_sales, 1) if daily_sales > 0 else 999.0
     slow_moving_alert = available > 0 and ((max_inventory_age_days is not None and max_inventory_age_days >= 90) or (daily_sales > 0 and cover_days >= 120))
     slow_moving_note = (f"高库龄/滞销风险（最长库龄 {max_inventory_age_days} 天，当前可售约 {cover_days} 天），"
                         "建议先清仓促销、谨慎补货，防范长期仓储费") if slow_moving_alert else None
     overseas_cover_days = (round(overseas_available / daily_sales, 1) if daily_sales > 0 else 999.0) if has_overseas_scope else None
-    overseas_stockout_date = (data_date + timedelta(days=int(overseas_cover_days))).isoformat() if overseas_cover_days is not None and daily_sales > 0 and overseas_cover_days < 365 else None
+    overseas_stockout_date = (start + timedelta(days=int(overseas_cover_days))).isoformat() if overseas_cover_days is not None and daily_sales > 0 and overseas_cover_days < 365 else None
     risk_days = min(cover_days, overseas_cover_days) if overseas_cover_days is not None else cover_days
     transfer_alert = has_overseas_scope and domestic_available > 0 and overseas_cover_days is not None and overseas_cover_days < max(transit_days, 7)
-    stockout = (data_date + timedelta(days=int(cover_days))).isoformat() if daily_sales > 0 and cover_days < 365 else None
+    stockout = (start + timedelta(days=int(cover_days))).isoformat() if daily_sales > 0 and cover_days < 365 else None
     effective_inbound, inbound_notes, breakdown = 0, [], []
-    overseas_inbound_days = []
+    overseas_inbound_days, events = [], []
+    horizon = total_lead_time_days + target_cover_days
+    batches = inbound_batches(db, sku.id, balances)
+    balances.sort(key=lambda b: b.warehouse_id)
     for b in balances:
         wh = scope_warehouses[b.warehouse_id]
         breakdown.append(dict(warehouse_id=wh.id, warehouse_code=wh.code, warehouse_name=wh.name,
             warehouse_type=wh.warehouse_type, on_hand=b.on_hand, reserved=b.reserved,
             avg_age_days=b.avg_age_days,
-            inspection_hold=b.inspection_hold, damaged=b.damaged, available=b.available,
+            inspection_hold=b.inspection_hold, damaged=b.damaged, available=assigned[b.warehouse_id],
             inbound=b.inbound, inbound_eta=b.inbound_eta.isoformat() if b.inbound_eta else None))
-        if b.inbound > 0:
-            valid = b.inbound_eta is not None and 0 <= (b.inbound_eta - data_date).days <= total_lead_time_days
-            if valid:
-                effective_inbound += b.inbound
-                if wh.warehouse_type != "local_cn":
-                    overseas_inbound_days.append((b.inbound_eta - data_date).days)
-            inbound_notes.append(f"{b.warehouse_id} 在途 {b.inbound} 件(ETA {b.inbound_eta or '缺失'}) "
-                                 + ("计入抵扣" if valid else "缺失、过期或晚于总提前期，不抵扣"))
-            if not valid:
+        rows = batches[b.warehouse_id]
+        if not rows and b.inbound:
+            rows = [("余额汇总", b.inbound, b.inbound_eta)]
+        reconciled = sum(qty for _, qty, _ in rows) == b.inbound
+        if not reconciled:
+            limitations.append(f"{wh.name} 在途余额与货件未签收量不符，请先核对")
+        for ref, qty, eta in rows:
+            qty = share(qty, wh.id)
+            if not qty:
+                continue
+            days = (eta - start).days if eta else None
+            domestic = wh.warehouse_type == "local_cn"
+            reason = ("余额与货件不符" if not reconciled else "缺少 ETA" if days is None else
+                      "已逾期" if days < 0 else "超出覆盖期" if
+                      days + (transit_days if domestic else 0) > horizon else "")
+            if not reason:
+                effective_inbound += qty
+                if not domestic and qty:
+                    overseas_inbound_days.append(days)
+            events.append(dict(kind="shipment", ref=ref, warehouse_id=wh.id, domestic=domestic,
+                qty=qty, eta=eta.isoformat() if eta else None, included=not reason, reason=reason))
+            inbound_notes.append(f"{wh.name} {ref} 在途 {qty} 件(ETA {eta or '缺失'}) "
+                                 + (f"{reason}，不抵扣" if reason else "计入抵扣"))
+            if reason:
                 limitations.append(inbound_notes[-1])
+    locked_transfer_qty = 0
+    for transfer, qty in locked_batches(db, sku.id, scope_warehouses, user, store_id):
+        wh = scope_warehouses[transfer.to_warehouse_id]
+        eta = transfer.planned_eta
+        days = (eta - start).days if eta else None
+        reason = ("缺少 ETA" if days is None else "已逾期" if days < 0 else
+                  "超出覆盖期" if days > horizon else "")
+        events.append(dict(kind="transfer", ref=transfer.plan_no, warehouse_id=wh.id, domestic=False,
+                           qty=qty, eta=eta.isoformat() if eta else None, included=not reason, reason=reason))
+        inbound_notes.append(f"{wh.name} {transfer.plan_no} 已锁待发 {qty} 件(ETA {eta or '缺失'}) "
+                             + (f"{reason}，不抵扣" if reason else "计入抵扣"))
+        if reason:
+            limitations.append(inbound_notes[-1])
+        else:
+            locked_transfer_qty += qty
+            overseas_inbound_days.append(days)
     earliest_overseas_inbound_days = min(overseas_inbound_days, default=None) if has_overseas_scope and overseas_cover_days is not None and overseas_cover_days < 365 else None
     stockout_gap_days = None
     stockout_gap_note = None
     if earliest_overseas_inbound_days is not None and earliest_overseas_inbound_days > overseas_cover_days:
         stockout_gap_days = math.ceil(earliest_overseas_inbound_days - overseas_cover_days)
-        stockout_gap_note = (f"海外仓约 {overseas_cover_days} 天卖完，最早一批有效在途预计 {earliest_overseas_inbound_days} 天后到达，"
+        stockout_gap_note = (f"海外仓约 {overseas_cover_days} 天卖完，最早一批有效补给预计 {earliest_overseas_inbound_days} 天后到达，"
                             f"期间存在约 {stockout_gap_days} 天断货空窗，建议运营控量或优先安排紧急补货")
         inbound_notes.append(stockout_gap_note)
     open_details = []
     for po, item in db.execute(select(PurchaseOrder, PurchaseOrderItem)
         .join(PurchaseOrderItem, PurchaseOrderItem.po_id == PurchaseOrder.id)
         .where(PurchaseOrderItem.sku_id == sku.id,
-               PurchaseOrder.status.in_(("submitted", "approved", "partially_received")))).all():
-        if warehouse_id and po.warehouse_id != warehouse_id:
+               PurchaseOrder.status.in_(("submitted", "approved", "partially_received")))
+        .order_by(PurchaseOrderItem.id)).all():
+        if po.warehouse_id not in scope_warehouses:
             continue
         if user and not user.can_access_warehouse(po.warehouse_id):
             continue
         remaining = max(0, item.ordered_qty - item.received_qty)
+        owner = markets.owner(db, po)
+        if owner and owner not in visible:
+            continue
+        if not owner:
+            remaining = share(remaining, po.warehouse_id)
         if remaining:
+            domestic = scope_warehouses[po.warehouse_id].warehouse_type == "local_cn"
+            days = (po.expected_date - start).days if po.expected_date else None
+            reason = ("待审批" if po.status == "submitted" else "缺少 ETA" if days is None else
+                      "已逾期" if days < 0 else "超出覆盖期" if
+                      days + (transit_days if domestic else 0) > horizon else "")
+            events.append(dict(kind="po", ref=po.po_no, po_id=po.id, po_item_id=item.id, warehouse_id=po.warehouse_id, domestic=domestic,
+                qty=remaining, eta=po.expected_date.isoformat() if po.expected_date else None,
+                included=not reason, reason=reason))
+            if reason:
+                limitations.append(f"{po.po_no} 未收 {remaining} 件，{reason}，不抵扣")
+                continue
             open_details.append(dict(po_id=po.id, po_no=po.po_no, status=po.status,
                 warehouse_id=po.warehouse_id, remaining_qty=remaining,
                 expected_date=po.expected_date.isoformat() if po.expected_date else None))
     open_qty = sum(p["remaining_qty"] for p in open_details)
     demand = math.ceil(daily_sales * (total_lead_time_days + target_cover_days)) + sku.safety_stock
-    supply = available + effective_inbound + open_qty
+    supply = available + effective_inbound + locked_transfer_qty + open_qty
     shortage = max(0, demand - supply)
-    qty = max(sku.moq, math.ceil(shortage / 10.0) * 10) if shortage else 0
+    pack = packing.describe(sku, sku.default_supplier_id)
+    moq = packing.minimum(db, sku, sku.default_supplier_id)
+    qty = packing.round_order(shortage, moq, pack["multiple"])
     risk = "high" if risk_days < total_lead_time_days else ("medium" if risk_days < total_lead_time_days + 10 else "low")
     daily_formula = (f"{sales_qty} / 实际{sample_days}天（请求{sales_window_days}天） = {daily_sales}"
                      if sample_days else "无销售历史，暂记 0，需人工核实")
     return dict(sku_id=sku.id, sku_code=sku.sku_code, sku_title=sku.title,
         supplier_id=supplier.id if supplier else None, supplier_name=supplier.name if supplier else "未指定供应商（需人工确认）",
-        lead_time_days=lead_time_days, safety_stock=sku.safety_stock, moq=sku.moq,
+        lead_time_days=lead_time_days, safety_stock=sku.safety_stock, moq=moq,
         transit_days=transit_days, total_lead_time_days=total_lead_time_days,
         overseas_available=overseas_available, domestic_available=domestic_available,
         has_overseas_scope=has_overseas_scope, overseas_cover_days=overseas_cover_days,
@@ -178,12 +288,15 @@ def compute_replenishment_plan(db: Session, sku_code: str, target_cover_days: in
         avg_inventory_age_days=avg_inventory_age_days, max_inventory_age_days=max_inventory_age_days,
         slow_moving_alert=slow_moving_alert, slow_moving_note=slow_moving_note,
         unit_cost=float(sku.unit_cost), currency=sku.currency, warehouse_id=warehouse_id,
-        sales_7d=sales(7), sales_window_qty=sales_qty, sales_window_days=sales_window_days,
+        pending_review_qty=pending_qty, sales_windows=windows, sales_7d=windows["7"]["qty"], sales_window_qty=sales_qty, sales_window_days=sales_window_days,
         actual_sample_days=sample_days, daily_sales=daily_sales,
-        total_on_hand=total_on_hand, total_reserved=sum(b.reserved for b in balances),
+        packing=pack, boxes=packing.boxes(pack, qty),
+        freshness=freshness, shared_supply=len(all_stores) > len(selling),
+        receiving_ids=sorted(scope_warehouses), selling_store_ids=sorted(visible),
+        supply_events=events, store_id=store_id, total_on_hand=total_on_hand, total_reserved=sum(b.reserved for b in balances),
         total_damaged=sum(b.damaged for b in balances), total_inspection_hold=sum(b.inspection_hold for b in balances),
         total_available=available, total_inbound=sum(b.inbound for b in balances),
-        effective_inbound=effective_inbound, inbound_notes=inbound_notes,
+        effective_inbound=effective_inbound, locked_transfer_qty=locked_transfer_qty, inbound_notes=inbound_notes,
         warehouse_breakdown=breakdown, open_po_qty=open_qty, open_po_details=open_details,
         cover_days=cover_days, estimated_stockout_date=stockout, target_cover_days=target_cover_days,
         demand_during_cycle=demand, total_supply=supply, net_shortage=shortage, recommended_qty=qty,
@@ -191,21 +304,24 @@ def compute_replenishment_plan(db: Session, sku_code: str, target_cover_days: in
         risk_level=risk, priority="P0" if qty and risk_days < total_lead_time_days else ("P1" if qty else "P2"),
         formula=f"日均销量 = {daily_formula}；"
                 f"目标需求 = ceil({daily_sales} * ({lead_time_days}天工厂交期 + {transit_days}天头程物流 + {target_cover_days}天目标售卖)) + {sku.safety_stock}安全库存 = {demand}；"
-                f"净缺口 = max(0, {demand} - ({available}可用 + {effective_inbound}有效在途 + {open_qty}开放PO未收)) = {shortage}；"
-                f"建议采购量 = 0 if 缺口=0 else max(MOQ {sku.moq}, 向上取整十位({shortage})) = {qty}",
-        data_as_of=data_date.isoformat(), data_limitations=limitations)
+                f"净缺口 = max(0, {demand} - ({available}可用 + {effective_inbound}有效在途 + {locked_transfer_qty}已锁待发 + {open_qty}开放PO未收)) = {shortage}；"
+                f"建议采购量 = 0 if 缺口=0 else 按 {pack['multiple']} 件倍数向上取整(max(MOQ {moq}, {shortage})) = {qty}",
+        data_as_of=data_date.isoformat(), decision_date=start.isoformat(), historical=historical,
+        overdue_qty=sum(e["qty"] for e in events if e["reason"] == "已逾期"), data_limitations=limitations)
 
 
-def scan_replenishment_suggestions(db, user, target_cover_days=30, sales_window_days=7, warehouse_id=None, transit_days=0):
+def scan_replenishment_suggestions(db, user, target_cover_days=30, sales_window_days=7, warehouse_id=None, transit_days=0, store_id=None):
     _validate_window(target_cover_days, sales_window_days, transit_days)
     if warehouse_id:
         user.require_warehouse_access(warehouse_id)
+    if store_id:
+        user.require_store_access(store_id)
     items, denied = [], 0
     skus = db.scalars(select(SKU).where(SKU.status == "active")).all()
     for sku in skus:
         try:
             items.append(compute_replenishment_plan(db, sku.sku_code, target_cover_days,
-                                                    sales_window_days, warehouse_id, user, transit_days=transit_days))
+                                                    sales_window_days, warehouse_id, user, transit_days=transit_days, store_id=store_id))
         except PermissionError:
             denied += 1
     if skus and denied == len(skus):
@@ -224,12 +340,15 @@ def require_recommendation_access(db, user, rec_id, *, for_update=False):
     rec = db.get(ReplenishmentRecommendation, rec_id, with_for_update=for_update, populate_existing=for_update)
     if not rec:
         raise ValueError(f"补货建议不存在: {rec_id}")
+    store_id = json.loads(rec.snapshot_json).get("store_id")
+    if store_id:
+        user.require_store_access(store_id)
     if rec.target_warehouse_id:
         user.require_warehouse_access(rec.target_warehouse_id)
     else:
         # Global snapshots contain all contributing warehouses, so require their full scope.
         snapshot = json.loads(rec.snapshot_json)
-        for row in snapshot.get("warehouse_breakdown", []) + snapshot.get("open_po_details", []):
+        for row in snapshot.get("warehouse_breakdown", []) + snapshot.get("open_po_details", []) + snapshot.get("supply_events", []):
             user.require_warehouse_access(row["warehouse_id"])
         compute_replenishment_plan(db, db.get(SKU, rec.sku_id).sku_code, user=user)
     return rec
@@ -269,15 +388,16 @@ def list_replenishment_recommendations(db, user, status=None):
 
 
 def generate_replenishment_recommendations(db, user, target_cover_days=30, sales_window_days=7,
-                                          warehouse_id=None, only_needed=True, transit_days=0):
+                                          warehouse_id=None, only_needed=True, transit_days=0, store_id=None):
     user.require_roles(["admin", "buyer", "operator"])
-    scan = scan_replenishment_suggestions(db, user, target_cover_days, sales_window_days, warehouse_id, transit_days)
+    scan = scan_replenishment_suggestions(db, user, target_cover_days, sales_window_days, warehouse_id, transit_days, store_id)
     result = []
     for plan in scan["items"]:
-        rec = db.scalar(select(ReplenishmentRecommendation).where(
+        candidates = db.scalars(select(ReplenishmentRecommendation).where(
             ReplenishmentRecommendation.sku_id == plan["sku_id"],
             ReplenishmentRecommendation.target_warehouse_id == warehouse_id,
             ReplenishmentRecommendation.status == "open").with_for_update())
+        rec = next((r for r in candidates if json.loads(r.snapshot_json).get("store_id") == store_id), None)
         if only_needed and not plan["recommended_qty"] and not rec:
             continue
         if rec:
@@ -357,6 +477,22 @@ def _requires_stock_reason(db, po):
         AuditLog.action == "procurement.manual_stock", AuditLog.resource_id == po.po_no)) is not None
 
 
+def _check_recommendation_destination(db, user, rec_id, warehouse_id):
+    rec = db.get(ReplenishmentRecommendation, rec_id)
+    if not rec:
+        raise ValueError("关联补货建议不存在")
+    source = json.loads(rec.snapshot_json)
+    store_id = source.get("store_id")
+    if store_id:
+        user.require_store_access(store_id)
+    sites = [s for s in markets.active_stores(db, rec.sku_id) if user.can_access_store(s.id)
+             and (not store_id or s.id == store_id)]
+    wh = db.get(Warehouse, warehouse_id)
+    if not sites or not wh or not markets.serves(wh, sites) or (rec.target_warehouse_id and
+            rec.target_warehouse_id != warehouse_id):
+        raise ValueError("收货仓与补货建议的店铺或仓库范围不一致")
+
+
 def _validate_existing_items(db, po):
     if not po.items:
         raise ValueError("采购明细不能为空")
@@ -404,24 +540,38 @@ def create_purchase_order(db: Session, *, user: UserContext, supplier_id: str, w
         items: list[dict] | None = None, currency: str = "USD", status: str = "draft",
         auto_submit: bool = False, source_draft_id: str | None = None,
         source_recommendation_id: str | None = None, note: str | None = None,
-        expected_date: date | None = None, manual_stock: bool = False) -> PurchaseOrder:
+        expected_date: date | None = None, manual_stock: bool = False,
+        cost_unverified: bool = False) -> PurchaseOrder:
     if source_draft_id and status == "approved":
         user.require_roles(["admin", "buyer", "approver"])
     else:
         user.require_roles(["admin", "buyer"])
     user.require_action("final" if user.role == "approver" else "purchase")
-    supplier = _validate_master(db, user, supplier_id, warehouse_id)
     if status not in ("draft", "submitted", "approved"):
         raise ValueError("新建 PO 状态必须为 draft、submitted 或 approved")
     if status == "approved" and not source_draft_id:
         user.require_roles(["admin"])
     rows = items if items is not None else [dict(sku_id=sku_id, ordered_qty=ordered_qty, unit_cost=unit_cost)]
+    sku_ids = [row.get("sku_id") for row in rows]
+    if not source_draft_id:
+        if source_recommendation_id:
+            lock_skus(db, sku_ids)
+        elif auto_submit or status != "draft":
+            check_manual_submission(db, sku_ids)
+    supplier = _validate_master(db, user, supplier_id, warehouse_id)
     rec = None
     if source_recommendation_id:
         rec = require_recommendation_access(db, user, source_recommendation_id, for_update=True)
         expected = "draft_created" if source_draft_id else "open"
         if rec.status != expected or rec.linked_draft_id != source_draft_id or rec.linked_po_id:
             raise ValueError("补货建议已被占用或状态已变化，请刷新后再操作")
+    if rec and not source_draft_id:
+        _check_recommendation_destination(db, user, rec.id, warehouse_id)
+        check_manual_submission(db, sku_ids)
+    if cost_unverified:
+        if source_draft_id or not (note or "").strip():
+            raise ValueError("人工采购须填写成本未核实原因")
+        note = "成本未核实 · " + note.strip()
     manual_stock = bool(manual_stock or (rec and not rec.recommended_qty))
     if manual_stock:
         if source_draft_id or not (note or "").strip():
@@ -441,11 +591,14 @@ def create_purchase_order(db: Session, *, user: UserContext, supplier_id: str, w
         approved_at=utcnow() if final_status == "approved" else None, created_by=user.user_id, items=po_items)
     db.add(po)
     if final_status in ("submitted", "approved"):
+        limits.enforce(db, user, po)
         _handoff_po(db, user, po, note)
     if rec:
         rec.status, rec.linked_po_id = "converted_to_po", po.id
         rec.updated_at = utcnow()
         _audit(db, user, "recommendation_convert", "replenishment_recommendation", rec.id, {"po_id": po.id, "reason": note})
+    if cost_unverified:
+        _audit(db, user, "cost_unverified", "purchase_order", po.po_no, {"reason": note})
     if manual_stock:
         _audit(db, user, "manual_stock", "purchase_order", po.po_no, {"reason": note})
     _audit(db, user, "create_po", "purchase_order", po.po_no, dict(status=final_status, items=rows,
@@ -462,6 +615,8 @@ def update_purchase_order(db, user, po_id, **changes):
     if po.status not in ("draft", "rejected"):
         raise ValueError("仅 draft / rejected 采购单允许编辑")
     _validate_master(db, user, changes.get("supplier_id", po.supplier_id), changes.get("warehouse_id", po.warehouse_id))
+    if po.source_recommendation_id:
+        _check_recommendation_destination(db, user, po.source_recommendation_id, changes.get("warehouse_id", po.warehouse_id))
     new_items = _make_items(db, changes["items"], po.currency) if "items" in changes else None
     if new_items is None:
         _validate_existing_items(db, po)
@@ -479,25 +634,58 @@ def update_purchase_order(db, user, po_id, **changes):
         if any(i.received_qty for i in po.items):
             raise ValueError("已收货明细不可替换")
         po.items = new_items
+    if new_items is not None or "supplier_id" in changes:
+        validate_amended_quantities(db, po)
     _audit(db, user, "update_po", "purchase_order", po.po_no, {"before": before, "changes": changes})
     db.flush()
     return po
 
 
+def validate_amended_quantities(db, po):
+    quantities = {}
+    for item in po.items:
+        quantities[item.sku_id] = quantities.get(item.sku_id, 0) + item.ordered_qty
+    for sku_id, qty in quantities.items():
+        sku = require_purchasable_sku(db, sku_id, po.currency)
+        packing.validate_quantity(qty, packing.minimum(db, sku, po.supplier_id), packing.describe(sku, po.supplier_id))
+
+
 def _transition(db, user, po_id, allowed, target, roles, note, require_reason=False):
     user.require_roles(roles)
     user.require_action("final" if target in ("approved", "rejected") else "purchase")
+    if target in ("submitted", "approved"):
+        # Read identifiers first. Lock SKU before PO, just like Agent 12.
+        snapshot = _po(db, user, po_id, for_update=False)
+        locked_skus = sorted(item.sku_id for item in snapshot.items)
+        check_manual_submission(db, locked_skus)
+        db.expire(snapshot)
     po = _po(db, user, po_id)
     if po.status not in allowed:
         raise ValueError(f"采购单状态 {po.status} 不允许流转至 {target}")
     if require_reason and not note.strip():
         raise ValueError("原因必填")
     if target in ("submitted", "approved"):
+        if sorted(item.sku_id for item in po.items) != locked_skus:
+            raise PlanConflict("采购明细已更新，请刷新后重试")
         _validate_master(db, user, po.supplier_id, po.warehouse_id)
+        if po.source_recommendation_id:
+            _check_recommendation_destination(db, user, po.source_recommendation_id, po.warehouse_id)
         if not (po.note or "").strip() and _requires_stock_reason(db, po):
             raise ValueError("请先填写人工备货原因")
         _validate_existing_items(db, po)
+        revisions = db.scalars(select(AuditLog.detail).where(AuditLog.action == "procurement.update_po",
+                              AuditLog.resource_id == po.po_no))
+        if any({"supplier_id", "items"}.intersection(json.loads(detail).get("changes", {})) for detail in revisions):
+            validate_amended_quantities(db, po)
     before, po.status = po.status, target
+    if target == "submitted":
+        # A saved draft carries no commitment until submitted, including across months.
+        po.order_date = decision_day()
+    if target in ("submitted", "approved", "closed") or before == "submitted":
+        limits.enforce(db, user, po)
+    if target in ("closed", "cancelled"):
+        from .watch import close_chase
+        close_chase(db, po)
     if target == "approved":
         po.approved_by, po.approved_at = user.user_id, utcnow()
     if target == "closed":
@@ -531,19 +719,30 @@ def close_remaining_purchase_order(db, user, po_id, reason):
 def apply_purchase_order_change(
     db: Session, *, user: UserContext, po_id: str, reason: str,
     expected_date: date | None = None, note: str | None = None,
-    po_item_id: str | None = None, new_ordered_qty: int | None = None, new_unit_cost: Decimal | None = None,
+    reviewed: bool = False, po_item_id: str | None = None, new_ordered_qty: int | None = None, new_unit_cost: Decimal | None = None,
 ) -> dict:
-    user.require_roles(["admin", "buyer"])
-    user.require_action("purchase")
+    if reviewed:
+        user.require_roles(["admin", "approver"])
+        user.require_action("final")
+    else:
+        user.require_roles(["admin", "buyer"])
+        user.require_action("purchase")
     if not reason.strip():
         raise ValueError("变更原因必填")
     po = _po(db, user, po_id)
     if po.status not in ("approved", "partially_received"):
         raise ValueError(f"仅 approved / partially_received 采购单允许记录变更（当前为 {po.status}）")
+    if not reviewed and (po_item_id is not None or new_ordered_qty is not None or new_unit_cost is not None):
+        from .order_reviews import propose
+        return propose(db, user, po, dict(reason=reason, expected_date=expected_date, note=note,
+                       po_item_id=po_item_id, new_ordered_qty=new_ordered_qty, new_unit_cost=new_unit_cost))
     before = purchase_order_dict(db, po)
     changed = False
     if expected_date is not None:
         po.expected_date = expected_date
+        if expected_date >= decision_day():
+            from .watch import close_chase
+            close_chase(db, po)
         changed = True
     if note is not None:
         po.note = note
@@ -562,13 +761,15 @@ def apply_purchase_order_change(
         if new_unit_cost is not None:
             item.unit_cost = validate_unit_cost(new_unit_cost)
             changed = True
-        require_purchasable_sku(db, item.sku_id, po.currency)
+        sku = require_purchasable_sku(db, item.sku_id, po.currency)
+        quantity = sum(i.ordered_qty for i in po.items if i.sku_id == sku.id)
+        packing.validate_quantity(quantity, packing.minimum(db, sku, po.supplier_id), packing.describe(sku, po.supplier_id))
         validate_unit_cost(item.unit_cost)
     if not changed:
         raise ValueError("请至少提供一项变更内容")
     if all(i.received_qty >= i.ordered_qty for i in po.items):
         po.status = "received"
-    db.flush()
+    limits.enforce(db, user, po)
     after = purchase_order_dict(db, po)
     change = PurchaseOrderChange(
         id=_id("poc"), change_no=f"POC-{date.today():%Y%m%d}-{uuid.uuid4().hex[:8].upper()}",
@@ -621,8 +822,12 @@ def purchase_order_detail(db, user, po_id):
                 "message": "来源补货建议含跨仓数据，当前账号无权查看明细"}
     draft = db.get(AIActionDraft, po.source_draft_id) if po.source_draft_id else None
     result["source_recommendation"] = recommendation_dict(db, rec) if rec else restricted_source
+    from .decision import accessible
+    payload = json.loads(draft.payload_json) if draft else {}
+    if payload.get("scope") and not accessible(user, payload["scope"]):
+        draft = None
     result["source_draft"] = dict(id=draft.id, title=draft.title, status=draft.status,
-        payload=json.loads(draft.payload_json)) if draft else None
+        payload=payload) if draft else None
     changes = db.scalars(select(PurchaseOrderChange).where(PurchaseOrderChange.po_id == po.id)
                          .order_by(PurchaseOrderChange.created_at)).all()
     result["changes"] = [{
@@ -708,6 +913,7 @@ def receive_purchase_order(db: Session, *, user: UserContext, po_id: str, po_ite
             txn_nos.append(txn.txn_no)
     item.received_qty += total
     po.status = "received" if all(i.received_qty >= i.ordered_qty for i in po.items) else "partially_received"
+    limits.enforce(db, user, po)
     receipt = PurchaseReceipt(id=_id("rcpt"), receipt_no=f"RCV-{uuid.uuid4().hex[:12].upper()}",
         po_id=po.id, warehouse_id=po.warehouse_id, request_key=request_key,
         status="posted", received_by=user.user_id, note=note)
@@ -732,7 +938,12 @@ def receive_purchase_order(db: Session, *, user: UserContext, po_id: str, po_ite
             effective_unit_cost=eff_cost, received_date=date.today(),
         )
         db.add(batch)
+    if batch:
+        from .arrivals import notify_receipt
+        notify_receipt(db, receipt, receipt_item, po)
     if po.status == "received":
+        from .watch import close_chase
+        close_chase(db, po)
         db.execute(update(HandoffTodo).where(
             HandoffTodo.ref_type == "purchase_order", HandoffTodo.ref_id == po.po_no,
             HandoffTodo.todo_type == "receiving", HandoffTodo.status == "open",

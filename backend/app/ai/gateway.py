@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import json
 import time
+from typing import Literal
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -25,6 +26,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import desc, select, update
 from sqlalchemy.orm import Session, scoped_session
 
+from app.domains.procurement import decision as replenishment
+from app.domains.procurement.guards import PlanConflict, lock_skus
+from app.domains.procurement.strategy import StrategyOptions
+from app.domains.procurement.offers import Adoption
+from app.domains.procurement import adoption
 from app.ai import chat_history
 from app.ai.agents.finance_rma.profit_contracts import ProfitInput, parse_profit_request, validate_question
 from app.ai.agents import register_all_agents_and_tools
@@ -56,6 +62,14 @@ router = APIRouter(prefix="/api/ai", tags=["统一 AI Gateway · LangChain / Lan
 
 
 class ScenarioRunRequest(BaseModel):
+    mode: Literal["diagnose", "create_draft"] | None = None
+    strategy: StrategyOptions | None = None
+    adoption: Adoption | None = None
+    historical: bool = Field(False, strict=True)
+    accept_overdue: bool = Field(False, strict=True)
+    receiving_warehouse_id: str | None = Field(default=None, min_length=1, max_length=40)
+    plan_hash: str | None = Field(default=None, max_length=64)
+    request_key: str | None = Field(default=None, min_length=1, max_length=80)
     sku_code: str | None = None
     question: str | None = None
     store_id: str | None = None
@@ -101,7 +115,7 @@ def _record_trace(
     managed = any(e.source_type == "rag_document" and e.source_id.startswith("kb_") for e in response.evidence)
     summary = "知识库检索记录 · 请按当前权限重新查询" if managed else response.summary
     stored_input = input_payload
-    if scenario == "profit_attribution":
+    if scenario in {"profit_attribution", "smart_replenishment"}:
         stored_input = {k: v for k, v in input_payload.items() if k != "question"}
         stored_input["_role"] = user.role
     if scenario == chat_history.CHAT_SCENARIO:
@@ -110,6 +124,23 @@ def _record_trace(
         if input_payload.get("session_id"):
             stored_input["session_id"] = chat_history.clean_session_id(input_payload["session_id"])
     trace_response = chat_history.placeholder(trace_id, summary) if managed else response
+    if scenario == "smart_replenishment" and response.decision and not managed:
+        # MySQL TEXT is bounded. Keep scenario totals and evidence, not every point of each chart.
+        trace_response = response.model_copy(deep=True)
+        projection = trace_response.decision.get("projection")
+        for case in (projection or {}).get("scenarios", []):
+            case.pop("daily", None)
+        strategy = trace_response.decision.get("strategy")
+        if strategy:
+            strategy.pop("routes", None)
+            for offer in strategy.get("offers", []):
+                cases = offer.pop("cases")
+                if offer["best"] is not None:
+                    offer["preferred_choice"] = cases[offer["best"]]["choice_id"]
+            for case in strategy["cases"]:
+                case.pop("details", None)
+        for step in (trace_response.decision.get("investigation") or {}).get("steps", []):
+            step.pop("events", None)  # The original supply events are already in decision.
     record = AIAnalysis(
         id=f"aia-{uuid.uuid4().hex[:10]}",
         trace_id=trace_id,
@@ -175,7 +206,7 @@ def run_ai_scenario(
         raise HTTPException(status_code=429, detail="AI 请求过于频繁，请稍后再试")
 
     t0 = time.perf_counter()
-    params = body.model_dump(exclude_none=True)
+    params = body.model_dump(exclude_none=True, exclude={"historical", "accept_overdue"})
     if scenario_key == "global_copilot" and "sales_window_days" not in body.model_fields_set:
         params.pop("sales_window_days", None)
     # Keep omission distinct from an explicit 0 so a linked REP can supply its saved transit time.
@@ -186,6 +217,18 @@ def run_ai_scenario(
             params = parse_profit_request(body.model_dump(exclude_unset=True, exclude_none=True))
         except ValueError as exc:
             raise HTTPException(422, "利润参数无效，请核对范围、天数、日期及附加字段") from exc
+    if (body.historical or body.accept_overdue) and scenario_key != "smart_replenishment":
+        raise HTTPException(400, "决策日期与逾期确认仅适用于智能补货")
+    if body.adoption is not None and (scenario_key != "smart_replenishment" or body.mode != "create_draft"):
+        raise HTTPException(400, "仅确认拟单时可提交所选方案")
+    if body.strategy is not None and (scenario_key != "smart_replenishment" or body.mode == "create_draft"):
+        raise HTTPException(400, "预测与成本参数仅供补货诊断试算")
+    if scenario_key == "smart_replenishment":
+        if len(body.question or "") > 240:
+            raise HTTPException(400, "补货核查问题限 240 字")
+        if body.extra:
+            raise HTTPException(400, "补货参数必须在请求顶层明确提交")
+        params = body.model_dump(exclude_none=True, exclude_unset=True, exclude={"extra"})
     if "extra" in params:
         extra = params.pop("extra")
         if scenario_key == "global_copilot" and extra.keys() & {
@@ -230,6 +273,9 @@ def run_ai_scenario(
                         resource_type="ai_scenario", resource_id=scenario_key, detail=str(exc))
         db.commit()
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except PlanConflict as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -237,6 +283,16 @@ def run_ai_scenario(
     latency_ms = int((time.perf_counter() - t0) * 1000)
     _record_trace(db, user=user, scenario=scenario_key, input_payload=params, response=resp, latency_ms=latency_ms)
     return resp
+
+
+@router.post("/replenishment/v2", response_model=AIScenarioResponse)
+def run_replenishment_v2(
+    body: ScenarioRunRequest,
+    db: Session = Depends(get_db),
+    user: UserContext = Depends(get_current_user),
+):
+    # Old servers ignore unknown mode fields and would turn diagnosis into a draft.
+    return run_ai_scenario("smart_replenishment", body, db, user)
 
 
 @router.post("/chat", response_model=AIScenarioResponse)
@@ -304,8 +360,9 @@ def _draft_visible(db, user, draft):
         user.can_view_money and user.can_access_module("ads") and payload.get("store_id")
     ):
         return False
-    if draft.action_type == "create_purchase_order" and not user.can_view_cost:
-        return False
+    if draft.action_type == "create_purchase_order":
+        if not user.can_view_cost or (payload.get("scope") and not replenishment.accessible(user, payload["scope"])):
+            return False
     return ((not payload.get("warehouse_id") or user.can_access_warehouse(payload["warehouse_id"]))
             and (not payload.get("store_id") or user.can_access_store(payload["store_id"]))
             and (not payload.get("sku_code") or sku_in_scope(db, user, payload["sku_code"])))
@@ -354,6 +411,31 @@ def _draft_approver(user: UserContext = Depends(get_current_user)) -> UserContex
     return user
 
 
+@router.get("/drafts/{draft_id}/replenishment-review")
+def review_replenishment(draft_id: str, db: Session = Depends(get_db),
+                         user: UserContext = Depends(_draft_approver)):
+    draft = db.get(AIActionDraft, draft_id)
+    if not draft or draft.action_type != "create_purchase_order":
+        raise HTTPException(404, "采购草稿不存在")
+    if not _draft_visible(db, user, draft):
+        raise HTTPException(403, "无权复核此草稿")
+    original = json.loads(draft.payload_json)
+    if draft.status != "pending_approval" or draft.expires_at.replace(tzinfo=timezone.utc) < datetime.now(timezone.utc):
+        raise HTTPException(409, "草稿已处理或已过期")
+    if original.get("formula_version") != replenishment.VERSION:
+        raise HTTPException(409, "旧版草稿缺少可复算的快照，请驳回后重新诊断")
+    try:
+        current = replenishment.prepare(db, user, original["inputs"], original["scope"])
+        adoption.restore(db, user, current, original)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"demo": True, "changed": current["plan_hash"] != original["plan_hash"],
+            "recommended_qty": current["recommended_qty"], "estimated_amount": current["estimated_amount"],
+            "currency": current["currency"], "blocks": current["blocks"], "formula": current["formula"]}
+
+
 @router.post("/drafts/{draft_id}/approve")
 def approve_or_reject_draft(
     draft_id: str,
@@ -365,8 +447,8 @@ def approve_or_reject_draft(
     人工审批 AI 草稿：
     1. 校验审批角色（admin / approver 终审，兼容 buyer 审批采购草稿）
     2. 校验草稿状态与有效期，防止重复执行
-    3. 恢复 LangGraph HITL `interrupt()` 线程 (`Command(resume=...)`)
-    4. 若批准，创建正式 PO 或执行广告调整，并写审计日志
+    3. 对补货计划加锁复算，按审批结果创建 PO 或执行广告调整，并写审计日志
+    4. 业务事务提交后尝试恢复 LangGraph，图状态不触发重复执行
     """
     draft = db.get(AIActionDraft, draft_id)
     if not draft:
@@ -391,6 +473,10 @@ def approve_or_reject_draft(
             user.require_warehouse_access(payload.get("warehouse_id", "wh-sz-cn"))
         if payload.get("store_id"):
             user.require_store_access(payload["store_id"])
+        if draft.action_type == "create_purchase_order":
+            lock_skus(db, [original.get("sku_id")])
+            if draft.expires_at.replace(tzinfo=timezone.utc) < datetime.now(timezone.utc):
+                decision = "expired"
         rec_id = original.get("source_recommendation_id")
         rec = require_recommendation_access(db, user, rec_id, for_update=True) if rec_id else None
         if rec and (rec.status != "draft_created" or rec.linked_draft_id != draft.id or rec.linked_po_id):
@@ -398,6 +484,11 @@ def approve_or_reject_draft(
                 raise ValueError("补货建议与当前待审批草稿状态不一致，请驳回旧草稿")
             # A legacy orphan may be rejected/expired but must not reopen someone else's order.
             rec = None
+        if draft.action_type == "create_purchase_order" and decision == "executed":
+            replenishment.revalidate(db, user, original, payload, body.note)
+    except PlanConflict as exc:
+        db.rollback()
+        raise HTTPException(409, str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
@@ -417,6 +508,8 @@ def approve_or_reject_draft(
                HandoffTodo.status == "open")
         .values(status="done", is_read=True, resolved_at=utcnow())
     )
+    if decision in ("expired", "rejected") and draft.action_type == "create_purchase_order":
+        adoption.withdraw(db, user, original)
     if decision == "expired":
         if rec:
             rec.status, rec.linked_draft_id = "open", None
@@ -463,10 +556,13 @@ def approve_or_reject_draft(
                 warehouse_id=payload.get("warehouse_id", "wh-sz-cn"), sku_id=payload["sku_id"],
                 ordered_qty=int(payload["ordered_qty"]), unit_cost=cost,
                 currency=payload.get("currency", "USD"), status="approved", source_draft_id=draft.id,
-                source_recommendation_id=payload.get("source_recommendation_id"), note=body.note)
+                source_recommendation_id=payload.get("source_recommendation_id"), **adoption.purchase_terms(original, body.note))
         except PermissionError as exc:
             db.rollback()
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except PlanConflict as exc:
+            db.rollback()
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             db.rollback()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -534,7 +630,8 @@ def approve_or_reject_draft(
         graph_resume = resume_replenishment_graph(draft.graph_thread_id, approved=True,
             approver_id=user.user_id, note=body.note, original_values=original, adjusted_values=payload)
     msg = (
-        f"审批通过！LangGraph 线程已恢复并生成正式采购单 {executed_ref_id}"
+        (f"审批通过，已生成正式采购单 {executed_ref_id}。" +
+         ("审批流程已恢复。" if graph_resume and graph_resume.get("resumed") else "流程记录未恢复，请以采购单为准。"))
         if draft.action_type == "create_purchase_order"
         else f"审批通过！已执行 {draft.title}（{executed_ref_id or draft.id}）"
     )

@@ -7,8 +7,11 @@ import { apiFetch, getCurrentDemoUser, runAIScenario, type AIScenarioResponse, t
   type ReplenishmentScanResp, type ReplenishmentPlanItem } from "@/lib/api";
 import { Button } from "@/components/ui/primitives";
 import { AIPanel } from "@/components/ai/AIPanel";
+import { ReplenishmentDecision } from "./procurement/ReplenishmentDecision";
 import { ReplenishmentTab, type ScanParams } from "./procurement/ReplenishmentTab";
+import { OrderChanges } from "./procurement/OrderChanges";
 import { PurchaseOrdersTab } from "./procurement/PurchaseOrdersTab";
+import { RiskCenter } from "./procurement/RiskCenter";
 import { DraftsTab } from "./procurement/DraftsTab";
 import { POEditor, type POEditorSeed } from "./procurement/POEditor";
 import { ReceiptDialog } from "./procurement/ReceiptDialog";
@@ -20,17 +23,18 @@ const initialParams: ScanParams = { target_cover_days: 30, sales_window_days: 7,
 const emptyMeta: ProcurementMeta = { skus: [], suppliers: [], warehouses: [] };
 function queryFor(params: ScanParams) {
   const query = new URLSearchParams({ target_cover_days: String(params.target_cover_days), sales_window_days: String(params.sales_window_days), transit_days: String(params.transit_days) });
+  if (params.store_id) query.set("store_id", params.store_id);
   if (params.warehouse_id) query.set("warehouse_id", params.warehouse_id);
   return query;
 }
 
-export function ProcurementPage({ userVersion, highlightRef }: { userVersion: number; highlightRef?: string | null }) {
+export function ProcurementPage({ userVersion, highlightRef, risk }: { userVersion: number; risk?: boolean; highlightRef?: string | null }) {
   // A new identity gets a fresh workspace: forms, cached data, traces and permissions reset together.
-  return <ProcurementWorkspace key={userVersion} highlightRef={highlightRef} />;
+  return <ProcurementWorkspace key={userVersion} highlightRef={highlightRef} risk={risk} />;
 }
 
-function ProcurementWorkspace({ highlightRef }: { highlightRef?: string | null }) {
-  const [tab, setTab] = useState(0);
+function ProcurementWorkspace({ highlightRef, risk }: { highlightRef?: string | null; risk?: boolean }) {
+  const [tab, setTab] = useState(risk ? 3 : 0);
   const [params, setParams] = useState<ScanParams>(initialParams), [applied, setApplied] = useState<ScanParams>(initialParams);
   const [meta, setMeta] = useState<ProcurementMeta>(emptyMeta), [scan, setScan] = useState<ReplenishmentScanResp | null>(null);
   const [recommendations, setRecommendations] = useState<ReplenishmentRecommendationItem[]>([]);
@@ -43,6 +47,7 @@ function ProcurementWorkspace({ highlightRef }: { highlightRef?: string | null }
   const [editor, setEditor] = useState<POEditorSeed | null>(null), [receipt, setReceipt] = useState<PurchaseOrder | null>(null);
   const [traceId, setTraceId] = useState<string | null>(null), [reason, setReason] = useState<ReasonAction | null>(null);
   const loadId = useRef(0);
+  const canPatrol = ["admin","buyer","approver"].includes(role);
   const canManage = ["admin", "buyer"].includes(role), canGenerate = ["admin", "buyer", "operator"].includes(role);
   const canReceive = ["admin", "buyer", "warehouse"].includes(role);
 
@@ -60,7 +65,7 @@ function ProcurementWorkspace({ highlightRef }: { highlightRef?: string | null }
     if (loadId.current !== current) return;
     const [m, s, r, p, d, u] = results;
     if (m.status === "fulfilled") setMeta(m.value);
-    if (s.status === "fulfilled") setScan(s.value);
+    setScan(s.status === "fulfilled" ? s.value : null);
     if (m.status === "fulfilled" || s.status === "fulfilled" || p.status === "fulfilled") setReady(true);
     if (r.status === "fulfilled") setRecommendations(r.value.items);
     if (p.status === "fulfilled") setOrders(p.value.items);
@@ -81,6 +86,30 @@ function ProcurementWorkspace({ highlightRef }: { highlightRef?: string | null }
 
   useEffect(() => { void refresh(); return () => { loadId.current += 1; }; }, [refresh]);
 
+  useEffect(() => {
+    if (tab !== 0 || busy || aiBusy || loading) return;
+    let cancelled = false;
+    const update = async () => {
+      if (document.hidden) return;
+      const current = loadId.current;
+      try {
+        const next = await apiFetch<ReplenishmentScanResp>(`/api/procurement/replenishment/scan?${queryFor(applied)}`);
+        if (cancelled || current !== loadId.current) return;
+        setScan(next);
+        if (aiResult?.decision && !aiResult.draft_ref && !aiResult.decision.historical) {
+          const d = aiResult.decision;
+          const latest = next.items.find(item => item.sku_code === d.inputs.sku_code && item.store_id === d.inputs.store_id);
+          if (latest && (latest.data_as_of !== aiResult.data_as_of || latest.freshness?.status !== d.freshness.status)) {
+            setAiResult(null);
+            setNotice({text: "销量或有效期已更新，试算已刷新，请重新诊断。"});
+          }
+        }
+      } catch (err) { if (current === loadId.current) setError(errorText(err)); }
+    };
+    const timer = window.setInterval(update, 60000);
+    return () => {cancelled = true; window.clearInterval(timer);};
+  }, [applied, tab, busy, aiBusy, loading, aiResult]);
+
   async function generate() {
     setBusy(true); setError(null);
     try {
@@ -92,15 +121,15 @@ function ProcurementWorkspace({ highlightRef }: { highlightRef?: string | null }
     } catch (e) { setError(errorText(e)); } finally { setBusy(false); }
   }
 
-  async function runAI(plan?: ReplenishmentPlanItem, rec?: ReplenishmentRecommendationItem) {
+  async function runAI(plan?: ReplenishmentPlanItem, rec?: ReplenishmentRecommendationItem, patrolSku?: string) {
     setAiBusy(true); setAiError(null); setAiResult(null);
     try {
-      const payload = plan ? { sku_code: plan.sku_code, target_cover_days: plan.target_cover_days,
-        sales_window_days: plan.sales_window_days, warehouse_id: plan.warehouse_id || undefined,
+      const payload = patrolSku ? {mode: "diagnose", sku_code: patrolSku, transit_days: 15, sales_window_days: 7, target_cover_days: 30} : plan ? { mode: "diagnose", sku_code: plan.sku_code, target_cover_days: plan.target_cover_days,
+        sales_window_days: plan.sales_window_days, store_id: plan.store_id || undefined, warehouse_id: plan.warehouse_id || undefined,
         transit_days: rec?.transit_days ?? plan.transit_days ?? applied.transit_days,
         ...(rec ? { recommendation_id: rec.id } : {}) } : {};
-      const result = await runAIScenario(plan ? "smart_replenishment" : "supplier_evaluation", payload);
-      setAiResult(result); void refresh();
+      const result = await runAIScenario(plan || patrolSku ? "smart_replenishment" : "supplier_evaluation", payload);
+      setAiResult(result);
       requestAnimationFrame(() => document.getElementById("procurement-ai")?.scrollIntoView({ behavior: "smooth", block: "start" }));
     } catch (e) { setAiError(errorText(e)); } finally { setAiBusy(false); }
   }
@@ -134,18 +163,41 @@ function ProcurementWorkspace({ highlightRef }: { highlightRef?: string | null }
       {canManage && user?.allowed_modules.includes("inventory") && <button className="bi-primary" disabled={!current} onClick={()=>go("inventory",current?.currency==="GBP"?"plan-uk":"plan",current?.sku_id)}>提交 FBA 计划</button>}
       <button className="bi-ai" disabled={!current||aiBusy} onClick={()=>{setTab(0);void runAI(current)}}>✦ Agent 12 补货诊断</button>
     </Head>
-    <nav aria-label="采购工作台">{[0,2,1].map(i=><button key={i} aria-current={tab===i?"page":undefined} onClick={()=>setTab(i)}>
-      {["补货工作台","采购订单 · "+orders.length,"草稿与审批"][i]}</button>)}</nav>
+    <nav aria-label="采购工作台">{(canPatrol ? [0,3,2,1] : [0,2,1]).map(i=><button key={i} aria-current={tab===i?"page":undefined} onClick={()=>setTab(i)}>
+      {["补货工作台","采购订单 · "+orders.length,"草稿与审批","风险中心"][i]}</button>)}</nav>
     {error && <ErrorBox>{error}</ErrorBox>}
     {notice && <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-800"><span className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 shrink-0" />{notice.text}</span>{notice.poId && <Button variant="ghost" size="sm" onClick={() => setTraceId(notice.poId!)}>查看采购单追溯 →</Button>}</div>}
     {loading && <div aria-live="polite" className="text-xs text-slate-400">正在刷新当前账号可见数据与操作权限…</div>}
-    {tab === 0 && <ReplenishmentTab meta={meta} scan={scan} recommendations={recommendations} params={params} setParams={setParams} loading={loading || busy} canManage={canManage} canGenerate={canGenerate} aiBusy={aiBusy} highlightSku={sku} onPick={pick}
-      onRefresh={() => setApplied({ ...params })} onGenerate={generate} onAI={runAI} onManual={(plan, rec) => setEditor({ plan, recommendationId: rec?.id })}
+    {tab === 3 && canPatrol && <RiskCenter canManage={canManage} refresh={refresh}
+      diagnose={code => {pick(code); setTab(0); void runAI(undefined, undefined, code);}}
+      openPO={setTraceId} openTransfers={() => go("inventory","transfers")}/>}
+    {tab === 0 && <ReplenishmentTab meta={meta} scan={scan} recommendations={recommendations} params={params} setParams={setParams} loading={loading || busy} canManage={canManage} canGenerate={canGenerate} aiBusy={aiBusy} highlightSku={sku} onPick={code => { pick(code); setAiResult(null); }}
+      onRefresh={() => { setAiResult(null); setApplied({ ...params }); }} onGenerate={generate} onAI={runAI} onManual={(plan, rec) => setEditor({ plan, recommendationId: rec?.id })}
       onDismiss={rec => setReason({ title: `忽略补货建议 · ${rec.rec_no}`, path: `/api/procurement/replenishment/recommendations/${rec.id}/dismiss`, description: "忽略后补货单将归档，保留当时的计算依据和处理原因。" })} onOpenPO={setTraceId} />}
+    {tab === 1 && (canManage || role==="approver") && <OrderChanges orders={orders}
+      manage={canManage} approve={["admin","approver"].includes(role)} refresh={refresh}/>}
     {tab === 1 && <PurchaseOrdersTab orders={orders} canManage={canManage} canApprove={["admin", "approver"].includes(role)} canReceive={canReceive} busy={busy || loading}
       onNew={() => setEditor({})} onEdit={po => setEditor({ po })} onOpen={setTraceId} onReceive={setReceipt} onTransition={transition} onReason={poReason} />}
     {tab === 2 && <DraftsTab drafts={drafts} meta={meta} orders={orders} canApprove={canManage} aiBusy={aiBusy} onExecuted={onExecuted} onOpenPO={setTraceId} onSupplier={() => runAI()} />}
-    {(tab === 0 || tab === 2) && <div id="procurement-ai" className="scroll-mt-4"><AIPanel title="采购 AI 决策与审批" result={aiResult} loading={aiBusy} error={aiError} procurementMeta={meta} canApprove={canManage} onDraftExecuted={onExecuted} /></div>}
+    {(tab === 0 || tab === 2) && <div id="procurement-ai" className="scroll-mt-32 lg:scroll-mt-20">
+      {tab === 0 && aiResult?.decision && !aiResult.draft_ref && <ReplenishmentDecision
+        key={aiResult.trace_id} decision={aiResult.decision} asOf={aiResult.data_as_of} meta={meta}
+        evidence={aiResult.evidence} onChecked={next => setAiResult(prev => prev?.trace_id === aiResult.trace_id ? next : prev)} busy={busy || aiBusy}
+        onManual={canManage ? () => {
+          const d = aiResult.decision!;
+          const sku = meta.skus.find(s => s.sku_code === d.inputs.sku_code);
+          if (sku) setEditor({costUnverified: true, plan: {
+            sku_id: sku.id, supplier_id: sku.default_supplier_id, warehouse_id: d.inputs.warehouse_id, receiving_ids: d.receiving_ids,
+            recommended_qty: d.recommended_qty, unit_cost: d.unit_cost, currency: d.currency,
+            slow_moving_alert: scan?.items.find(p => p.sku_id === sku.id)?.slow_moving_alert ?? false,
+          }});
+        } : undefined}
+        onReview={() => { setTab(2); void refresh(); }}
+        onCreated={canManage ? result => {
+          setAiResult(result); void refresh();
+          requestAnimationFrame(() => document.getElementById("procurement-ai")?.scrollIntoView({ behavior: "smooth", block: "start" }));
+        } : undefined} />}
+      <AIPanel title="采购 AI 决策与审批" result={aiResult} loading={aiBusy} error={aiError} procurementMeta={meta} canApprove={canManage} onDraftExecuted={onExecuted} /></div>}
     {editor && <POEditor meta={meta} seed={editor} plans={scan?.items} onClose={() => setEditor(null)} onSaved={po => { setEditor(null); setNotice({ text: `${po.po_no} 已保存，当前状态为${po.status === "submitted" ? "待审批" : "草稿"}。`, poId: po.id }); void refresh(); }} />}
     {receipt && <ReceiptDialog po={receipt} onClose={() => setReceipt(null)} onReceived={() => refresh()} />}
     {traceId && <TraceDrawer key={traceId} poId={traceId} onClose={() => setTraceId(null)} />}

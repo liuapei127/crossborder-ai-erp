@@ -54,7 +54,7 @@ Qty = Annotated[int, Field(strict=True, ge=0)]
 PositiveQty = Annotated[int, Field(strict=True, gt=0)]
 Key = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 Note = Annotated[str, Field(max_length=255)]
-FBA_SETTLEMENT_STORES = {"wh-fba-us": "store-amz-us", "wh-fba-uk": "store-amz-uk"}
+FBA_SETTLEMENT_STORES = ops.FBA_SETTLEMENT_STORES
 
 
 def _document(db, model, key, number):
@@ -429,6 +429,8 @@ def create_plan(body: PlanCreate, db: DB, user: Actor):
 def _source_plan(db, user, plan_id, *statuses):
     plan = _document(db, FbaShipmentPlan, plan_id, FbaShipmentPlan.plan_no)
     user.require_warehouse_access(plan.from_warehouse_id)
+    if not ops.linked_purchase_ready(db, plan):
+        raise HTTPException(409, "请先完成关联采购审批，核对原调拨明细")
     if plan.status not in statuses:
         raise HTTPException(400, "当前调拨计划状态不允许此操作")
     return plan
@@ -457,6 +459,8 @@ class PlanRevision(BaseModel):
 def revise_plan(plan_id: str, body: PlanRevision, db: DB, user: Actor):
     _require_any(user, "stock", "purchase")
     plan = _source_plan(db, user, plan_id, "draft", "rejected")
+    if plan.id.startswith(("a12-", "arr-")):
+        raise HTTPException(409, "关联调拨不能改写原方案，请取消后重新建单")
     _validate_fba_route(db, plan)
     quantities = {i.sku_id: i.planned_qty for i in body.items}
     if len(quantities) != len(body.items) or quantities.keys() != {i.sku_id for i in plan.items}:
@@ -473,6 +477,12 @@ def submit_plan(plan_id: str, db: DB, user: Actor):
     _require_any(user, "stock", "purchase")
     plan = _source_plan(db, user, plan_id, "draft", "rejected")
     _validate_fba_route(db, plan)
+    # A draft reserves no units. Serialize competing submissions with Agent 12 confirmation.
+    parent = plan.id[4:].rsplit("-", 1)[0] if plan.id.startswith("a12-") else None
+    for sku_id in sorted(item.sku_id for item in plan.items):
+        db.get(SKU, sku_id, with_for_update=True)
+        if ops.transfer_conflict(db, plan.from_warehouse_id, sku_id, parent_id=parent):
+            raise HTTPException(409, "同仓同商品已有待处理调拨，请先核对原计划")
     plan.status = "submitted"
     plan.reject_reason = None
     _close_todos(db, plan.plan_no)
@@ -508,6 +518,8 @@ def reject_plan(plan_id: str, body: PlanReject, db: DB, user: Actor):
 def approve_plan(plan_id: str, db: DB, user: Actor):
     _require_any(user, "stock", "purchase", "final")
     plan = _source_plan(db, user, plan_id, "draft", "submitted")
+    if plan.id.startswith(("a12-", "arr-")) and plan.status != "submitted":
+        raise HTTPException(409, "关联调拨须单独提交审批后才能锁库")
     if plan.status == "submitted":
         user.require_action("final")
     _validate_fba_route(db, plan)
@@ -546,6 +558,12 @@ def cancel_plan(plan_id: str, db: DB, user: Actor):
                 qty=item.planned_qty, ref_type="fba_plan", ref_id=plan.plan_no,
                 request_key=f"fba-cancel:{plan.id}:{item.id}",
             )
+    if plan.id.startswith("arr-"):
+        receipt_id = plan.id[4:].rsplit("-", 1)[0]
+        followup = db.scalar(select(HandoffTodo).where(HandoffTodo.ref_type == "a12_receipt",
+            HandoffTodo.ref_id == receipt_id).with_for_update())
+        if followup:
+            followup.status, followup.is_read, followup.resolved_at = "open", False, None
     plan.status = "cancelled"
     _close_todos(db, plan.plan_no, ref_type="fba_plan")
     return _save_plan(db, plan)

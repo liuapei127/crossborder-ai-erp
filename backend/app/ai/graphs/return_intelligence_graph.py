@@ -50,7 +50,7 @@ def investigate(db, user, params):
                     auto=scope.mode == "auto" and settings.qwen_enabled and bool(rows),
                     trace=[step("get_return_insights", f"两期 {len(rows)} 条，已按权限取数并遮蔽原文")])
     if rows and not initial["auto"]:
-        initial["warnings"].append(("未配置 Qwen" if scope.mode == "auto" else "已选择规则模式") +
+        initial["warnings"].append((f"未配置可用模型（{settings.channel_status}）" if scope.mode == "auto" else "已选择规则模式") +
                                    "，语义归类与工具选择使用规则，需人工复核。")
 
     def classify_node(state):
@@ -124,11 +124,12 @@ def investigate(db, user, params):
     graph.add_edge("check", "plan")
     state = graph.compile().invoke(initial, {"recursion_limit": 9})
     with Session(bind) as reader:
-        fresh, start, end = feedback.collect(reader, user, scope)
-        if (fresh, start, end) != (rows, base["start"], base["end"]):
+        totals = {}
+        fresh, start, end = feedback.collect(reader, user, scope, totals=totals)
+        if totals != base["totals"] or (fresh, start, end) != (rows, base["start"], base["end"]):
             raise ValueError("反馈已变化，请重新分析")
     state["trace"].append(step("recheck", "两期反馈与关联订单复核一致"))
-    used = "qwen:" + settings.llm_model if state["labels"] else "deterministic-fallback"
+    used = settings.model_label(settings.llm_model) if state["labels"] else "deterministic-fallback"
     if not rows:
         used = "no-data"
     if state["labels"] and not state["auto"]:

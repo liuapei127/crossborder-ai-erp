@@ -7,7 +7,8 @@ from sqlalchemy import func, select
 
 from app.models.entities import AIActionDraft, PurchaseOrder, PurchaseOrderItem, SalesOrder, SalesOrderItem, SKU
 from . import service
-from .decision import accessible
+from .decision import accessible, VERSION
+from app.domains.inventory.demand import fba_orders, period
 from .offers import latest_quotes
 from .packing import round_order
 from .recovery import _passed
@@ -95,12 +96,25 @@ def outcomes(db, user, visible):
         end = start + timedelta(days=7)
         stores = payload.get("selling_store_ids") or payload["scope"]["stores"]
         channel = service.eligible_sales()
-        if payload.get("selection"):
+        if payload.get("formula_version") == VERSION:
+            channel = fba_orders()
+        elif payload.get("selection"):
             channel = channel.where(SalesOrder.fulfillment_channel == "fba")
         orders = channel.subquery()
         actual, deviation = None, None
         forecast = payload["forecast_week"]
-        if today > end:
+        scope = payload.get("demand_scope", {})
+        if today > end and scope.get("channel") == "fba":
+            from .markets import active_stores
+            selling = [s for s in active_stores(db, line.sku_id) if s.id in stores]
+            through, samples, state, routes, _, units = period(db, line.sku_id, selling, end, 7)
+            selected = set(scope["destinations"])
+            if (len(selling) == len(stores) and through == end and len(samples[7]) == 7
+                    and not state["sync_alerts"]
+                    and (scope["staging_only"] or all(selected.intersection(w) for w in routes.values()))):
+                actual = units(7, selected or None)
+                deviation = actual - forecast
+        elif today > end:
             from .markets import covered_dates
             days = covered_dates(db, stores, start + timedelta(days=1), end)
             for sid, day in db.execute(select(orders.c.store_id, orders.c.order_date).distinct().where(
@@ -110,7 +124,7 @@ def outcomes(db, user, visible):
                 actual = int(db.scalar(select(func.sum(SalesOrderItem.ordered_qty))
                     .join(orders, orders.c.id == SalesOrderItem.order_id)
                     .where(orders.c.store_id.in_(stores), orders.c.order_date > start, orders.c.order_date <= end,
-                           SalesOrderItem.sku_id == line.sku_id, SalesOrderItem.unit_price > 0)) or 0)
+                           SalesOrderItem.sku_id == line.sku_id, SalesOrderItem.unit_price > 0, SalesOrderItem.ordered_qty > 0)) or 0)
                 deviation = actual - forecast
         passed = _passed(db, line.id)
         late = po.status in ("approved", "partially_received") and po.expected_date and po.expected_date < today

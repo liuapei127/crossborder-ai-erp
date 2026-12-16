@@ -12,6 +12,8 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.security import UserContext
 from app.domains.finance_rma import profit as profit_mod
+from app.domains.inventory import demand
+from app.domains.procurement import service as procurement
 from app.domains.sales_ads import service as svc
 from app.models.entities import InventoryBalance, SKU, SalesOrder, SalesOrderItem, Shipment
 
@@ -281,6 +283,8 @@ def compute_inventory_map(
     current stock risk vs historical stockout separation per (store_id, sku_id).
     """
     ref_today = DEMO_TODAY if settings.demo_mode else date.today()
+    decision = procurement.decision_day()
+    window = campaigns[0].get("sales_window_days", 7) if campaigns else 7
     targets = {
         (c["store_id"], c["sku_id"]): (c["sku_code"], c["marketplace"])
         for c in campaigns
@@ -293,7 +297,6 @@ def compute_inventory_map(
 
     # Query 14-day daily sales per (store_id, sku_id, order_date) to compute 7d avg & detect historical zero-sales gaps
     sales_start = end_date - timedelta(days=13)
-    recent_start = end_date - timedelta(days=6)
     sales_rows = db.execute(
         select(
             SalesOrder.store_id,
@@ -306,19 +309,17 @@ def compute_inventory_map(
             SalesOrder.store_id.in_(store_ids),
             SalesOrderItem.sku_id.in_(sku_ids),
             SalesOrder.order_date.between(sales_start, end_date),
-            SalesOrder.status.in_(svc.SOLD),
+            SalesOrder.id.in_(demand.fba_orders().with_only_columns(SalesOrder.id)),
+            *demand.positive_lines(),
         )
         .group_by(SalesOrder.store_id, SalesOrderItem.sku_id, SalesOrder.order_date)
     ).all()
 
     daily_qty: dict[tuple[str, str], dict[date, int]] = defaultdict(dict)
-    recent_7d_qty: dict[tuple[str, str], int] = defaultdict(int)
     latest_sale_date: dict[tuple[str, str], date] = {}
     for sid, skuid, odate, qty in sales_rows:
         q_int = int(qty or 0)
         daily_qty[(sid, skuid)][odate] = q_int
-        if odate >= recent_start:
-            recent_7d_qty[(sid, skuid)] += q_int
         prev_d = latest_sale_date.get((sid, skuid))
         if prev_d is None or odate > prev_d:
             latest_sale_date[(sid, skuid)] = odate
@@ -343,8 +344,8 @@ def compute_inventory_map(
     any_visible = False
     result: dict[tuple[str, str], dict[str, Any]] = {}
     for (sid, sku_id), (code, market) in sorted(targets.items()):
-        wh_id = f"wh-fba-{market.lower()}"
-        if not can_view_inventory_detail(user, wh_id):
+        wh_id, fact = demand.ad_destination(db, user, sid, sku_id, decision, window)
+        if not wh_id or not can_view_inventory_detail(user, wh_id):
             result[(sid, sku_id)] = {
                 "sku_code": code,
                 "store_id": sid,
@@ -376,6 +377,8 @@ def compute_inventory_map(
             continue
 
         any_visible = True
+        rate = fact["rate"] if fact["observed"] == window else None
+        avg_daily = round(float(rate), 2) if rate is not None else None
         bal = balances.get((wh_id, sku_id))
         cn_bal = balances.get(("wh-sz-cn", sku_id))
         domestic_avail = cn_bal.available if cn_bal is not None else None
@@ -411,7 +414,7 @@ def compute_inventory_map(
                 "reserved": None,
                 "damaged": None,
                 "inspection_hold": None,
-                "avg_daily_sales": svc.ratio(recent_7d_qty[(sid, sku_id)], 7),
+                "avg_daily_sales": avg_daily,
                 "fba_cover_days": None,
                 "inbound": None,
                 "inbound_eta": None,
@@ -431,10 +434,8 @@ def compute_inventory_map(
             }
             continue
 
-        qty_7d = recent_7d_qty[(sid, sku_id)]
-        avg_daily = svc.ratio(qty_7d, 7)
         available = bal.available
-        cover_days = svc.ratio(available * 7, qty_7d) if qty_7d > 0 else None
+        cover_days = svc.ratio(available * window, fact["qty"]) if rate else None
 
         stale, stale_reason = _is_inventory_stale(bal.updated_at, ref_today)
         last_sale = latest_sale_date.get((sid, sku_id))
@@ -450,19 +451,10 @@ def compute_inventory_map(
             etas = [s.estimated_eta for s in ship_list if s.estimated_eta is not None]
             eta_date = min(etas) if etas else None
 
-        timely_inbound = 0
-        stockout_gap: float | None = None
-        if cover_days is not None and eta_date is not None and bal.inbound > 0:
-            days_to_eta = (eta_date - end_date).days
-            if 0 <= days_to_eta < cover_days:
-                timely_inbound = bal.inbound
-                stockout_gap = 0.0
-            elif days_to_eta >= cover_days:
-                stockout_gap = round(days_to_eta - cover_days, 1)
-
-        projected_cover = (
-            svc.ratio((available + timely_inbound) * 7, qty_7d) if qty_7d > 0 else None
-        )
+        timing = demand.arrival(decision, eta_date, available, rate)
+        stockout_gap = timing["stockout_gap_days"] if bal.inbound > 0 else None
+        timely_inbound = bal.inbound if stockout_gap == 0 and timing["eta_days"] * rate < available else 0
+        projected_cover = svc.ratio((available + timely_inbound) * window, fact["qty"]) if rate else None
 
         if available == 0 or (cover_days is not None and cover_days < 7):
             risk = "critical"
@@ -484,7 +476,9 @@ def compute_inventory_map(
 
         parts = [
             f"FBA 仓 {wh_id} 当前可售 {available} 件（on_hand={bal.on_hand} - reserved={bal.reserved} - damaged={bal.damaged} - hold={bal.inspection_hold}）",
-            f"近 7 天日均销量 {avg_daily} 件，当前可售覆盖 {cover_days} 天" if cover_days is not None else "近 7 天无有效销量，可售覆盖天数未知",
+            f"销量截至 {fact['through'] or '待核'}，决策 {decision}，到仓当日可售假设",
+            f"近 {window} 天 FBA 日均销量 {avg_daily} 件，当前可售覆盖 {cover_days} 天" if cover_days is not None else
+            "覆盖待核：" + ("、".join(fact["issues"]) or "无完整有效销量"),
         ]
         if bal.inbound > 0:
             eta_str = str(eta_date) if eta_date else "ETA 待定"
@@ -503,6 +497,9 @@ def compute_inventory_map(
             "store_id": sid,
             "warehouse_id": wh_id,
             "visibility": "visible",
+            **timing,
+            "sales_through": fact["through"],
+            "sales_window_days": window,
             "available": available,
             "on_hand": bal.on_hand,
             "reserved": bal.reserved,

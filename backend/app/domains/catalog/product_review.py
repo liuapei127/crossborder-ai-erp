@@ -78,6 +78,8 @@ def confirm(scope, sku_id, body):
                                               AIAnalysis.trace_id == body.trace_id, AIAnalysis.user_id == user.user_id))
     if not trace:
         raise PermissionError("请使用本人授权的商品核查记录")
+    from app.ai.chat_history import require_review_scope
+    require_review_scope(trace, user)
     analysis = json.loads(trace.response_json)
     report = analysis.get("product_analysis")
     if not report or report["sku_id"] != sku_id:

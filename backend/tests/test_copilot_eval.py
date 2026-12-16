@@ -77,12 +77,16 @@ def snapshot(db):
                           ref_type="fixture", ref_id=f"row-{i}"))
     db.commit()
     # Independent sales totals from the seed order lines. Do not read the inventory tool's response.
-    valid = SalesOrder.status.in_(["paid", "partially_shipped", "shipped", "delivered"])
+    valid = (SalesOrder.status.in_(["paid", "partially_shipped", "shipped", "delivered"])
+             & SalesOrder.review_status.in_(["reviewed", "pending_verify"])
+             & (SalesOrder.fulfillment_channel == "fba"))
     last = db.scalar(select(func.max(SalesOrder.order_date)).where(valid))
     daily = {"end": str(last)}
     for sku in STOCK:
         qty = db.scalar(select(func.sum(SalesOrderItem.ordered_qty)).join(SalesOrder).where(
             valid, SalesOrder.order_date.between(last - timedelta(days=6), last),
+            SalesOrder.store_id == ("store-amz-uk" if "uk" in STOCK[sku] else "store-amz-us"),
+            SalesOrderItem.unit_price > 0, SalesOrderItem.ordered_qty > 0,
             SalesOrderItem.sku_id == sku.lower()))
         daily[sku] = round(float(qty or 0) / 7, 2)
     return daily
@@ -211,6 +215,9 @@ def save(path, data):
 
 @pytest.mark.skipif(not os.getenv("COPILOT_EVAL_DIR"), reason="opt in with COPILOT_EVAL_DIR")
 def test_paired_evaluation(client, tmp_path, monkeypatch):
+    # Logistics fixtures have fixed ETAs, so freeze the decision date for both arms.
+    from app.domains.procurement import service
+    monkeypatch.setattr(service, "decision_day", lambda: END)
     out = Path(os.environ["COPILOT_EVAL_DIR"])
     out.mkdir(parents=True, exist_ok=True)
     assert settings.app_env == "test" and settings.rag_backend == "local"

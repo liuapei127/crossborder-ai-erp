@@ -64,7 +64,7 @@ def run_checks(db, user, report, row, ref, response):
                     raise TimeoutError
                 if decision.tool not in choices or decision.evidence_id != latest:
                     raise ValueError('invalid decision')
-                response.model_used = 'qwen:' + settings.llm_model
+                response.model_used = settings.model_label(settings.llm_model)
                 response.graph_trace.append(GraphStepTrace(node='qwen_plan', summary=f'{latest} → {decision.tool}'))
                 return {'next_tool': decision.tool}
             except Exception as exc:
@@ -103,7 +103,7 @@ def run_checks(db, user, report, row, ref, response):
     graph.add_edge('plan', 'execute')
     graph.add_conditional_edges('execute', route)
     result = graph.compile().invoke(dict(remaining=options, checks={}, next_tool='',
-        failure='' if settings.qwen_enabled else '未配置 Qwen'), {'recursion_limit': 9})
+        failure='' if settings.qwen_enabled else settings.channel_status), {'recursion_limit': 9})
     if result['failure']:
         response.limitations.append('降级：' + result['failure'] + '，仅使用已核验事实与规则')
         response.answer_status = 'partial'
@@ -114,7 +114,7 @@ def run_checks(db, user, report, row, ref, response):
 
 def monitor(reports, response):
     if not settings.qwen_enabled:
-        response.limitations.append('未配置 Qwen，按规则监测')
+        response.limitations.append(settings.channel_status+'，按规则监测')
         return
     actions = {'monitor': '持续观察下一个同长度窗口'}
     if any(e.evidence_id == 'O1' for e in response.evidence):
@@ -125,7 +125,7 @@ def monitor(reports, response):
         if choice.evidence_id != 'S1' or choice.tool not in actions:
             raise ValueError
         response.graph_trace.append(GraphStepTrace(node='qwen_monitor', summary=actions[choice.tool]))
-        response.model_used = 'qwen:' + settings.llm_model
+        response.model_used = settings.model_label(settings.llm_model)
         response.summary += actions[choice.tool] + '。'
     except Exception as exc:
         reason = '超时' if 'timeout' in type(exc).__name__.lower() else '模型或输出不可用'

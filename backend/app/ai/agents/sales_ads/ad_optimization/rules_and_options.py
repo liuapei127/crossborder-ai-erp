@@ -604,6 +604,12 @@ def build_campaign_decisions(
             ]
 
         alternatives = [maint_opt, dec_opt, scale_opt, neg_opt]
+        if zero_sales_with_spend and c["active_days"] < c.get("sales_window_days", 7):
+            rec_action, rec_label, priority, severity = "maintain", "日报缺失，先补报再核对转化", "P1", "medium"
+            stop_conditions = ["补齐本期日事实后重新分析"]
+            alternatives, camp_negs = [], []
+        elif zero_sales_with_spend:
+            rec_label += "（归因已成熟，人工复核）" if c.get("attribution_mature") else "（归因待核，不自动停投）"
         if not c["active_days"]:
             rec_action, rec_label, priority, severity = "maintain", "缺少日事实，待核实", "P1", "info"
             stop_conditions = ["补齐本期日事实后重新分析"]

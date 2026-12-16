@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.ai.registry import tool_registry
-from app.domains.procurement.markets import serves, active_stores
+from app.domains.procurement.markets import serves
 from app.models.entities import Store, Listing, SKU, Warehouse, CoordinationCase
 
 ZONE = ZoneInfo('Asia/Shanghai')
@@ -57,7 +57,15 @@ def quality_proof(db, user, rows):
 MODULE = dict(sales='sales', ads='ads', stock='inventory', eta='logistics', profit='finance', quality='rma', supply='procurement', terms='ads', ledger='finance', orders='sales', progress='dashboard')
 
 
-def read(bind, user, scope, tool, sid, code):
+def apply_risk_basis(issues):
+    """Bind ranked advice to the measured quantity before archiving it or generating actions."""
+    for issue in issues:
+        if issue.get("risk_basis"):
+            issue["reason"] = issue["risk_basis"] + ("；来源过期，先刷新" if issue["stale"] else "")
+            issue["review"] = issue["review_basis"]
+
+
+def read(bind, user, scope, tool, sid, code, *, inventory_rows=None):
     _, days, end, today = scope
     user.require_store_access(sid)
     user.require_module_access(MODULE[tool])
@@ -93,19 +101,37 @@ def read(bind, user, scope, tool, sid, code):
                         drop = prev >= 10 and cur <= prev * .8
                         emit('sales',r['end'],f"销量 {prev} → {cur} 件 · {x['signal']}", '销量下降' if drop else None, prev-cur,unit='件')
         elif tool == 'ads':
-            a = get('ad_metrics',store_id=sid,metrics_only=True,days=days)
-            from decimal import Decimal
-            from app.models.entities import AdCampaign
+            a = get('ad_metrics', store_id=sid, metrics_only=True, days=days, include_coverage=True)
             for x in a['items']:
                 ratio = x['acos_pct']
-                campaign=db.get(AdCampaign,x['campaign_id'])
-                utilization='待核'
-                if campaign and campaign.store_id==sid and campaign.currency==x['currency'] and campaign.daily_budget and sum(i['campaign_id']==x['campaign_id'] for i in a['items'])==1:
-                    utilization=f"{Decimal(str(x['spend']))*100/(Decimal(str(campaign.daily_budget))*days):.2f}%"
-                high = ratio is not None and ratio >= 40
-                emit(f"{x['campaign_id']} · {x['attribution_window']}",a['as_of'],
-                     f"花费 {x['spend']} / 归因销售 {x['attributed_sales']} · ACOS {str(ratio)+'%' if ratio is not None else '不可算'} · 按当前日预算利用率 {utilization}，归因可能延迟",
-                     '广告效率待核' if high else None,ratio,x['currency'],'%',missing=ratio is None)
+                obj = f"{x['campaign_id']} · {x['attribution_window']}"
+                if x['active_days'] < days:
+                    emit(obj, a['as_of'], f"广告日报缺失，已覆盖 {x['active_days']}/{days} 天，转化及预算待核",
+                         currency=x['currency'], missing=True, attribution_status="missing")
+                    continue
+                utilization = x['budget_utilization_pct']
+                text = (f"花费 {x['spend']:.2f} / 归因销售 {x['attributed_sales']:.2f} · 归因订单 {x['orders']} · "
+                        f"ACOS {str(ratio)+'%' if ratio is not None else '不可算'} · "
+                        f"按当前日预算利用率 {str(utilization)+'%' if utilization is not None else '待核'}")
+                risk = '广告效率待核' if ratio is not None and ratio >= 40 else None
+                state = 'mature' if x['attribution_mature'] else 'pending'
+                if x['spend'] > 0 and x['attributed_sales'] == 0:
+                    if x['orders']:
+                        risk = '有订单无归因金额，核对日报'
+                    elif state == 'mature':
+                        risk = '有花费且归因成熟仍零单'
+                    else:
+                        risk = '有花费暂零单，归因待核'
+                    text += f" · {risk}，人工复核预算、否词及归因，不自动停投"
+                elif not x['spend']:
+                    state = 'no_spend'
+                basis = {}
+                if risk and ratio is None:
+                    basis = dict(risk_basis=f"{risk}，ACOS 分母为零，先核日报、归因窗口、预算及否词",
+                                 review_basis="归因窗口结束后复核订单及归因金额")
+                emit(obj, a['as_of'], text, risk, ratio if ratio is not None else x['spend'],
+                     x['currency'], '%' if ratio is not None else x['currency'], missing=False,
+                     acos_pct=ratio, attribution_status=state, orders=x['orders'], spend=x['spend'], **basis)
         elif tool == 'terms':
             if days != 7:
                 raise ValueError('仅有七天词报')
@@ -115,21 +141,33 @@ def read(bind, user, scope, tool, sid, code):
                     continue
                 emit(x['campaign_id'],a['date_range'][-10:],f"零转化搜索词 {len(x['terms'])} 条，花费 {x['spend']}，非已节省金额",currency=x['currency'])
         elif tool in ('stock','eta'):
-            store = db.get(Store,sid)
-            a = get('sku_inventory' if tool=='stock' else 'shipment_eta_risks')
+            if inventory_rows is None:
+                store = db.get(Store,sid)
+                a = get('sku_inventory' if tool=='stock' else 'shipment_eta_risks',
+                        store_id=sid, sales_window_days=days, decision_date=date.fromisoformat(today))
+            else:
+                # Batch reader supplies already authorized rows for exactly one SKU and store.
+                store, warehouses, items = inventory_rows
+                a = {'items': items}
+            if tool == 'stock' and not any(x['stock_pool'] == 'B_FBA' for x in a['items']):
+                emit('stock', None, '未查到授权目的仓余额，现货覆盖待核', missing=True, unit='天')
             for x in a['items']:
-                wh = db.get(Warehouse,x['warehouse_id'])
+                wh = (db.get(Warehouse,x['warehouse_id']) if inventory_rows is None
+                      else warehouses[x['warehouse_id']])
                 if not user.can_access_warehouse(wh.id) or wh.warehouse_type=='local_cn' or not serves(wh,[store]):
-                    continue
-                if sum(serves(wh,[s]) for s in active_stores(db,x['sku_id'])) != 1:
                     continue
                 if tool=='stock':
                     n=x['cover_days']
-                    emit(wh.id,a['as_of'],f"可售 {x['available']} 件，在途 {x['inbound']} 件，按近7天覆盖 {n if n is not None else '未知'} 天",
-                         '低库存' if n is not None and n<7 else None, -n if n is not None else None,unit='天',missing=n is None, warehouse=wh.id)
+                    emit(wh.id,x['sales_through'],f"可售 {x['available']} 件，在途 {x['inbound']} 件，按近{days}天覆盖 {n if n is not None else '未知'} 天"
+                         + f" · 销量截至 {x['sales_through'] or '待核'} · 决策 {today}"
+                         + (" · " + "，".join(x['demand_issues']) if x['demand_issues'] else ""),
+                         '低库存' if n is not None and n<7 else None, -n if n is not None else None,unit='天',missing=n is None, warehouse=wh.id,
+                         risk_basis=f"按近{days}天 FBA 日均销量，覆盖不足一周", review_basis="覆盖至少7天")
                 else:
                     gap=x['potential_stockout_gap_days']
-                    emit(x['shipment_no'],a['as_of'],f"{wh.id} ETA {x['estimated_eta'] or '待核'} · 延误 {x['delay_days']} 天 · 模拟缺口 {gap if gap is not None else '待核'} 天",
+                    emit(x['shipment_no'],x['sales_through'],f"{wh.id} ETA {x['estimated_eta'] or '待核'} · 延误 {x['delay_days']} 天 · 连续覆盖缺口 {gap if gap is not None else '待核'} 天"
+                         f" · 决策 {today} · 近{days}天销量截至 {x['sales_through'] or '待核'} · 假设 {x['sellable_date'] or '待核'} 可售"
+                         + (" · 目的仓余额缺失" if x['available'] is None else ""),
                          '到货前缺口' if x['is_stockout_before_eta'] else None,gap,unit='天',warehouse=wh.id,missing=gap is None)
         elif tool in ('profit','ledger'):
             a=get('profit_breakdown',store_id=sid,days=days,as_of=date.fromisoformat(end) if end else None)
@@ -146,11 +184,21 @@ def read(bind, user, scope, tool, sid, code):
             a=get('return_insights',store_id=sid,days=days)
             rows=[r for r in a['rows'] if a['start']<=r.day<=a['end'] and r.store==sid and r.sku==code]
             if rows:
-                returns={r.number for r in rows if r.source=='return'}
-                orders={r.order for r in rows if r.order}
-                damage={r.order for r in rows if r.order and r.damaged}
-                emit('rma',max(r.day for r in rows),f'反馈 {len(rows)} 条，其中退货单 {len(returns)}，可识别独立订单 {len(orders)}，破损相关 {len(damage)} 单 · {quality_proof(db,user,rows)}',
-                     '破损反馈集中' if len(damage)>=2 else None,len(damage),unit='单')
+                full = a['totals'].get(True)
+                total = full['total'] if full else len(rows)
+                returns = full['return'] if full else sum(r.source == 'return' for r in rows)
+                orders = full['orders'] if full else len({r.order for r in rows if r.order})
+                damage = full['damage_orders'] if full else len({r.order for r in rows if r.order and r.damaged})
+                reviews = full['review'] if full else sum(r.source == 'review' for r in rows)
+                low = full['negative'] if full else sum(r.rating <= 2 for r in rows if r.source == 'review')
+                limit = (f" · 抽样 {len(rows)} 条，未分析 {total-len(rows)} 条，批次仅核样本"
+                         if full else "")
+                emit('rma', max(r.day for r in rows),
+                     f'反馈 {total} 条，其中退货单 {returns}，可识别独立订单 {orders}，破损相关 {damage} 单'
+                     f' · 评价 {reviews} 条，低星 {low or 0} 条{limit} · {quality_proof(db,user,rows)}',
+                     '破损反馈集中' if damage >= 2 else None, damage, unit='单',
+                     total=total, sampled=len(rows), unanalyzed=total-len(rows),
+                     omitted=full['omitted'] if full else {}, missing=total > len(rows))
         elif tool=='supply':
             x=get('replenishment_calculation',store_id=sid,sales_window_days=days)
             blocked=bool(x['blocks']) or bool(x['freshness']['gaps'])

@@ -31,6 +31,7 @@ def check(scope,t,sku,report,changes):
         raise HTTPException(409,'证据已变，请重新调查')
     if any(t['before'][k]==v for k,v in changes.items()):
         raise HTTPException(422,'仅选择发生变化的字段')
+    return data
 
 
 def persist(scope,row,payload):
@@ -47,7 +48,13 @@ def save(scope,lid,body):
                                             AIAnalysis.scenario=='listing_optimization'))
     if not trace:
         raise HTTPException(403,'需要本人分析记录')
+    from app.ai.chat_history import require_review_scope
+    require_review_scope(trace, user)
     report=json.loads(trace.response_json).get('listing_analysis')
+    if report and 'target_digest' in report:
+        if report['target_digest'] != digest(t):
+            raise HTTPException(409,'原文或主档已变，请重新分析')
+        report['target'] = t
     if not report or report['target']['listing_id']!=lid:
         raise HTTPException(409,'请选择匹配的分析')
     key='listing:'+digest([lid,user.user_id,body.model_dump()])
@@ -55,14 +62,13 @@ def save(scope,lid,body):
     old=db.scalar(query.with_for_update())
     if old:
         return dict(demo=True,id=old.id,status=old.status)
-    check(scope,t,sku,report,body.changes)
+    snapshot=check(scope,t,sku,report,body.changes)
     if 'field_refs' not in report:
         raise HTTPException(409,'旧分析缺少逐字段依据，请重新诊断')
     refs={k:report['field_refs'][k] for k in body.changes}
     payload={**body.model_dump(),'target':t,'tools':report['tools'],'signals':report['signals'],
              'refs':sorted({x for ids in refs.values() for x in ids}),'field_refs':refs,
              'reasons':report['reasons'],'risks':report['risks'],'original_suggestions':report['changes']}
-    snapshot={e['evidence_id']:e['value'] for e in json.loads(trace.response_json)['evidence']}
     row=Draft(id='lr-'+uuid4().hex,action_type=ACTION,title='Listing '+t['sku_code'],graph_thread_id=lid,
               request_key=key,created_by=user.user_id,expires_at=utcnow()+timedelta(days=7),status='pending_approval',
               payload_json=json.dumps(payload,ensure_ascii=False),evidence_json=json.dumps(snapshot,ensure_ascii=False))

@@ -308,8 +308,16 @@ def test_dayparting_timezone_and_draft():
         assert not db.get(AdCampaign, "cmp-a100").dayparting_policy_id
 
 
-def test_rules_hit_protection_and_draft_audit():
+def test_rules_hit_protection_and_draft_audit(monkeypatch):
+    from app.domains.procurement import service
     path = "ads/rules/dry-run"
+    # The 15 Dec ETA has not been received on the 16th. It cannot justify scaling.
+    monkeypatch.setattr(service, "decision_day", lambda: date(2026, 12, 16))
+    late = post(path, ADS, {})
+    assert not any(h["rule_code"] == "RULE-SCALE-UP" and h["sku_code"] == "SKU-A300"
+                   for h in late["hits"])
+    # Exercise the original positive control while inbound can still arrive in time.
+    monkeypatch.setattr(service, "decision_day", lambda: date(2026, 12, 11))
     result = post(path, ADS, {})
     assert not result["drafts"] and not api("ads/billing", ADS)["drafts"]
     hits = result["hits"]

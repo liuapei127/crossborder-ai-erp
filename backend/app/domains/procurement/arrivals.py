@@ -93,7 +93,7 @@ def list_arrivals(db, user, *, locked_sku=None):
                 needs.setdefault(target, 0)
             else:
                 # 15 days in transit plus 30 days of target coverage. Production lead time is irrelevant.
-                need = ceil(45 * plan["daily_sales"]) + plan["safety_stock"] - plan["total_supply"] - inbound
+                need = ceil(45 * plan["sales_window_qty"] / plan["actual_sample_days"]) + plan["safety_stock"] - plan["total_supply"] - inbound
                 needs.setdefault(target, max(0, need))
         qty = min(line.passed_qty, remaining[key], needs[target])
         row.update(qty=qty, available=remaining[key], need=needs[target], source_id=source.id)

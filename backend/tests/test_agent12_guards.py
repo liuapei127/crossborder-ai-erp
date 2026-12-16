@@ -176,7 +176,7 @@ def test_recovery_after_reconfirmation_quantity_change_and_close():
     assert (alert["original_id"], alert["replacement_id"], alert["qty"], alert["amount"]) == (ORDER, po_id, 100, 920)
     change = post(PO + "/" + po_id + "/changes", dict(reason="协商减量", po_item_id=line, new_ordered_qty=250))
     post("/api/procurement/order-change-requests/" + change["request_id"], dict(approved=True, note="同意减量"), user=ADMIN)
-    assert risks()[0]["qty"] == 47
+    assert risks()[0]["qty"] == 48  # 350 - 302, using the unrounded 37/7 rate
     post(PO + "/" + po_id + "/close-remaining", dict(reason="取消剩余订单"))
     assert not risks()
 

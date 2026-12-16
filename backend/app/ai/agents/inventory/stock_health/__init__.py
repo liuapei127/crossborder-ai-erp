@@ -37,7 +37,7 @@ def report(db, user, params, alerts):
         summary=f"【演示数据】{scope} · {data['window']} 天 · {len(rows)} 条分仓记录。{note}",
         stock_health=data, data_as_of=data['date'], model_used=model, graph_trace=trace,
         confidence=0.5 if limited else 0.9, findings=findings, evidence=evidence, recommendations=recommendations,
-        limitations=['现货覆盖=可售÷分仓日均，风险日按整天计算，不含到货。目标为14至30天需求向上取整加安全量。',
+        limitations=(['未找到匹配的授权库存余额，覆盖与缺件待核。'] if not rows else []) + ['现货覆盖=可售÷分仓日均，风险日按整天计算，不含到货。目标为14至30天需求向上取整加安全量。',
                      '风险筛选沿用台账标签。国内中转不计入海外现货；锁定已扣，不重复扣待发。',
                      '按当前余额试算，不回推历史。国内15天、海外7天仅为演示假设，须人工核运力和接收资格。',
                      '模型只复核排行前12条；试算不执行。'])

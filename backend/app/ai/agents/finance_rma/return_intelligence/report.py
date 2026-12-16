@@ -5,6 +5,7 @@ from pydantic import BaseModel
 
 from app.ai.schemas import AIScenarioResponse, EvidenceItem, FindingItem, RecommendationItem
 from .model import TRACE, REFUNDS
+from .volume import LIMIT
 from .semantics import classify, THEMES
 from .trace import allowed
 
@@ -69,12 +70,31 @@ def report(user, scope, base, state, model):
             limits.append(title + "权限受限，请由授权岗位核实。")
         elif tool not in state["results"] and now:
             limits.append(title + ("查询未执行。" if tool in state["eligible"] else "缺少可核验关联。"))
+    totals = base.get("totals", {})
+    if totals:
+        warnings.append("两期超过 36 条。按来源与期间轮流抽取各组最新反馈，主题、批次和退款只核查样本，不能外推。")
     evidence, findings, recs = [], [], []
     for key, group, left in (("本期", now, start), ("上期", before, start-timedelta(days=scope.days))):
         window = f"{left} ~ {left+timedelta(days=scope.days-1)}"
         counts = metrics(group, scope.source, user.role == "admin" or bool(user.allowed_warehouse_ids))
+        full = totals.get(group is now)
+        value = counts.model_dump()
+        if full:
+            for name, src in [("reviews", "review"), ("tickets", "ticket"), ("returns", "return")]:
+                if value[name] is not None:
+                    value[name] = full[src]
+            for name in ("requested", "damaged", "negative", "orders", "unlinked", "reasons"):
+                value[name] = full[name]
+            if full["return"]:
+                value["pending"] = full["return"] - full["inspected"]
+            value.update(total=full["total"], sampled=full["sampled"], unanalyzed=full["unanalyzed"],
+                         omitted=full["omitted"])
+            limits.append(f"{key}全量 {full['total']} 条，抽样 {full['sampled']} 条，未分析 {full['unanalyzed']} 条。"
+                          + "、".join(f"{src} {n}" for src, n in full["omitted"].items()))
+        elif group and (len(group) == LIMIT or totals):
+            value.update(total=len(group), sampled=len(group), unanalyzed=0, omitted={})
         evidence.append(EvidenceItem(evidence_id="P1" if group is now else "P2", metric=key,
-            source_id="get_return_insights", source_type="domain_tool", value=counts.model_dump(), time_range=window))
+            source_id="get_return_insights", source_type="domain_tool", value=value, time_range=window))
     labels = {}
     source_names = {"return": "退货", "review": "评价", "ticket": "工单"}
     for r in rows:
@@ -123,7 +143,7 @@ def report(user, scope, base, state, model):
                   f"同单同品跨来源 {shared} 组。{trend}。{review_note}。" if group else
                   f"仅上期有记录，{len(prev)} 条，确认 {p} 单。本期缺少匹配证据，不能断定问题已消失。")
         findings.append(FindingItem(title=title, severity=severity if group else "info", sku_code=scope.sku_code,
-                                    detail=detail, evidence_ids=ids))
+                                    detail=("抽样范围：" if totals else "") + detail, evidence_ids=ids))
         if group:
             recs.append(RecommendationItem(action=action, priority="P0" if severity == "high" else "P1",
                         rationale=f"{title} · 核对 " + "、".join(r.eid for r in group[:3]),
@@ -135,6 +155,11 @@ def report(user, scope, base, state, model):
     summary = (f"【演示数据】本期 {len(now)} 条反馈，确认 {independent(now)} 笔独立订单，"
                f"{sum(not r.order for r in now)} 条未关联。优先核查{findings[0].title}。"
                if now else "【演示数据】本期无可用反馈。")
+    if True in totals:
+        full = totals[True]
+        summary = (f"【演示数据】本期 {full['total']} 条反馈，确认 {full['orders']} 笔独立订单，"
+                   f"{full['unlinked']} 条未关联。评价 {full['review']} 条，低星 {full['negative'] or 0} 条。"
+                   f"抽样 {full['sampled']} 条，未分析 {full['unanalyzed']} 条。")
     quality = min(0.9 if state["labels"] and not warnings else 0.55,
                   0.45 if stale or independent(now) < 3 else 0.9)
     result = AIScenarioResponse(scenario="return_insights", agent_id="Agent 09", owner="finance_rma",
@@ -143,5 +168,18 @@ def report(user, scope, base, state, model):
         limitations=warnings + limits, graph_trace=state["trace"], model_used=model,
         answer_status="partial" if warnings else "answered", missing_items=warnings)
     if len(result.model_dump_json().encode()) > 63000:
-        raise ValueError("证据超出审计容量，请缩小查询范围")
+        # MySQL TEXT limits the archived response. Drop whole optional trace
+        # records, never cut a chain in half or leave dangling topic references.
+        extra = [item for item in result.evidence if item.metric in ("批次追溯", "已退款")]
+        warning = f"审计容量受限，另有 {len(extra)} 条批次或退款明细需按来源缩小范围复核。"
+        result.evidence = [item for item in result.evidence if item.metric not in ("批次追溯", "已退款")]
+        result.answer_status = "partial"
+        result.confidence = min(result.confidence, 0.45)
+        if len(result.model_dump_json().encode()) > 62000:
+            warning = "证据超出审计容量，仅保留两期全量指标。请按来源查看分类、批次与退款明细。"
+            result.evidence = result.evidence[:2]
+            result.findings = []
+            result.recommendations = []
+        result.limitations.append(warning)
+        result.missing_items.append(warning)
     return result

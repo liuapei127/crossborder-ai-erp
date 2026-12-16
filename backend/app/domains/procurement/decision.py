@@ -14,7 +14,7 @@ from app.models.entities import (
 from .guards import PlanConflict, check_manual_commitments, lock_skus, pending_ai
 from .service import compute_replenishment_plan, require_purchasable_sku, require_recommendation_access
 
-VERSION = "coverage-v2"
+VERSION = "coverage-v3-fba"
 DEFAULTS = {"sales_window_days": 7, "target_cover_days": 30, "transit_days": 15}
 
 
@@ -80,11 +80,13 @@ def prepare(db, user, inputs, scope):
     plan = compute_replenishment_plan(db, user=scoped, **inputs)
     supplier = db.get(Supplier, plan["supplier_id"]) if plan["supplier_id"] else None
     blocks = []
+    if not plan["demand_scope"]["resolved"]:
+        blocks.extend(plan["data_limitations"][:1])
     if not supplier or supplier.status != "active":
         blocks.append("默认供应商缺失或已停用")
     if not plan["actual_sample_days"] or not plan["sales_window_qty"]:
         blocks.append("缺少有效销量，请人工评估备货")
-    if not plan["warehouse_breakdown"]:
+    if not plan["warehouse_breakdown"] and not any("库存记录" in note for note in blocks):
         blocks.append("缺少库存记录")
     if plan["unit_cost"] <= 0 or not plan["currency"]:
         blocks.append("缺少有效成本或币种")
@@ -93,13 +95,13 @@ def prepare(db, user, inputs, scope):
             blocks.append(note)
     if plan["packing"]["capacity"] and plan["recommended_qty"] > plan["packing"]["capacity"]:
         blocks.append("超出单批产能，请选择其他方案或人工分批")
-    if not plan["recommended_qty"]:
+    if plan["demand_scope"]["resolved"] and not plan["recommended_qty"]:
         blocks.append("当前无需新增采购")
     plan["blocks"] = blocks
     plan["scope"] = scope
     plan["inputs"] = inputs
     plan["formula_version"] = VERSION
-    keys = ("formula_version", "scope", "inputs", "data_as_of", "decision_date", "sku_id", "sales_window_qty",
+    keys = ("formula_version", "demand_scope", "sales_windows", "scope", "inputs", "data_as_of", "decision_date", "sku_id", "sales_window_qty",
             "actual_sample_days", "pending_review_qty", "warehouse_breakdown", "supply_events",
             "supplier_id", "lead_time_days", "unit_cost", "currency", "safety_stock", "moq",
             "recommended_qty", "packing", "receiving_ids", "selling_store_ids", "freshness", "blocks")

@@ -30,7 +30,38 @@ class Settings(BaseSettings):
     database_target: Literal["configured", "demo"] = "configured"
 
     # Qwen (Alibaba Cloud DashScope OpenAI-compatible API)
-    dashscope_api_key: str = ""
+    dashscope_api_key: str = Field(default="", repr=False)  # legacy only
+    identity_secret: str = Field(default="", repr=False)
+    backend_model_key: str = Field(default="", repr=False)
+    model_channel: Literal["off", "mock", "bailian"] = "off"
+    model_prices: list[dict] = Field(default_factory=list)
+    model_budget_calls: int = Field(default=24, ge=0)
+    usage_path: str = ""
+    cross_domain: list[str] = Field(default_factory=list)
+
+    @property
+    def local_demo(self) -> bool:
+        if not self.demo_mode:
+            return False
+        if self.app_env == "test":
+            return self.database_url.startswith("sqlite:") or self.database_url.split("?")[0].endswith("/crossborder_erp_test")
+        return self.app_env == "demo" and (self.database_target == "demo" or self.database_url.startswith("sqlite:"))
+
+    @property
+    def channel_status(self) -> str:
+        import re
+        if "plan" in self.llm_base_url.lower() or "coding" in self.llm_base_url.lower():
+            return "套餐通道受限"
+        if self.model_channel == "mock" and self.local_demo and re.fullmatch(
+            r"http://127\.0\.0\.1:[1-9]\d{0,4}/v1", self.llm_base_url
+        ):
+            return "mock"
+        if (self.model_channel == "bailian" and self.app_env == "production" and not self.demo_mode
+                and self.database_target == "configured" and self.backend_model_key.strip()
+                and self.backend_model_key.strip() != self.dashscope_api_key.strip()
+                and self.llm_base_url == "https://dashscope.aliyuncs.com/compatible-mode/v1"):
+            return "bailian"
+        return "未启用合规应用通道"
     llm_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     llm_model: str = "qwen-plus"
     llm_fast_model: str = "qwen-turbo"
@@ -86,9 +117,16 @@ class Settings(BaseSettings):
     langfuse_secret_key: str = ""
     langfuse_host: str = "https://cloud.langfuse.com"
 
+    def model_label(self, name: str) -> str:
+        """Keep the transport visible to all agents, including structured-output graphs."""
+        return ("mock:" if self.model_channel == "mock" else "qwen:") + name
+
     @property
     def qwen_enabled(self) -> bool:
-        return bool(self.dashscope_api_key and self.dashscope_api_key.strip())
+        # Existing test doubles select the planner without creating an HTTP client.
+        if self.app_env == 'test' and self.model_channel == 'off' and self.local_demo:
+            return bool(self.dashscope_api_key.strip())
+        return self.channel_status in {"mock", "bailian"}
 
 
 settings = Settings()

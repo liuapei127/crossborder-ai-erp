@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.security import UserContext
 from app.domains.sales_ads import service as svc
+from app.domains.procurement import service as procurement
 from app.models.entities import AdCampaign, AdDailyFact, SettlementBatch, SKU, Store
 
 DEMO_TODAY = date(2026, 12, 11)
@@ -114,6 +115,7 @@ def collect_ad_baseline(
     }
 
     ref_today = DEMO_TODAY if settings.demo_mode else date.today()
+    decision = procurement.decision_day()
     sources: set[str] = set()
     freshness_notes: list[str] = []
 
@@ -307,6 +309,10 @@ def collect_ad_baseline(
                 "date_range": date_range if active_days > 0 else None,
                 "prev_date_range": prev_date_range if prev_active_days > 0 else None,
                 "active_days": active_days,
+                "sales_window_days": days,
+                "decision_date": str(decision),
+                "attribution_mature": (decision - end_date).days >= WINDOW_MATURITY_DAYS[win]
+                                      if active_days and win in WINDOW_MATURITY_DAYS else None,
                 "prev_active_days": prev_active_days,
                 "daily_budget": float(budget_dec),
                 "period_budget_cap": float(period_cap),
@@ -321,7 +327,7 @@ def collect_ad_baseline(
                 "prev_orders": prev_t.orders,
                 "prev_acos_pct": prev_m["acos_pct"],
                 "prev_roas": prev_m["roas"],
-                "attribution_note": _window_maturity_note(win, end_date if active_days > 0 else None, ref_today),
+                "attribution_note": _window_maturity_note(win, end_date if active_days > 0 else None, decision),
                 "zero_denominator_notes": _zero_denom_notes(totals, label=f"活动 {c.campaign_name}"),
                 "is_anomalous": (m["acos_pct"] is not None and m["acos_pct"] >= 40)
                 or (totals.spend > 0 and totals.attributed_sales == 0),

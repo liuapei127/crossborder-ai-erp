@@ -1,6 +1,8 @@
 """库存和履约智能体。只使用授权仓库的只读视图，保留晨报与 Copilot 的工具字段。"""
 from __future__ import annotations
 
+from datetime import date
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -9,7 +11,8 @@ from app.ai.registry import agent_registry, tool_registry
 from app.ai.schemas import AIScenarioResponse, EvidenceItem, FindingItem, GraphStepTrace, RecommendationItem
 from app.core.security import UserContext
 from app.domains.inventory import operations as ops
-from app.models.entities import SKU, InventoryBalance
+from app.domains.procurement.markets import serves
+from app.models.entities import SKU, InventoryBalance, ReturnOrder, Store, Warehouse
 
 
 @tool_registry.register(
@@ -18,15 +21,30 @@ from app.models.entities import SKU, InventoryBalance
 )
 def get_sku_inventory(
     db: Session, user: UserContext, sku_code: str | None = None, warehouse_id: str | None = None,
+    *, store_id=None, sales_window_days=7, decision_date=None,
 ) -> dict:
     if user.role != "admin" and not user.allowed_warehouse_ids:
         raise PermissionError("当前账号没有授权仓库")
-    as_of, rows = ops.balances(db, user, sku_code, warehouse_id)
+    if store_id:
+        user.require_store_access(store_id)
+    if sales_window_days not in (7, 14, 30):
+        raise ValueError("销量窗口仅支持 7、14、30 天")
+    as_of, rows = ops.balances(db, user, sku_code, warehouse_id, today=decision_date,
+                               store_id=store_id, window=sales_window_days)
     returns = ops.pending_returns(db, user, sku_code, warehouse_id)
     if sku_code and not warehouse_id and not rows and not returns:
         exists = db.scalar(select(InventoryBalance.id).join(SKU).where(SKU.sku_code == sku_code).limit(1))
         if exists:
             raise PermissionError("该 SKU 的库存不在授权仓库范围")
+    if store_id:
+        store = db.get(Store, store_id)
+        if not store:
+            raise ValueError("店铺不存在")
+        rows = [r for r in rows if serves(db.get(Warehouse, r["warehouse_id"]), [store])]
+        returns = [r for r in returns if db.get(ReturnOrder, r["id"]).store_id == store_id]
+        dates = [row["sales_through"] for row in rows if row["sales_through"]]
+        if dates:
+            as_of = date.fromisoformat(min(dates))
     for row in rows:
         cover = row["cover_days"]
         if cover is not None and cover < 7:
@@ -37,7 +55,9 @@ def get_sku_inventory(
             risk = "slow_moving_aging"
         else:
             risk = "normal" if cover is not None else "no_sales"
-        row.update(risk_tag=risk, daily_sales_7d=row["recent_daily_sales"])
+        known_rate = cover is not None or row["demand_qty"] == 0
+        row.update(risk_tag=risk, daily_sales_7d=row["recent_daily_sales"]
+                   if sales_window_days == 7 and known_rate else None)
     return {
         "as_of": as_of.isoformat(), "available_formula": ops.FORMULA, "items": rows,
         "pending_returns": returns,
@@ -51,14 +71,21 @@ def get_sku_inventory(
 )
 def get_shipment_eta_risks(
     db: Session, user: UserContext, sku_code: str | None = None, warehouse_id: str | None = None,
+    *, store_id=None, sales_window_days=7, decision_date=None,
 ) -> dict:
-    inv = get_sku_inventory(db, user, sku_code, warehouse_id)
-    rows = ops.eta_chart(ops.shipments(db, user, sku_code, warehouse_id), inv["items"])
+    from app.domains.procurement.service import decision_day
+    today = decision_date or decision_day()
+    inv = get_sku_inventory(db, user, sku_code, warehouse_id, store_id=store_id,
+                            sales_window_days=sales_window_days, decision_date=decision_date)
+    rows = ops.eta_chart(ops.shipments(db, user, sku_code, warehouse_id), inv["items"], today)
+    if store_id:
+        store = db.get(Store, store_id)
+        rows = [r for r in rows if serves(db.get(Warehouse, r["warehouse_id"]), [store])]
     for row in rows:
         gap = row["stockout_gap_days"]
         row.update(current_cover_days=row["cover_days"], potential_stockout_gap_days=gap,
                    is_stockout_before_eta=gap is not None and gap > 0)
-    return {"as_of": ops.DEMO_DATE.isoformat(), "items": rows, "holds": inv["holds"],
+    return {"as_of": today.isoformat(), "items": rows, "holds": inv["holds"],
             "pending_returns": inv["pending_returns"]}
 
 

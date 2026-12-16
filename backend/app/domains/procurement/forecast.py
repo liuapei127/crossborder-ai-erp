@@ -20,7 +20,7 @@ def observations(db, plan, end):
     rows = db.execute(select(orders.c.store_id, orders.c.order_date, orders.c.fulfillment_channel,
                              SalesOrderItem.sku_id, orders.c.review_status, func.sum(SalesOrderItem.ordered_qty))
         .join(SalesOrderItem, SalesOrderItem.order_id == orders.c.id)
-        .where(orders.c.store_id.in_(plan["scope"]["stores"]), orders.c.order_date.between(start, end),
+        .where(orders.c.store_id.in_(plan.get("selling_store_ids") or plan["scope"]["stores"]), orders.c.order_date.between(start, end),
                SalesOrderItem.unit_price > 0, SalesOrderItem.ordered_qty > 0)
         .group_by(orders.c.store_id, orders.c.order_date, orders.c.fulfillment_channel,
                   SalesOrderItem.sku_id, orders.c.review_status))

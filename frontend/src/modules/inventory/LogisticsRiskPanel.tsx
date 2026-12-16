@@ -118,7 +118,7 @@ export interface LogisticsTimelineEntry {
   warehouse_id: string;
   warehouse_code: string;
   warehouse_name: string;
-  initial_available: number;
+  initial_available: number | null;
   balance_inbound: number | null;
   shipments_remaining_total: number;
   shipment_count: number;
@@ -713,7 +713,7 @@ export function LogisticsRiskPanel({
               <div className="rounded-lg border border-slate-200 p-2.5">
                 <div className="text-[11px] text-slate-500">初始可售 / 活跃剩余在途</div>
                 <div className="mt-1 font-bold tabular-nums text-slate-900">
-                  {activeTimeline.initial_available} 件 / {activeTimeline.shipments_remaining_total} 件（{activeTimeline.shipment_count} 票）
+                  {activeTimeline.initial_available === null ? "余额待核" : `${activeTimeline.initial_available} 件`} / {activeTimeline.shipments_remaining_total} 件（{activeTimeline.shipment_count} 票）
                 </div>
                 <div className="mt-0.5 text-[11px] text-slate-500">
                   {activeTimeline.inbound_reconciliation.status === "matched"

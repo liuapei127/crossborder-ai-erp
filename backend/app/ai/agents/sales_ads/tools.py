@@ -38,7 +38,7 @@ def get_sku_sales_metrics(db: Session, user: UserContext, sku_code: str | None =
     description="按店铺/SKU/币种/归因窗口先聚合 spend 与 attributed_sales，再计算 ACOS 与 ROAS（含近7天对比前7天）",
 )
 def get_ad_metrics(db: Session, user: UserContext, sku_code: str | None = None, store_id: str | None = None,
-                   *, metrics_only: bool = False, days: int = 7, aggregate: bool = False,
+                   *, metrics_only: bool = False, include_coverage: bool = False, days: int = 7, aggregate: bool = False,
                    currency: str | None = None, attribution_window: str | None = None,
                    campaign_id: str | None = None, ad_type: str = "ALL") -> dict:
     if metrics_only:
@@ -47,6 +47,12 @@ def get_ad_metrics(db: Session, user: UserContext, sku_code: str | None = None, 
             raise PermissionError("当前岗位无金额查看权")
         if not sku_code or not store_id or not 1 <= days <= 30:
             raise ValueError("请指定一个店铺、SKU 和 1–30 天的统计周期")
+        if include_coverage:
+            from .ad_optimization.metrics import collect_ad_baseline
+            base = collect_ad_baseline(db, user, store_id=store_id, sku_code=sku_code, days=days,
+                                       currency=currency, attribution_window=attribution_window,
+                                       campaign_id=campaign_id, ad_type=ad_type)
+            return dict(as_of=base["as_of"], items=base["campaigns"])
         facts = svc.AdFacts(db, user, store_id, ad_type=ad_type, days=days, sku_code=sku_code,
                             scoped_end=True, campaign_id=campaign_id,
                             currency=currency, attribution_window=attribution_window)

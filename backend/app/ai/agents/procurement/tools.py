@@ -124,8 +124,10 @@ def list_supply_events(db, user, *, plan):
     summary = (f"货件在途抵扣 {plan['effective_inbound']} 件，已锁待发抵扣 {plan['locked_transfer_qty']} 件，采购单未收抵扣 {plan['open_po_qty']} 件。"
                f"需求 {plan['demand_during_cycle']} 件，含现货的有效供给 {plan['total_supply']} 件，"
                f"净缺口 {plan['net_shortage']} 件。")
-    if plan["stockout_gap_days"]:
-        summary += f"首批海外在途到达前预计断货约 {plan['stockout_gap_days']} 天。"
+    if not plan["demand_scope"]["resolved"]:
+        summary = "供需待核，暂不推算缺件与损失。"
+    elif plan["stockout_gap_days"]:
+        summary += f"首批海外在途到达前连续覆盖缺口约 {plan['continuous_gap_days']} 天，按天向上取整为 {plan['stockout_gap_days']} 天。"
     return {"summary": summary, "events": rows}
 
 

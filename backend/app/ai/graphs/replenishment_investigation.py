@@ -130,7 +130,7 @@ def _plan(state: State, runtime: Runtime[Context]):
     else:
         try:
             calls = _parse_calls(response, ctx)
-            model = f"qwen:{settings.llm_fast_model}"
+            model = settings.model_label(settings.llm_fast_model)
         except (KeyError, ValueError, TypeError, AttributeError):
             stop = "invalid"
     if stop:

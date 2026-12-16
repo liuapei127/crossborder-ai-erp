@@ -125,7 +125,7 @@ def render(report, scope, question, state, user):
     trace.extend(state["trace"])
     trace.append(dict(node="verify_evidence", summary=f"核对 {len(evidence)} 条证据，{len(recs)} 项建议"))
     mode = "model" if reason == "complete" else "partial" if state["accepted"] else "rules"
-    model = f"qwen:{settings.llm_model}" if state["accepted"] else "deterministic-fallback"
+    model = settings.model_label(settings.llm_model) if state["accepted"] else "deterministic-fallback"
     as_of = sorted({g["as_of"] for g in groups})
     return AIScenarioResponse(
         scenario="profit_attribution", agent_id="Agent 08", owner="finance_rma", summary="\n\n".join(lines),

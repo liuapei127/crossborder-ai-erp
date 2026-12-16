@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager, suppress
 
-from fastapi import FastAPI, Response
+from fastapi import Depends, FastAPI, Response
+from app.core.security import get_current_user
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.ai.gateway import router as ai_router
@@ -74,21 +75,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(system_router)
-app.include_router(goals_router)
-app.include_router(coordination_router)
-app.include_router(catalog_router)
-app.include_router(sales_ads_router)
-app.include_router(inventory_router)
-app.include_router(finance_router)
-app.include_router(procurement_router)
-app.include_router(ai_router)
-app.include_router(archive.router)
-app.include_router(knowledge_router)
+for router in (system_router, goals_router, coordination_router, catalog_router, sales_ads_router,
+               inventory_router, finance_router, procurement_router, ai_router, archive.router, knowledge_router):
+    app.include_router(router, dependencies=[] if settings.local_demo else [Depends(get_current_user)])
 
 
 @app.get("/api/health", tags=["系统基础"])
 def health():
+    if not settings.local_demo:
+        return {"status": "ok", "demo": False, "demo_reset_allowed": False, "qwen_enabled": settings.qwen_enabled,
+                "model_status": settings.channel_status}
     with SessionLocal() as db:
         can_reset = demo_reset_allowed(db)
     return {
@@ -96,7 +92,8 @@ def health():
         "database_backend": engine.dialect.name,
         "database_target": settings.database_target,
         "demo_reset_allowed": can_reset,
-        "demo": settings.demo_mode,
+        "demo": settings.local_demo,
+        "model_status": settings.channel_status,
         "app_env": settings.app_env,
         "qwen_enabled": settings.qwen_enabled,
         "llm_model": settings.llm_model if settings.qwen_enabled else "deterministic-fallback",
@@ -111,6 +108,8 @@ def health():
 
 @app.get("/api/health/rag", tags=["系统基础"])
 def rag_health(response: Response, require_ready: bool = False):
+    if not settings.local_demo:
+        return {"ready": bool(hybrid_rag.health().get("ready"))}
     """RAG 进程级指标。就绪检查可单独返回 503，不影响 ERP 存活检查。"""
     snapshot = hybrid_rag.health()
     response.headers["Cache-Control"] = "no-store"

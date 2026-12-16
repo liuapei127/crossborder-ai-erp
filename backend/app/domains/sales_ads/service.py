@@ -213,28 +213,30 @@ class AdReport(AdFacts):
         super().__init__(db, user, store_id, ad_type, days, sku_code)
         self.units = defaultdict(int)
         self.sales = defaultdict(Decimal)
-        self.sold = defaultdict(int)
+        from app.domains.procurement.service import decision_day
+        from app.domains.inventory.demand import ad_destination
+        self.decision = decision_day()
+        self.destinations = {(c.store_id, c.sku_id): ad_destination(db, user, c.store_id, c.sku_id, self.decision)
+                             for c, _, _ in self.campaigns.values()}
         sales_start = min(self.start, self.end - timedelta(days=6))
         for sid, currency, day, sku, qty, amount in weekly_sales(db, self.store_ids, sales_start, self.end):
             self.units[sid, currency, day] += qty
             self.sales[sid, currency, day] += amount
-            if day > self.end - WEEK:
-                self.sold[sid, currency, sku] += qty
         self.stock = {(b.warehouse_id, b.sku_id): b for b in db.scalars(select(InventoryBalance).where(
             InventoryBalance.sku_id.in_([c.sku_id for c, _, _ in self.campaigns.values()])))
             if user.can_access_warehouse(b.warehouse_id)}
 
     def inventory(self, c, market):
-        wh = f"wh-fba-{market.lower()}"
+        wh, fact = self.destinations[c.store_id, c.sku_id]
         balance = self.stock.get((wh, c.sku_id))
-        qty = self.sold[c.store_id, c.currency, c.sku_id]
+        qty = fact["qty"] if fact.get("observed") == 7 and fact["rate"] is not None else 0
         available = balance.available if balance else None
         cover = ratio(available * 7, qty) if balance else None
         # 只有预计能在现货售罄前入库的在途可计入放量预估，不改变现货或低库存判定。
         timely = 0
-        if cover and balance.inbound_eta and 0 <= (balance.inbound_eta - self.end).days < cover:
+        if cover and balance.inbound_eta and 0 < (balance.inbound_eta - self.decision).days < available * 7 / qty:
             timely = balance.inbound
-        return dict(warehouse_id=wh, fba_stock_b=available, avg_daily_sales=ratio(qty, 7),
+        return dict(warehouse_id=wh, fba_stock_b=available, avg_daily_sales=ratio(qty, 7) if fact.get("observed") == 7 and fact["rate"] is not None else None,
                     fba_cover_days=cover, low_stock_risk=cover is not None and cover < 7,
                     timely_inbound=timely, projected_cover_days=ratio((available + timely) * 7, qty) if balance else None)
 

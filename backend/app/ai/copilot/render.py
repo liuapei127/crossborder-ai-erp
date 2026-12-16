@@ -25,6 +25,8 @@ def joint_answer(plan: InventoryPlan | MetricPlan, outputs: dict, rag: dict, use
     facts = []
     evidence, missing, notes = [], [], []
     rows = inv.get("items", [])
+    if rows and all(r.get("stock_pool") == "A_LOCAL" for r in rows):
+        title = f"【演示数据】{plan.sku_code} · 国内中转库存（查询基准日 {as_of}）"
     if not rows:
         missing.append("当前授权范围的库存记录" if inv else "实时库存（查询暂不可用）")
     for row in rows:
@@ -39,6 +41,9 @@ def joint_answer(plan: InventoryPlan | MetricPlan, outputs: dict, rag: dict, use
             missing.append(f"{wh} 的完整库存指标")
         detail = (f"可用 {_amount(available, '件')}，近 7 天日均销量 {_amount(daily, '件')}，"
                   f"现货覆盖 {cover_text}，在途 {_amount(inbound, '件')}")
+        if row.get("stock_pool") == "A_LOCAL":
+            detail = (f"国内中转，可用 {_amount(available, '件')}，在途 {_amount(inbound, '件')}，"
+                      "不分摊 FBA 销量，不计算销售覆盖天数")
         if inbound:
             detail += f"（预计到仓 {row.get('inbound_eta') or '未知'}）"
         eid = f"E{len(evidence) + 1}"
@@ -85,7 +90,7 @@ def joint_answer(plan: InventoryPlan | MetricPlan, outputs: dict, rag: dict, use
         checks.append(EvidenceCheck(need=need, status="supported" if ids and not incomplete else "missing",
                                     evidence_ids=ids))
     if rows:
-        notes.append("各仓按授权店铺的 SKU 日均销量估算。国内中转库存和在途不计入 FBA 现货。")
+        notes.append("海外仓按对应站点的有效 FBA 需求估算。国内中转库存和在途不计入 FBA 现货。")
     notes.append("仅提供查询和复核建议，未创建采购单。")
     return _finish(plan, rag, title, facts, evidence, checks, missing, notes, as_of, "inventory")
 

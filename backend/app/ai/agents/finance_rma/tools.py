@@ -51,9 +51,10 @@ def get_return_insights(db: Session, user: UserContext, sku_code: str | None = N
                         store_id: str | None = None, **filters) -> dict:
     # A store filter alone must preserve the aggregate contract used by Copilot and the brief.
     scope = feedback.parse(dict(sku_code=sku_code, store_id=store_id, **filters))
-    rows, start, end = feedback.collect(db, user, scope, legacy=not filters)
+    totals = {}
+    rows, start, end = feedback.collect(db, user, scope, legacy=not filters, totals=totals)
     if filters:
-        return dict(rows=rows, start=start, end=end, **feedback.legacy_result([r for r in rows if r.day >= start]))
+        return dict(rows=rows, start=start, end=end, totals=totals, **feedback.legacy_result([r for r in rows if r.day >= start]))
     return feedback.legacy_result(rows)
 
 

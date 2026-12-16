@@ -277,8 +277,8 @@ def test_transit_days_extends_demand_and_separates_overseas_sellable_stock():
     legacy = plan(query="?transit_days=0")
     assert (legacy["demand_during_cycle"], legacy["recommended_qty"]) == (268, 130)
     p = plan(query="?transit_days=15")
-    assert (p["transit_days"], p["total_lead_time_days"], p["demand_during_cycle"]) == (15, 29, 348)
-    assert (p["open_po_qty"], p["net_shortage"], p["recommended_qty"]) == (100, 203, 210)
+    assert (p["transit_days"], p["total_lead_time_days"], p["demand_during_cycle"]) == (15, 29, 347)  # ceil(37 * 59 / 7) + 35
+    assert (p["open_po_qty"], p["net_shortage"], p["recommended_qty"]) == (100, 202, 210)
     assert (p["overseas_available"], p["domestic_available"]) == (18, 7)
     assert p["has_overseas_scope"] and p["overseas_cover_days"] == 3.4 and p["cover_days"] == 4.7
     assert p["overseas_stockout_date"] == "2026-12-13" and p["transfer_alert"]

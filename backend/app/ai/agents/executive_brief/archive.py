@@ -20,7 +20,7 @@ from app.core.database import SessionLocal, get_db, engine
 from app.core.security import get_current_user
 from app.domains.system import coordination
 from app.models.entities import CoordinationCase
-from .facts import key, ZONE, scopes, read
+from .facts import key, ZONE, scopes, read, apply_risk_basis
 
 router=APIRouter(prefix='/api/ai/briefs')
 
@@ -32,11 +32,15 @@ class ArchiveBase(DeclarativeBase):
 @lru_cache(maxsize=1)
 def storage():
     directory=Path(BASE_DIR)/'data'
-    directory.mkdir(exist_ok=True)
+    directory.mkdir(exist_ok=True, parents=True)
     suffix=key([settings.app_env,engine.url.drivername,engine.url.host,engine.url.port,engine.url.database])[:14]
     path=directory / f'brief-{suffix}.db'
     local=create_engine('sqlite:///'+path.as_posix(),connect_args={'timeout':15})
-    ArchiveBase.metadata.create_all(local)
+    # Two workers can both miss the LRU on first use. Serialize the schema check
+    # and creation on SQLite itself, including across processes.
+    with local.begin() as conn:
+        conn.exec_driver_sql('BEGIN IMMEDIATE')
+        ArchiveBase.metadata.create_all(conn)
     return local
 
 
@@ -65,6 +69,9 @@ def compare(report,prior):
         item['first']=old['first'] if old else report['generated'][:10]
         item['trend']='新增'
         if old:
+            if item['unit'] != old['unit']:
+                item['trend']='口径变化，待核'
+                continue
             delta=item['severity']-old['severity']
             item['trend']='证据不足' if item['stale'] else '恶化' if delta>0 else '改善' if delta<0 else '持续'
     for ident,item in previous.items():
@@ -74,6 +81,7 @@ def compare(report,prior):
 
 
 def save(bind,user,scope,report):
+    apply_risk_basis(report["issues"])
     account=fingerprint(user)
     series=key([account,scope[0],scope[1],report['filters']])
     ident=key([series,scope[3],report['rows'],report['status'],report['model'],[(t['node'],t['status']) for t in report['log']]])
@@ -151,7 +159,8 @@ def tick(now,identity,at):
     if not identity or now.strftime('%H:%M')<datetime.strptime(at,'%H:%M').strftime('%H:%M'):
         return False
     with Session(storage()) as db, SessionLocal() as business:
-        user=get_current_user(identity,business)
+        from app.core.security import scheduled_user
+        user=scheduled_user(identity,business)
         business.rollback()
         ident=key(['timer',user.user_id,str(now.date())])
         stamp=time.time()

@@ -2,15 +2,15 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.security import UserContext
-from app.domains.inventory import operations as ops
+from app.domains.inventory import demand as fba, operations as ops
 from app.domains.procurement import markets
 from app.models.entities import (
     FbaShipmentPlan,
@@ -20,18 +20,13 @@ from app.models.entities import (
     PurchaseOrder,
     ReturnOrder,
     SKU,
-    SalesOrder,
-    SalesOrderItem,
     Shipment,
-    Store,
     TrackingNode,
     Warehouse,
 )
 from .timeline import simulate_joint_timeline
 
-ELIGIBLE_ORDER_STATUSES = ("paid", "partially_shipped", "shipped", "delivered")
 STALE_TRACKING_DAYS = 3
-STALE_SALES_DAYS = 7
 
 
 def _to_utc_date(dt: datetime | date | None) -> date | None:
@@ -52,6 +47,18 @@ def _to_iso_ts(dt: datetime | None) -> str | None:
     return dt.astimezone(timezone.utc).isoformat()
 
 
+def demand_rate(info):
+    if info["is_manual_assumption"] or not info["daily_demand"]:
+        return info["daily_demand"]
+    return info["sales_qty"] / info["observed_days"]
+
+
+def simulation_demand(info, horizon):
+    if info["is_manual_assumption"] or not info["daily_demand"]:
+        return info["daily_demand"]
+    return fba.daily_path(info["sales_qty"], info["observed_days"], horizon)
+
+
 def _site_daily_demand(
     db: Session,
     user: UserContext,
@@ -64,7 +71,7 @@ def _site_daily_demand(
     manual_override: Decimal | None = None,
 ) -> dict[str, Any]:
     """Compute site-scoped daily demand for (sku_id, warehouse) without mixing cross-country sites."""
-    all_stores = list(db.scalars(select(Store).where(Store.status == "active").order_by(Store.id)))
+    all_stores = markets.active_stores(db, sku_id)
     serving = [s for s in all_stores if warehouse.warehouse_type != "local_cn" and markets.serves(warehouse, [s])]
     if warehouse.warehouse_type == "local_cn":
         serving = [s for s in all_stores if user.can_access_store(s.id)]
@@ -134,113 +141,24 @@ def _site_daily_demand(
             "restricted_stores": restricted_serving,
         }
 
-    base_filters = [
-        SalesOrder.status.in_(ELIGIBLE_ORDER_STATUSES),
-        SalesOrder.review_status.in_(("reviewed", "pending_verify")),
-        SalesOrder.store_id.in_(store_ids),
-        SalesOrder.order_date <= as_of,
-    ]
-    latest_date = db.scalar(select(func.max(SalesOrder.order_date)).where(*base_filters))
-    if not latest_date:
-        return {
-            "store_ids": store_ids,
-            "marketplaces": sorted({s.marketplace for s in authorized_serving}),
-            "currency": currency,
-            "daily_demand": None,
-            "observed_daily_demand": 0.0,
-            "demand_source": "site_sales",
-            "is_manual_assumption": False,
-            "window_days": window_days,
-            "observed_days": 0,
-            "missing_days": [],
-            "sales_qty": 0,
-            "latest_order_date": None,
-            "status": "no_sales",
-            "note": f"站点 {', '.join(store_ids)} 截至 {as_of.isoformat()} 无有效订单，覆盖与断货未知",
-            "restricted_stores": restricted_serving,
-        }
-
-    start_date = latest_date - timedelta(days=window_days - 1)
-    # Determine observed store order dates + explicit TSV-covered dates
-    observed_dates = set(
-        db.scalars(
-            select(SalesOrder.order_date)
-            .where(*base_filters, SalesOrder.order_date.between(start_date, latest_date))
-            .distinct()
-        )
-    )
-    covered_map = markets.covered_dates(db, store_ids, start_date, latest_date)
-    for cset in covered_map.values():
-        observed_dates.update(cset)
-
-    expected_dates = [start_date + timedelta(days=i) for i in range(window_days)]
-    missing_days = [d.isoformat() for d in expected_dates if d not in observed_dates]
-    covered_count = len(expected_dates) - len(missing_days)
-
-    sku_sales_raw = db.scalar(
-        select(func.coalesce(func.sum(SalesOrderItem.ordered_qty), 0))
-        .join(SalesOrder, SalesOrderItem.order_id == SalesOrder.id)
-        .where(
-            *base_filters,
-            SalesOrder.order_date.between(start_date, latest_date),
-            SalesOrderItem.sku_id == sku_id,
-            SalesOrder.fulfillment_channel == "fba",
-            SalesOrderItem.ordered_qty > 0,
-            SalesOrderItem.unit_price > 0,
-        )
-    )
-    sku_sales_qty = int(sku_sales_raw or 0)
-
-    stale_sales = (as_of - latest_date).days > STALE_SALES_DAYS
-    if sku_sales_qty <= 0:
-        return {
-            "store_ids": store_ids,
-            "marketplaces": sorted({s.marketplace for s in authorized_serving}),
-            "currency": currency,
-            "daily_demand": None,
-            "observed_daily_demand": 0.0,
-            "demand_source": "site_sales",
-            "is_manual_assumption": False,
-            "window_days": window_days,
-            "observed_days": covered_count,
-            "missing_days": missing_days,
-            "sales_qty": 0,
-            "latest_order_date": latest_date.isoformat(),
-            "status": "no_sales",
-            "stale": stale_sales,
-            "note": f"站点 {', '.join(store_ids)} 近 {window_days} 天该 SKU 有效销量为 0，无法计算覆盖天数与断货日期",
-            "restricted_stores": restricted_serving,
-        }
-
-    denom = covered_count if covered_count > 0 else window_days
-    daily = round(sku_sales_qty / denom, 2)
-    status = "stale_sales" if stale_sales else ("missing_days" if missing_days else "ok")
-    notes = [
-        f"按站点 {', '.join(store_ids)} 有效订单 {start_date.isoformat()}~{latest_date.isoformat()} 共 {sku_sales_qty} 件 / {denom} 个有效日 = {daily} 件/天"
-    ]
-    if missing_days:
-        notes.append(f"窗口内缺失 {len(missing_days)} 个订单日（{', '.join(missing_days[:3])}），已按有效天数折算并降低置信度")
-    if stale_sales:
-        notes.append(f"最新订单日期 {latest_date.isoformat()} 距业务日 {as_of.isoformat()} 超过 {STALE_SALES_DAYS} 天，销量数据偏旧")
-
-    return {
-        "store_ids": store_ids,
-        "marketplaces": sorted({s.marketplace for s in authorized_serving}),
-        "currency": currency,
-        "daily_demand": daily,
-        "observed_daily_demand": daily,
-        "demand_source": "site_sales",
-        "is_manual_assumption": False,
-        "window_days": window_days,
-        "observed_days": covered_count,
-        "missing_days": missing_days,
-        "sales_qty": sku_sales_qty,
-        "latest_order_date": latest_date.isoformat(),
-        "status": status,
-        "stale": stale_sales,
-        "note": "；".join(notes),
-        "restricted_stores": restricted_serving,
-    }
+    fact = fba.by_warehouse(db, user, sku_id, [warehouse], as_of, window_days, store_id)[warehouse.id]
+    through, count, qty = fact["through"], fact["observed"], fact["qty"]
+    missing = fact["missing_days"]
+    stale = any(x["status"] == "expired" for x in fact["samples"])
+    rate = fact["rate"] if count == window_days else None
+    daily = round(float(rate), 2) if rate else None
+    status = "stale_sales" if stale else "missing_days" if missing else "ok" if daily else "no_sales"
+    notes = [f"站点 {', '.join(store_ids)} FBA 截至 {through or '未知'}，{qty} 件 / {count} 个有效日",
+             *fact["issues"]]
+    if missing:
+        notes.append(f"缺少 {len(missing)} 个销售日")
+    if daily is None:
+        notes.append("无完整有效需求，覆盖与断货待核")
+    return dict(store_ids=store_ids, marketplaces=sorted({s.marketplace for s in authorized_serving}),
+                currency=currency, daily_demand=daily, observed_daily_demand=daily,
+                demand_source="site_sales", is_manual_assumption=False, window_days=window_days,
+                observed_days=count, missing_days=missing, sales_qty=qty, latest_order_date=through,
+                status=status, stale=stale, note="；".join(notes), restricted_stores=restricted_serving)
 
 
 def _analyze_tracking_and_anomalies(
@@ -519,7 +437,7 @@ def collect_logistics_facts(
         db,
         user,
         sku_code=scope_ctx["sku_code"],
-        warehouse_id=scope_ctx["warehouse_id"],
+        warehouse_id=scope_ctx["warehouse_id"], today=as_of, physical_only=True,
     )
     if scope_ctx["store_id"]:
         balance_rows = [r for r in balance_rows if r["warehouse_id"] in warehouses_by_id]
@@ -673,7 +591,7 @@ def collect_logistics_facts(
         wh = warehouses_by_id[wh_id]
         sku_code = shp_list[0]["sku_code"]
         bal = balance_by_pair.get((sku_id, wh_id))
-        initial_available = int(bal["available"]) if bal else 0
+        initial_available = int(bal["available"]) if bal else None
         balance_inbound = int(bal["inbound"]) if bal else None
         shipments_remaining_total = sum(s["remaining_qty"] for s in shp_list)
 
@@ -704,7 +622,7 @@ def collect_logistics_facts(
                 "note": (
                     f"库存余额在途 {balance_inbound} 件与在途货件剩余合计 {shipments_remaining_total} 件一致（未重复叠加）。"
                     if balance_inbound is not None
-                    else "目的仓暂无库存余额主记录，按初始可售 0 与在途货件剩余量推演。"
+                    else "缺少目的仓库存余额，补齐可售凭证后再推演损失和比较方案。"
                 ),
             }
 
@@ -718,33 +636,23 @@ def collect_logistics_facts(
             store_id=scope_ctx["store_id"],
             manual_override=req.daily_demand_override,
         )
-        ops_daily = bal.get("recent_daily_sales") if bal and not scope_ctx["store_id"] and scope_ctx["sales_window_days"] == 7 else None
-        cross_site_diff_note = None
-        if (
-            demand_info["observed_daily_demand"] is not None
-            and ops_daily is not None
-            and abs(float(ops_daily) - float(demand_info["observed_daily_demand"])) > 0.05
-        ):
-            cross_site_diff_note = (
-                f"统计范围有差异：目的仓对应站点 FBA 日均 {demand_info['observed_daily_demand']} 件，"
-                f"全授权店铺合计日均 {ops_daily} 件；本推演严格采用目的仓对应站点日需求，避免跨国混算。"
-            )
-
+        cross_site_diff_note = ("仅计目的仓对应站点的 FBA 需求，其他站点和自发货已排除。"
+                                if len([s for s in markets.active_stores(db, sku_id)
+                                        if user.can_access_store(s.id)]) > 1 else None)
+        if not bal:
+            reconciliation_issues.append(recon)
+        daily = simulation_demand(demand_info, scope_ctx["horizon_days"])
         sim = simulate_joint_timeline(
             as_of=as_of,
             initial_available=initial_available,
-            daily_demand=demand_info["daily_demand"],
+            daily_demand=daily,
             shipments=shp_list,
             horizon_days=scope_ctx["horizon_days"],
             arrival_buffer_days=scope_ctx["arrival_buffer_days"],
         )
 
-        # Also compute legacy single-pair cover_days for consistency with get_shipment_eta_risks
-        site_cover_days = (
-            round(initial_available / demand_info["daily_demand"], 1)
-            if demand_info["daily_demand"] and demand_info["daily_demand"] > 0
-            else None
-        )
+        rate = demand_rate(demand_info)
+        site_cover_days = round(initial_available / rate, 1) if rate and initial_available is not None else None
 
         # Classify overall pair risk clearly distinguishing:
         # delayed-with-stockout vs delayed-but-stock-sufficient vs on-time-but-planned-shortage vs uncalculable
@@ -754,8 +662,8 @@ def collect_logistics_facts(
         any_conflict = any("carrier_warehouse_conflict" in s["anomaly_codes"] for s in shp_list)
 
         if not sim["calculable"]:
-            risk_classification = "demand_unknown"
-            risk_label = "销量缺失/受限，断货待核"
+            risk_classification = "demand_unknown" if bal else "balance_unknown"
+            risk_label = "销量缺失/受限，断货待核" if bal else "库存余额缺失，断货待核"
         elif sim["delay_added_shortage_qty"] and sim["delay_added_shortage_qty"] > 0:
             risk_classification = "delay_induced_stockout"
             risk_label = f"延误新增断货 {sim['delay_added_shortage_qty']} 件（{sim['delay_added_stockout_days']} 天）"
@@ -780,10 +688,10 @@ def collect_logistics_facts(
             "warehouse_name": wh.name,
             "stock_pool": ops.stock_pool(wh),
             "initial_available": initial_available,
-            "on_hand": int(bal["on_hand"]) if bal else 0,
-            "reserved": int(bal["reserved"]) if bal else 0,
-            "inspection_hold": int(bal["inspection_hold"]) if bal else 0,
-            "damaged": int(bal["damaged"]) if bal else 0,
+            "on_hand": int(bal["on_hand"]) if bal else None,
+            "reserved": int(bal["reserved"]) if bal else None,
+            "inspection_hold": int(bal["inspection_hold"]) if bal else None,
+            "damaged": int(bal["damaged"]) if bal else None,
             "balance_inbound": balance_inbound,
             "shipments_remaining_total": shipments_remaining_total,
             "shipment_count": len(shp_list),
@@ -803,17 +711,10 @@ def collect_logistics_facts(
     for shp in active_fba:
         tl = timeline_by_pair[(shp["sku_id"], shp["warehouse_id"])]
         sim = tl["simulation"]
-        bal = balance_by_pair.get((shp["sku_id"], shp["warehouse_id"]), {})
-        legacy_cover = bal.get("cover_days")
-        legacy_eta = shp["days_until_eta"]
-        legacy_gap = (
-            max(0, round(legacy_eta - float(legacy_cover), 1))
-            if legacy_eta is not None and legacy_cover is not None
-            else None
-        )
-        shp["cover_days"] = legacy_cover
-        shp["site_cover_days"] = tl["site_cover_days"]
-        shp["stockout_gap_days"] = legacy_gap
+        shp.update(fba.arrival(as_of, date.fromisoformat(shp["estimated_eta"]) if shp["estimated_eta"] else None,
+                               tl["initial_available"], demand_rate(tl["demand"]), scope_ctx["arrival_buffer_days"]))
+        shp["sales_through"] = tl["demand"]["latest_order_date"]
+        shp["cover_days"] = shp["site_cover_days"] = tl["site_cover_days"]
         shp["timeline_risk_classification"] = tl["risk_classification"]
         shp["timeline_risk_label"] = tl["risk_label"]
         shp["delay_added_shortage_qty"] = sim["delay_added_shortage_qty"]
@@ -945,6 +846,7 @@ def collect_logistics_facts(
     return {
         "as_of": as_of.isoformat(),
         "as_of_date": as_of,
+        "sales_window_days": scope_ctx["sales_window_days"],
         "as_of_is_demo_default": scope_ctx["as_of_is_demo_default"],
         "inventory_as_of": inv_as_of.isoformat(),
         "active_shipments": active_fba,

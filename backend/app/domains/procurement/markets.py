@@ -33,7 +33,7 @@ def shares(db, sku_id, stores, today, sales):
                orders.c.order_date.between(today - timedelta(days=29), today),
                SalesOrderItem.unit_price > 0, SalesOrderItem.ordered_qty > 0)
         .group_by(orders.c.store_id)).all())
-    return {s.id: int(demand.get(s.id, 0)) if demand else 1 for s in stores}
+    return {s.id: int(demand.get(s.id, 0)) for s in stores}
 
 
 def portion(qty, weights, visible):
@@ -83,7 +83,7 @@ def sales_calendar(db, orders, store_ids, today, first, last, window, sku_id):
         dates.setdefault(sid, set()).add(day)
     beginning = min((d for d in [first, *(min(v) for v in covered.values() if v)] if d), default=end)
     common = set.intersection(*dates.values()) if dates else set()
-    windows = {n: {d for d in common if end - timedelta(days=n-1) <= d <= end} for n in (7, 14, 30)}
+    windows = {n: {d for d in common if end - timedelta(days=n-1) <= d <= end} for n in sorted({7, 14, 30, window})}
     period = [end-timedelta(days=i) for i in range(window) if end-timedelta(days=i) >= beginning]
     gaps = {sid: sorted(d.isoformat() for d in period if d not in days) for sid, days in dates.items()}
     gaps = {sid: missing for sid, missing in gaps.items() if missing}

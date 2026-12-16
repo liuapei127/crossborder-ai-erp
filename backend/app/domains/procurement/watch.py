@@ -99,6 +99,8 @@ def patrol(db, user):
             flag("超采风险", f"逾期原单恢复 {alert['recovered']} 件，预计超采 {alert['qty']} 件，"
                  f"按替代单单价估算占用 {alert['currency']} {alert['amount']:.2f}。{alert['advice']}。",
                  0, recovery=alert)
+        if not p["demand_scope"]["resolved"]:
+            flag("数据待核", p["data_limitations"][0])
         if p["priority"] == "P0" or p["stockout_gap_days"]:
             cover = p["overseas_cover_days"] if p["has_overseas_scope"] else p["cover_days"]
             flag("缺货风险", f"当前可售约 {cover} 天，总提前期 {p['total_lead_time_days']} 天，核对在途及补货", 0)

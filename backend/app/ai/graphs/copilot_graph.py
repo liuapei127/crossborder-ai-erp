@@ -398,6 +398,8 @@ def _compile_graph(bound: CopilotContext | None):
             if plan.check_eta:
                 tools.append("get_shipment_eta_risks")
             args = dict(sku_code=plan.sku_code, warehouse_id=plan.warehouse_id)
+            if state.get("store_id"):
+                args["store_id"] = state["store_id"]
         for name in tools:
             started = perf_counter()
             try:
@@ -512,7 +514,7 @@ def _compile_graph(bound: CopilotContext | None):
             if tname in {"get_sku_inventory", "get_shipment_eta_risks"} and state.get("warehouse_id"):
                 kwargs["warehouse_id"] = state["warehouse_id"]
             if tname in {"get_ad_metrics", "get_sku_sales_metrics", "get_profit_breakdown",
-                         "get_return_insights"} and state.get("store_id"):
+                         "get_return_insights", "get_sku_inventory", "get_shipment_eta_risks"} and state.get("store_id"):
                 kwargs["store_id"] = state["store_id"]
             res = tool_registry.invoke(tname, db=db, user=user, **kwargs)
             if tname == "get_return_insights":

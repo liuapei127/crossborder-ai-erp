@@ -128,7 +128,7 @@ def _to_date(val: date | str | None) -> date | None:
 def simulate_joint_timeline(
     *,
     as_of: date,
-    initial_available: int,
+    initial_available: int | None,
     daily_demand: Decimal | float | int | list[int] | None,
     shipments: list[dict[str, Any]],
     horizon_days: int = 30,
@@ -239,14 +239,14 @@ def simulate_joint_timeline(
         f"日初到货加 {buffer_days} 天上架缓冲后计入可售，随后扣减当日需求；缺货需求不结转。"
     )
 
-    if daily_demand is None or (not isinstance(daily_demand, list) and Decimal(str(daily_demand)) <= 0):
+    if initial_available is None or daily_demand is None or (not isinstance(daily_demand, list) and Decimal(str(daily_demand)) <= 0):
         return {
             "calculable": False,
-            "reason": "缺少近期有效销量，不臆测断货日期、缺货件数及恢复日期",
+            "reason": "缺少目的仓库存余额，暂停推演" if initial_available is None else "缺少近期有效销量，不臆测断货日期、缺货件数及恢复日期",
             "as_of": as_of.isoformat(),
             "horizon_days": horizon_days,
             "arrival_buffer_days": buffer_days,
-            "initial_available": max(0, int(initial_available)),
+            "initial_available": None if initial_available is None else max(0, int(initial_available)),
             "daily_demand": 0.0 if daily_demand == 0 else None,
             "conventions": conventions,
             "included_shipments": included_shipments,

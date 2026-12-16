@@ -11,6 +11,8 @@ from pydantic import Field, TypeAdapter, ValidationError
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from app.domains.inventory import demand as fba
+from app.domains.inventory.demand import eligible_sales
 from . import markets, packing, limits
 from .guards import PlanConflict, check_manual_submission, lock_skus
 from .projection import inbound_batches, locked_batches
@@ -21,7 +23,7 @@ from app.domains.system.router import create_handoff_todo
 from app.models.entities import (
     AIActionDraft, AuditLog, HandoffTodo, InventoryBalance, InventoryBatch, InventoryTransaction,
     PurchaseOrder, PurchaseOrderChange, PurchaseOrderItem, PurchaseReceipt, PurchaseReceiptItem,
-    ReplenishmentRecommendation, SKU, SalesOrder, SalesOrderItem, Supplier, Warehouse, utcnow,
+    ReplenishmentRecommendation, SKU, SalesOrder, SalesOrderItem, Store, Supplier, Warehouse, utcnow,
 )
 
 
@@ -56,12 +58,6 @@ def _validate_window(target_cover_days, sales_window_days, transit_days=0):
         raise ValueError("头程物流天数必须是 0..90 之间的整数")
 
 
-def eligible_sales():
-    return select(SalesOrder).where(
-        SalesOrder.status.in_(("paid", "partially_shipped", "shipped", "delivered")),
-        SalesOrder.review_status.in_(("reviewed", "pending_verify")))
-
-
 def decision_day():
     """Server clock, independent of the latest imported sale."""
     return date.today()
@@ -70,7 +66,7 @@ def decision_day():
 def compute_replenishment_plan(db: Session, sku_code: str, target_cover_days: int = 30,
         sales_window_days: int = 7, warehouse_id: str | None = None,
         user: UserContext | None = None, transit_days: int = 0, store_id: str | None = None,
-        historical: bool = False) -> dict:
+        historical: bool = False, *, as_of: date | None = None) -> dict:
     _validate_window(target_cover_days, sales_window_days, transit_days)
     if warehouse_id and user:
         user.require_warehouse_access(warehouse_id)
@@ -82,11 +78,26 @@ def compute_replenishment_plan(db: Session, sku_code: str, target_cover_days: in
     supplier = db.get(Supplier, sku.default_supplier_id) if sku.default_supplier_id else None
     lead_time_days = supplier.lead_time_days if supplier else 14
     total_lead_time_days = lead_time_days + transit_days
+    today = as_of or decision_day()
     all_stores = markets.active_stores(db, sku.id)
+    if not all_stores and not store_id:
+        # Legacy inventory scans can include an unlisted SKU with real order lines.
+        # Decision.resolve_inputs still requires a listing before any AI adoption.
+        observed = fba.fba_orders().where(SalesOrder.order_date <= today).subquery()
+        all_stores = db.scalars(select(Store).join(observed, Store.id == observed.c.store_id)
+            .join(SalesOrderItem, SalesOrderItem.order_id == observed.c.id)
+            .where(Store.status == "active", SalesOrderItem.sku_id == sku.id, *fba.positive_lines())
+            .distinct()).all()
     selling = [s for s in all_stores if (not store_id or s.id == store_id)
                and (not user or user.can_access_store(s.id))]
     if (store_id or all_stores) and not selling:
         raise PermissionError("商品不在所选有效店铺范围")
+    # Narrow the calendar too, including calls with a warehouse but no store filter.
+    if warehouse_id and selling:
+        target = db.get(Warehouse, warehouse_id)
+        selling = [s for s in selling if markets.serves(target, [s])]
+        if not selling:
+            raise PermissionError("所选仓库不服务该店铺")
     visible = {s.id for s in selling}
     scope_warehouses = {w.id: w for w in db.scalars(select(Warehouse).where(Warehouse.status == "active"))
         if (not user or user.can_access_warehouse(w.id)) and (not warehouse_id or w.id == warehouse_id)
@@ -96,52 +107,63 @@ def compute_replenishment_plan(db: Session, sku_code: str, target_cover_days: in
     has_overseas_scope = any(w.warehouse_type != "local_cn" for w in scope_warehouses.values())
     all_balances = db.scalars(select(InventoryBalance).where(InventoryBalance.sku_id == sku.id)).all()
     balances = [b for b in all_balances if b.warehouse_id in scope_warehouses]
-    if user and not warehouse_id and all_balances and not balances:
+    if (user and not warehouse_id and all_balances and not balances
+            and not any(user.can_access_warehouse(b.warehouse_id) for b in all_balances)):
         raise PermissionError(f"无权访问 SKU {sku_code} 的全部相关仓库")
-    orders = eligible_sales()
-    if store_id:
-        if user:
-            user.require_store_access(store_id)
-        orders = orders.where(SalesOrder.store_id == store_id)
-    if user and user.role != "admin" and "*" not in user.allowed_store_ids:
-        orders = orders.where(SalesOrder.store_id.in_(user.allowed_store_ids))
-    if visible:
-        orders = orders.where(SalesOrder.store_id.in_(visible))
-    scoped = orders.where(SalesOrder.order_date <= decision_day()).subquery()
-    min_date, max_date = db.execute(select(func.min(scoped.c.order_date), func.max(scoped.c.order_date))).one()
-
-    today = decision_day()
-    data_date, samples, freshness = markets.sales_calendar(db, scoped, visible, today, min_date, max_date, sales_window_days, sku.id)
+    data_date, samples, freshness, routes, history, units = fba.period(
+        db, sku.id, selling, today, sales_window_days)
     sample_days = len(samples[sales_window_days])
     start = data_date if historical else today
+    weights = markets.shares(db, sku.id, all_stores, start, fba.fba_orders())
+    destinations = {b.warehouse_id for b in balances
+                    if scope_warehouses[b.warehouse_id].warehouse_type.startswith("fba_")}
+    local_only = bool(scope_warehouses) and not has_overseas_scope
+    # Exclusions are signed separately to invalidate an outstanding confirmation
+    # after a channel change. They cannot affect FBA rate, supply or price.
+    excluded = int(db.scalar(select(func.sum(SalesOrderItem.ordered_qty)).join(SalesOrder)
+        .where(SalesOrder.id.in_(eligible_sales().with_only_columns(SalesOrder.id)),
+               SalesOrder.store_id.in_(visible), SalesOrder.fulfillment_channel != "fba",
+               SalesOrder.order_date.between(data_date - timedelta(days=sales_window_days-1), today),
+               SalesOrderItem.sku_id == sku.id, *fba.positive_lines())) or 0)
+    issues = []
+    if not balances:
+        issues.append("所选范围缺失库存记录，待核实后再计算")
+    if any(s.id not in visible and markets.serves(scope_warehouses[wid], [s])
+           for wid in destinations for s in all_stores):
+        issues.append("共享仓需求范围不完整，请核实全部服务店铺")
+    if not local_only:
+        for sid, paths in routes.items():
+            if (sid in history or warehouse_id) and not paths.keys() & destinations:
+                issues.append("缺分仓发货依据或目的仓缺失库存记录，暂停采纳")
+                break
+    # A domestic receipt is a staging step in this FBA plan. Merchant fulfillment
+    # needs a separate supply route and is never charged to these destinations.
+    selected = destinations if destinations and not issues else None
 
-    weights = markets.shares(db, sku.id, all_stores, start, eligible_sales())
     def share(qty, wid):
         wh = scope_warehouses[wid]
         pool = {s.id: weights[s.id] for s in all_stores if markets.serves(wh, [s])}
-        if pool and not sum(pool.values()):
-            pool = dict.fromkeys(pool, 1)
+        if pool and not sum(pool.values()) and not visible.issuperset(pool):
+            return 0  # No allocation evidence. Never guess an equal share.
         return markets.portion(qty, pool, visible)
 
     assigned = {b.warehouse_id: share(b.available, b.warehouse_id) for b in balances}
 
-    def sales(days):
-        return int(db.scalar(select(func.coalesce(func.sum(SalesOrderItem.ordered_qty), 0))
-            .join(scoped, SalesOrderItem.order_id == scoped.c.id)
-            .where(SalesOrderItem.sku_id == sku.id, SalesOrderItem.unit_price > 0,
-                   scoped.c.order_date >= data_date - timedelta(days=days - 1),
-                   scoped.c.order_date.in_(samples[days]))) or 0)
-
-    windows = {str(days): {"qty": sales(days), "days": len(samples[days])}
-               for days in (7, 14, 30)}
+    windows = {str(n): {"qty": units(n, selected), "days": len(days)} for n, days in samples.items()}
     sales_qty = windows[str(sales_window_days)]["qty"]
-    pending_qty = int(db.scalar(select(func.sum(SalesOrderItem.ordered_qty))
-        .join(scoped, SalesOrderItem.order_id == scoped.c.id)
-        .where(SalesOrderItem.sku_id == sku.id, SalesOrderItem.unit_price > 0,
-               scoped.c.review_status == "pending_verify",
-               scoped.c.order_date.in_(samples[sales_window_days]))) or 0)
-    daily_sales = round(sales_qty / sample_days, 2) if sample_days else 0.0
-    limitations = []
+    pending_qty = units(sales_window_days, selected, unverified=True)
+    safety = sku.safety_stock
+    all_destinations = {wid for weights_by_site in routes.values() for wid in weights_by_site}
+    if selected and not selected.issuperset(all_destinations):
+        from .allocation import split
+        volumes = {wid: units(sales_window_days, {wid}) for wid in all_destinations}
+        if sum(volumes.values()):
+            safety = sum(q for wid, q in split(safety, volumes).items() if wid in selected)
+    rate = sales_qty / sample_days if sample_days and not issues else 0.0
+    daily_sales = round(rate, 2)
+    limitations = list(issues)
+    if excluded:
+        limitations.append(f"已排除非 FBA 销量 {excluded} 件；自发货须另核备货线路。")
     if sample_days < sales_window_days:
         limitations.append(f"请求 {sales_window_days} 天窗口但历史样本仅 {sample_days} 天，已按实际 {sample_days} 天折算并降低置信度"
                            if sample_days else "缺失销售历史，日均销量暂记 0，不代表无需求，请人工核实")
@@ -157,23 +179,21 @@ def compute_replenishment_plan(db: Session, sku_code: str, target_cover_days: in
         limitations.append("缺少店铺销售日期，请先核实数据")
     if not supplier:
         limitations.append("缺失默认供应商，暂按 14 天交期估算，需人工确认")
-    if not balances:
-        limitations.append("所选范围缺失库存记录，暂按 0 估算，需人工盘点确认")
     available = sum(assigned.values())
     total_on_hand = sum(b.on_hand for b in balances)
     max_inventory_age_days = max((b.avg_age_days for b in balances), default=None)
     avg_inventory_age_days = round(sum(b.on_hand * b.avg_age_days for b in balances) / total_on_hand) if total_on_hand > 0 else max_inventory_age_days
     domestic_available = sum(assigned[b.warehouse_id] for b in balances if scope_warehouses[b.warehouse_id].warehouse_type == "local_cn")
     overseas_available = available - domestic_available
-    cover_days = round(available / daily_sales, 1) if daily_sales > 0 else 999.0
+    cover_days = round(available / rate, 1) if rate else 999.0
     slow_moving_alert = available > 0 and ((max_inventory_age_days is not None and max_inventory_age_days >= 90) or (daily_sales > 0 and cover_days >= 120))
     slow_moving_note = (f"高库龄/滞销风险（最长库龄 {max_inventory_age_days} 天，当前可售约 {cover_days} 天），"
                         "建议先清仓促销、谨慎补货，防范长期仓储费") if slow_moving_alert else None
-    overseas_cover_days = (round(overseas_available / daily_sales, 1) if daily_sales > 0 else 999.0) if has_overseas_scope else None
-    overseas_stockout_date = (start + timedelta(days=int(overseas_cover_days))).isoformat() if overseas_cover_days is not None and daily_sales > 0 and overseas_cover_days < 365 else None
+    overseas_cover_days = (round(overseas_available / rate, 1) if rate else 999.0) if has_overseas_scope else None
+    overseas_stockout_date = (start + timedelta(days=overseas_available * sample_days // sales_qty)).isoformat() if overseas_cover_days is not None and daily_sales > 0 and overseas_cover_days < 365 else None
     risk_days = min(cover_days, overseas_cover_days) if overseas_cover_days is not None else cover_days
     transfer_alert = has_overseas_scope and domestic_available > 0 and overseas_cover_days is not None and overseas_cover_days < max(transit_days, 7)
-    stockout = (start + timedelta(days=int(cover_days))).isoformat() if daily_sales > 0 and cover_days < 365 else None
+    stockout = (start + timedelta(days=available * sample_days // sales_qty)).isoformat() if daily_sales > 0 and cover_days < 365 else None
     effective_inbound, inbound_notes, breakdown = 0, [], []
     overseas_inbound_days, events = [], []
     horizon = total_lead_time_days + target_cover_days
@@ -199,7 +219,7 @@ def compute_replenishment_plan(db: Session, sku_code: str, target_cover_days: in
             days = (eta - start).days if eta else None
             domestic = wh.warehouse_type == "local_cn"
             reason = ("余额与货件不符" if not reconciled else "缺少 ETA" if days is None else
-                      "已逾期" if days < 0 else "超出覆盖期" if
+                      "已逾期" if days < 0 or (days == 0 and not domestic) else "超出覆盖期" if
                       days + (transit_days if domestic else 0) > horizon else "")
             if not reason:
                 effective_inbound += qty
@@ -230,10 +250,14 @@ def compute_replenishment_plan(db: Session, sku_code: str, target_cover_days: in
     earliest_overseas_inbound_days = min(overseas_inbound_days, default=None) if has_overseas_scope and overseas_cover_days is not None and overseas_cover_days < 365 else None
     stockout_gap_days = None
     stockout_gap_note = None
-    if earliest_overseas_inbound_days is not None and earliest_overseas_inbound_days > overseas_cover_days:
-        stockout_gap_days = math.ceil(earliest_overseas_inbound_days - overseas_cover_days)
+    continuous_gap = None
+    if earliest_overseas_inbound_days is not None and rate:
+        continuous_gap = fba.arrival(start, start + timedelta(days=earliest_overseas_inbound_days),
+                                     overseas_available, rate)["stockout_gap_days"]
+    if continuous_gap:
+        stockout_gap_days = math.ceil(earliest_overseas_inbound_days - overseas_available / rate)
         stockout_gap_note = (f"海外仓约 {overseas_cover_days} 天卖完，最早一批有效补给预计 {earliest_overseas_inbound_days} 天后到达，"
-                            f"期间存在约 {stockout_gap_days} 天断货空窗，建议运营控量或优先安排紧急补货")
+                            f"按连续覆盖估算缺口 {continuous_gap} 天，向上取整约 {stockout_gap_days} 天断货空窗，建议运营控量或优先安排紧急补货")
         inbound_notes.append(stockout_gap_note)
     open_details = []
     for po, item in db.execute(select(PurchaseOrder, PurchaseOrderItem)
@@ -267,30 +291,34 @@ def compute_replenishment_plan(db: Session, sku_code: str, target_cover_days: in
                 warehouse_id=po.warehouse_id, remaining_qty=remaining,
                 expected_date=po.expected_date.isoformat() if po.expected_date else None))
     open_qty = sum(p["remaining_qty"] for p in open_details)
-    demand = math.ceil(daily_sales * (total_lead_time_days + target_cover_days)) + sku.safety_stock
+    demand = ((sales_qty * horizon + sample_days - 1) // sample_days if sample_days else 0) + safety
     supply = available + effective_inbound + locked_transfer_qty + open_qty
-    shortage = max(0, demand - supply)
+    shortage = max(0, demand - supply) if not issues else 0
     pack = packing.describe(sku, sku.default_supplier_id)
     moq = packing.minimum(db, sku, sku.default_supplier_id)
     qty = packing.round_order(shortage, moq, pack["multiple"])
     risk = "high" if risk_days < total_lead_time_days else ("medium" if risk_days < total_lead_time_days + 10 else "low")
-    daily_formula = (f"{sales_qty} / 实际{sample_days}天（请求{sales_window_days}天） = {daily_sales}"
+    daily_formula = (f"{sales_qty} / 实际{sample_days}天（请求{sales_window_days}天） ≈ {daily_sales}"
                      if sample_days else "无销售历史，暂记 0，需人工核实")
     return dict(sku_id=sku.id, sku_code=sku.sku_code, sku_title=sku.title,
         supplier_id=supplier.id if supplier else None, supplier_name=supplier.name if supplier else "未指定供应商（需人工确认）",
-        lead_time_days=lead_time_days, safety_stock=sku.safety_stock, moq=moq,
+        lead_time_days=lead_time_days, safety_stock=safety, moq=moq,
         transit_days=transit_days, total_lead_time_days=total_lead_time_days,
-        overseas_available=overseas_available, domestic_available=domestic_available,
-        has_overseas_scope=has_overseas_scope, overseas_cover_days=overseas_cover_days,
+        overseas_available=None if issues and has_overseas_scope else overseas_available,
+        domestic_available=domestic_available,
+        has_overseas_scope=has_overseas_scope, overseas_cover_days=None if issues else overseas_cover_days,
         overseas_stockout_date=overseas_stockout_date, transfer_alert=transfer_alert,
         earliest_overseas_inbound_days=earliest_overseas_inbound_days,
-        stockout_gap_days=stockout_gap_days, stockout_gap_note=stockout_gap_note,
+        continuous_gap_days=continuous_gap, stockout_gap_days=stockout_gap_days, stockout_gap_note=stockout_gap_note,
         avg_inventory_age_days=avg_inventory_age_days, max_inventory_age_days=max_inventory_age_days,
         slow_moving_alert=slow_moving_alert, slow_moving_note=slow_moving_note,
         unit_cost=float(sku.unit_cost), currency=sku.currency, warehouse_id=warehouse_id,
         pending_review_qty=pending_qty, sales_windows=windows, sales_7d=windows["7"]["qty"], sales_window_qty=sales_qty, sales_window_days=sales_window_days,
         actual_sample_days=sample_days, daily_sales=daily_sales,
+        forecast_week=round(sales_qty * 7 / sample_days) if sample_days else 0,
         packing=pack, boxes=packing.boxes(pack, qty),
+        demand_scope=dict(channel="fba", excluded_units=excluded, destinations=sorted(destinations), staging_only=local_only,
+                          resolved=not issues, allocations={sid: sorted(set(w) & destinations) for sid, w in routes.items()}),
         freshness=freshness, shared_supply=len(all_stores) > len(selling),
         receiving_ids=sorted(scope_warehouses), selling_store_ids=sorted(visible),
         supply_events=events, store_id=store_id, total_on_hand=total_on_hand, total_reserved=sum(b.reserved for b in balances),
@@ -302,11 +330,12 @@ def compute_replenishment_plan(db: Session, sku_code: str, target_cover_days: in
         demand_during_cycle=demand, total_supply=supply, net_shortage=shortage, recommended_qty=qty,
         estimated_amount=float((Decimal(qty) * sku.unit_cost).quantize(Decimal("0.01"))),
         risk_level=risk, priority="P0" if qty and risk_days < total_lead_time_days else ("P1" if qty else "P2"),
-        formula=f"日均销量 = {daily_formula}；"
-                f"目标需求 = ceil({daily_sales} * ({lead_time_days}天工厂交期 + {transit_days}天头程物流 + {target_cover_days}天目标售卖)) + {sku.safety_stock}安全库存 = {demand}；"
+        formula=("FBA 需求与库存待核，暂停建议" if issues else
+                f"FBA 日均销量 = {daily_formula}；"
+                f"目标需求 = ceil(({sales_qty} / {sample_days or 1}) * ({lead_time_days}天工厂交期 + {transit_days}天头程物流 + {target_cover_days}天目标售卖)) + {safety}安全库存 = {demand}；"
                 f"净缺口 = max(0, {demand} - ({available}可用 + {effective_inbound}有效在途 + {locked_transfer_qty}已锁待发 + {open_qty}开放PO未收)) = {shortage}；"
-                f"建议采购量 = 0 if 缺口=0 else 按 {pack['multiple']} 件倍数向上取整(max(MOQ {moq}, {shortage})) = {qty}",
-        data_as_of=data_date.isoformat(), decision_date=start.isoformat(), historical=historical,
+                f"建议采购量 = 0 if 缺口=0 else 按 {pack['multiple']} 件倍数向上取整(max(MOQ {moq}, {shortage})) = {qty}"),
+        data_as_of=data_date.isoformat(), decision_date=start.isoformat(), historical=historical or as_of is not None,
         overdue_qty=sum(e["qty"] for e in events if e["reason"] == "已逾期"), data_limitations=limitations)
 
 

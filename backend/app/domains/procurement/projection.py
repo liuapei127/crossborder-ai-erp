@@ -99,6 +99,9 @@ def compare_supply(plan, *, transit_override=None):
         if event["warehouse_id"] == overseas[0]["warehouse_id"] and event["included"]:
             confirmed[max(1, (date.fromisoformat(event["eta"]) - start).days)] += event["qty"]
 
+    from app.domains.inventory.demand import daily_path
+    path = daily_path(plan["sales_window_qty"], plan["actual_sample_days"], horizon)
+
     def scenario(name, transfer=0, buy=0, forward=False):
         arrivals = confirmed.copy()
         if transfer:
@@ -111,7 +114,7 @@ def compare_supply(plan, *, transit_override=None):
                     day = (date.fromisoformat(event["eta"]) - start).days + transit
                     arrivals[max(1, day)] += event["qty"]
         return dict(name=name, transfer_qty=transfer, purchase_qty=buy,
-                    **simulate(plan["overseas_available"], plan["daily_sales"], horizon, arrivals))
+                    **simulate(plan["overseas_available"], path, horizon, arrivals))
 
     transfer = max(0, plan["domestic_available"])
     buy = plan["recommended_qty"]

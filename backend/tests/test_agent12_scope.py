@@ -128,7 +128,7 @@ def test_cartons_and_supplier_override():
     data = dict(sku_id="sku-a100", supplier_id=d["strategy"]["offers"][0]["supplier_id"], previous=24, multiple=1)
     assert client.put("/api/procurement/packing", headers=BUYER, json=data).status_code == 200
     assert client.put("/api/procurement/packing", headers=BUYER, json=data).status_code == 409
-    assert diagnose()["recommended_qty"] == 303
+    assert diagnose()["recommended_qty"] == 302  # ceil(37 * 59 / 7) + 35 - 45
     post(route, dict(approved=True), 409, "u-admin")
 
 
@@ -210,7 +210,7 @@ def test_campaign_budget_safety_and_vendor_split():
     result = post(url, body)
     assert result["spent"] + result["remaining"] == 2000 and result["remaining"] >= 0
     row = next(r for r in result["rows"] if r["sku"] == "SKU-A100")
-    assert [o["qty"] for o in row["orders"]] == [100, 100] and row["unfilled"] == 103
+    assert [o["qty"] for o in row["orders"]] == [100, 100] and row["unfilled"] == 102
     assert not db_drafts()
 
 

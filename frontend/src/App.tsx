@@ -24,7 +24,8 @@ const FinanceRmaPage = lazy(() => import("@/modules/finance_rma/FinanceRmaPage")
 export function App() {
   const [activeNav, setActiveNav] = useState<NavKey>("dashboard");
   const [users, setUsers] = useState<DemoUser[]>([]);
-  const [currentUserId, setCurrentUserId] = useState("u-admin");
+  const [currentUserId, setCurrentUserId] = useState("");
+  const [demo, setDemo] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [identityError, setIdentityError] = useState("");
   const identityRequest = useRef(0);
@@ -52,10 +53,11 @@ export function App() {
     try {
       const [me, uRes] = await Promise.all([
         nextProfile ?? apiFetch<UserProfile>("/api/system/me"),
-        apiFetch<{ items: DemoUser[] }>("/api/system/users"),
+        demo ? apiFetch<{ items: DemoUser[] }>("/api/system/users") : Promise.resolve({items: []}),
       ]);
       if (request !== identityRequest.current) return;
       setProfile(me);
+      setCurrentUserId(me.user_id);
       setUnreadTodos(me.unread_todo_count);
       setUsers(uRes.items);
       setActiveNav((prev) => {
@@ -70,14 +72,20 @@ export function App() {
         setIdentityError(e instanceof Error ? e.message : String(e));
       }
     }
-  }, []);
+  }, [demo]);
 
   useEffect(() => {
-    void refreshIdentity(false);
-    apiFetch<typeof qwenStatus>("/api/health")
-      .then(setQwenStatus)
-      .catch(console.error);
-  }, [refreshIdentity]);
+    let disposed = false;
+    apiFetch<typeof qwenStatus & {demo: boolean}>("/api/health")
+      .then(status => {
+        if (disposed) return;
+        setQwenStatus(status);
+        setCurrentDemoUser(status.demo ? 'u-admin' : '');
+        if (status.demo !== demo) setDemo(status.demo);
+        else void refreshIdentity(false);
+      }).catch(() => setIdentityError('无法确认运行模式，请刷新'));
+    return () => { disposed = true; };
+  }, [refreshIdentity, demo]);
 
   function applyIdentitySwitch(uid: string, nextProfile?: UserProfile) {
     sessionStorage.removeItem("ae-logout");
@@ -116,7 +124,7 @@ export function App() {
     }
   }
 
-  if (loggedOut) return (
+  if (demo && loggedOut) return (
     <div className="grid min-h-screen place-items-center bg-[#252f4b] text-slate-800">
       <AuthModal open users={users} currentUserId="" onClose={() => {}} loginRequired
         onLoggedIn={me => applyIdentitySwitch(me.user_id, me)} />

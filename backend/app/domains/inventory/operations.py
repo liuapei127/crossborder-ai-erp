@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.core.changes import business_time
 from app.core.security import UserContext
+from . import demand
 from app.models.entities import (
     AIActionDraft, SKU, FbaPackingBox, FbaShipmentPlan, FbaShipmentPlanItem, InventoryBalance, InventoryTransaction,
     PurchaseOrder, ReturnOrder, SalesOrder, SalesOrderItem, Shipment, StocktakeSnapshot, TrackingNode, User,
@@ -35,19 +36,22 @@ def stock_pool(warehouse):
     return "B_FBA" if warehouse.warehouse_type.startswith("fba_") else "OTHER"
 
 
-def daily_sales(db: Session, user: UserContext):
-    filters = [SalesOrder.status.in_(("paid", "partially_shipped", "shipped", "delivered"))]
-    if user.role != "admin" and "*" not in user.allowed_store_ids:
-        filters.append(SalesOrder.store_id.in_(user.allowed_store_ids))
-    last = db.scalar(select(func.max(SalesOrder.order_date)).where(*filters))
-    if not last:
-        return DEMO_DATE, {}
-    rows = db.execute(
-        select(SalesOrderItem.sku_id, func.sum(SalesOrderItem.ordered_qty))
-        .join(SalesOrder).where(*filters, SalesOrder.order_date >= last - timedelta(days=6))
-        .group_by(SalesOrderItem.sku_id)
-    )
-    return last, {sku: round(qty / 7, 2) for sku, qty in rows}
+def daily_sales(db: Session, user: UserContext, *, pairs=None, today=None, window=7, store_id=None):
+    from app.domains.procurement.service import decision_day
+
+    today = today or decision_day()
+    if pairs is None:
+        pairs = db.execute(select(InventoryBalance.sku_id, Warehouse).join(Warehouse))
+    grouped = {}
+    for sku_id, wh in pairs:
+        if user.can_access_warehouse(wh.id):
+            grouped.setdefault(sku_id, []).append(wh)
+    facts = {}
+    for sku_id, warehouses in grouped.items():
+        for wid, fact in demand.by_warehouse(db, user, sku_id, warehouses, today, window, store_id).items():
+            facts[sku_id, wid] = fact
+    dates = [date.fromisoformat(x["through"]) for x in facts.values() if x["through"]]
+    return min(dates, default=today), facts
 
 
 def balance_row(bal, sku, wh, daily):
@@ -64,10 +68,10 @@ def balance_row(bal, sku, wh, daily):
     }
 
 
-def balances(db: Session, user: UserContext, sku_code=None, warehouse_id=None):
+def balances(db: Session, user: UserContext, sku_code=None, warehouse_id=None, *,
+             today=None, window=7, store_id=None, physical_only=False):
     if warehouse_id:
         user.require_warehouse_access(warehouse_id)
-    as_of, daily = daily_sales(db, user)
     stmt = select(InventoryBalance, SKU, Warehouse).join(
         SKU, SKU.id == InventoryBalance.sku_id
     ).join(Warehouse, Warehouse.id == InventoryBalance.warehouse_id)
@@ -75,8 +79,37 @@ def balances(db: Session, user: UserContext, sku_code=None, warehouse_id=None):
         stmt = stmt.where(SKU.sku_code == sku_code)
     if warehouse_id:
         stmt = stmt.where(Warehouse.id == warehouse_id)
-    rows = [balance_row(b, sku, wh, daily.get(sku.id, 0.0))
-            for b, sku, wh in db.execute(stmt) if user.can_access_warehouse(wh.id)]
+    records = [(b, sku, wh) for b, sku, wh in db.execute(stmt) if user.can_access_warehouse(wh.id)]
+    if physical_only:
+        return today or DEMO_DATE, [balance_row(*row, None) for row in records]
+    if records and all(stock_pool(wh) == "A_LOCAL" for _, _, wh in records):
+        # Domestic-only queries have no FBA sales cutoff, including when the
+        # same SKU is listed in several overseas stores.
+        from app.domains.procurement.service import decision_day
+        as_of, daily = today or decision_day(), {}
+    elif today is None and window == 7 and not store_id:
+        as_of, daily = daily_sales(db, user)
+    else:
+        as_of, daily = daily_sales(db, user, pairs=[(sku.id, wh) for _, sku, wh in records],
+                                   today=today, window=window, store_id=store_id)
+    rows, dates = [], []
+    for b, sku, wh in records:
+        fact = daily.get((sku.id, wh.id))
+        # Older providers publish only a SKU rate. Never apply it to local staging.
+        rate = daily.get(sku.id) if stock_pool(wh) == "B_FBA" else None
+        if fact:
+            rate = fact["rate"] if fact["observed"] == window else None
+            if fact["through"]:
+                dates.append(date.fromisoformat(fact["through"]))
+        row = balance_row(b, sku, wh, float(rate) if rate else None)
+        row.update(recent_daily_sales=round(float(rate), 2) if rate else 0,
+                   sales_window_days=window, sales_through=fact["through"] if fact else None,
+                   demand_qty=fact["qty"] if fact and rate is not None else None,
+                   demand_issues=fact["issues"] if fact else [])
+        if fact and fact["observed"] < window:
+            row["demand_issues"].append("销量样本不足")
+        rows.append(row)
+    as_of = min(dates, default=as_of)
     return as_of, rows
 
 
@@ -313,16 +346,19 @@ def shipments(db, user, sku_code=None, warehouse_id=None):
     } for s, code, wh, received in db.execute(stmt) if user.can_access_warehouse(wh.id)]
 
 
-def eta_chart(shipment_rows, inventory):
+def eta_chart(shipment_rows, inventory, today=DEMO_DATE):
     by_pair = {(r["sku_id"], r["warehouse_id"]): r for r in inventory}
     chart = []
     for s in shipment_rows:
         if s["shipment_type"] != "fba_inbound" or s["status"] == "delivered":
             continue
         balance = by_pair.get((s["sku_id"], s["warehouse_id"]), {})
-        cover, eta = balance.get("cover_days"), s["days_until_eta"]
-        gap = max(0, round(eta - float(cover), 1)) if eta is not None and cover is not None else None
-        chart.append({**s, "eta_days": eta, "cover_days": cover, "stockout_gap_days": gap,
+        eta = date.fromisoformat(s["estimated_eta"]) if s["estimated_eta"] else None
+        window = balance.get("sales_window_days", 7)
+        rate = balance["demand_qty"] / window if balance.get("demand_qty") else balance.get("recent_daily_sales")
+        timing = demand.arrival(today, eta, balance.get("available"), rate)
+        chart.append({**s, **timing, "days_until_eta": timing["eta_days"], "cover_days": balance.get("cover_days"),
+                      "sales_through": balance.get("sales_through"), "sales_window_days": window,
                       "inbound": balance.get("inbound"), "available": balance.get("available")})
     return chart
 

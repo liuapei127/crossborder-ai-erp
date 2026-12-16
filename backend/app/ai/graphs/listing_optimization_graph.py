@@ -40,7 +40,7 @@ def run(db,user,params,invoke):
         try:
             raw,label=invoke('你是本地化商品编辑。只返回一个 JSON 对象，无解释或代码围栏。'+rule,
                              json.dumps(payload,ensure_ascii=False),timeout=18,fallback_text='{}')
-            if not label.startswith('qwen:'):
+            if not label.startswith(('qwen:', 'mock:')):
                 raise ValueError
             obj=json.loads(raw.strip().removeprefix('```json').removesuffix('```'))
             if not isinstance(obj,dict) or monotonic()-start>40:

@@ -195,18 +195,18 @@ export function AppShell({
           </button>
         </div>
         <div className="ae-right">
-          <button className="ae-demo" aria-label="演示工具" onClick={() => setDemoOpen(true)} aria-haspopup="dialog" title="演示工具">
+          {profile?.demo && <button className="ae-demo" aria-label="演示工具" onClick={() => setDemoOpen(true)} aria-haspopup="dialog" title="演示工具">
             <span>演示数据 · </span>演示工具
-          </button>
-          <label className="ae-user" title="切换演示岗位">
+          </button>}
+          {profile?.demo ? <label className="ae-user" title="切换演示岗位">
             <span>{profile?.display_name.split("·")[0].trim()} <b>{profile?.job_title}</b></span>
             <small>{scopeText} · 演示</small>
             <select value={currentUserId} aria-label="切换演示岗位" onChange={e => onChangeUser(e.target.value)}>
               {users.filter(u => u.status !== "disabled").map(u => <option key={u.id} value={u.id}>{u.display_name}</option>)}
             </select>
-          </label>
+          </label> : <span>{profile?.display_name}</span>}
           <button className="ae-todos" onClick={onOpenTodos}>待办{unreadTodoCount > 0 && <b>{unreadTodoCount}</b>}</button>
-          <button className="ae-exit" onClick={onLogout}>退出登录</button>
+          {profile?.demo && <button className="ae-exit" onClick={onLogout}>退出登录</button>}
           <button className="ae-copilot" aria-label="全局 Copilot" onClick={onOpenCopilot}><Sparkles size={17}/><span>全局 Copilot</span></button>
         </div>
       </header>

@@ -211,7 +211,12 @@ def test_too_many_records_and_changed_scope(demo, monkeypatch):
             db.add(CustomerTicket(id=f"cap{i}", ticket_no=f"CAP-{i}", store_id=US, subject="case",
                 customer_message="zipper", created_at=datetime(2026,12,11)))
         db.commit()
-    assert request().status_code == 400
+    burst = request()
+    assert burst.status_code == 200
+    period = burst.json()["evidence"][0]["value"]
+    assert period["tickets"] == 40 and period["total"] == 49
+    assert period["sampled"] == 36 and period["unanalyzed"] == 13
+    assert period["orders"] == 5 and period["omitted"] == {"ticket": 13}
 
 
 def test_live_when_configured(fresh_demo_db):

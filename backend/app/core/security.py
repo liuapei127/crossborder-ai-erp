@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import time
 from dataclasses import dataclass, replace
+from app.core.config import settings
 from typing import Iterable
 
 from fastapi import Depends, Header, HTTPException, status
@@ -42,6 +46,21 @@ class UserContext:
 
     def can_access_module(self, module: str) -> bool:
         return module in self.allowed_modules
+
+    def require_scenario(self, scenario: str) -> None:
+        modules = {'profit_attribution': 'finance', 'smart_replenishment': 'procurement',
+                   'morning_brief': 'ai_workbench', 'supplier_evaluation': 'procurement',
+                   'inventory_health': 'inventory', 'logistics_eta_risk': 'logistics',
+                   'sales_anomaly': 'sales', 'return_insights': 'rma', 'ad_diagnosis': 'ads',
+                   'listing_optimization': 'catalog', 'product_enrichment': 'catalog'}
+        required = [modules.get(scenario, 'ai_workbench')]
+        if scenario == 'ad_diagnosis':
+            required.append('inventory')
+        if scenario in {'morning_brief', 'global_copilot'}:
+            required.extend(['inventory', 'ads', 'finance'])
+        for module in required:
+            if f'{self.role}:{scenario}:{module}' not in settings.cross_domain:
+                self.require_module_access(module)
 
     def require_module_access(self, module: str) -> None:
         if not self.can_access_module(module):
@@ -105,10 +124,44 @@ def employee_context(user: User, permission: RolePermission | None) -> UserConte
     )
 
 
+def session_user(authorization: str | None, db: Session) -> UserContext:
+    key = settings.identity_secret.strip().encode()
+    if (settings.demo_mode or settings.database_target == "demo" or len(key) < 32
+            or settings.app_env not in {"production", "test"}):
+        raise HTTPException(503, "正式身份服务未配置或环境冲突")
+    denied = HTTPException(401, "身份失效，请重新登录")
+    if not authorization or not authorization.startswith("Bearer "):
+        raise denied
+    parts = authorization[7:].split(".")
+    if len(parts) != 4 or not authorization.isascii():
+        raise denied
+    uid, role, expiry, digest = parts
+    message = f"erp:{settings.app_env}:{uid}.{role}.{expiry}"
+    if (not hmac.compare_digest(hmac.new(key, message.encode(), hashlib.sha256).hexdigest(), digest)
+            or not expiry.isdecimal() or len(expiry) > 11 or not time.time() < int(expiry) <= time.time()+3600):
+        raise denied
+    user = db.get(User, uid)
+    permission = db.get(RolePermission, role)
+    if not user or user.status != "active" or user.role != role or not permission:
+        raise denied
+    return employee_context(user, permission)
+
+
+def scheduled_user(identity: str, db: Session) -> UserContext:
+    user = db.get(User, identity)
+    permission = db.get(RolePermission, user.role) if user else None
+    if not user or user.status != "active" or not permission:
+        raise PermissionError("任务未授权")
+    return employee_context(user, permission)
+
+
 def get_current_user(
     x_demo_user: str | None = Header(default=None, alias="X-Demo-User"),
     db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
 ) -> UserContext:
+    if not settings.local_demo:
+        return session_user(authorization if isinstance(authorization, str) else None, db)
     user = find_employee(db, "u-admin" if x_demo_user is None else x_demo_user)
     if not user or user.status != "active":
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "该员工账号已停用或无效，请联系系统管理员")

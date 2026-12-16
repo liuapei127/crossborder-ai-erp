@@ -31,6 +31,9 @@ def scope_key(user: UserContext) -> str:
         user.allowed_store_ids, user.allowed_warehouse_ids, user.allowed_modules, user.allowed_actions,
     )]
     values = [user.user_id, user.role, user.explicit_identity, user.can_view_cost, user.can_view_money, grants]
+    from app.core.config import settings
+    if not settings.local_demo:
+        values.extend([settings.app_env, sorted(settings.cross_domain)])
     return hashlib.sha256(json.dumps(values).encode()).hexdigest()
 
 
@@ -42,12 +45,22 @@ def placeholder(trace_id: str, summary: str) -> AIScenarioResponse:
 
 
 def trace_summary(row: AIAnalysis, user: UserContext) -> str:
-    if row.scenario == CHAT_SCENARIO:
+    from app.core.config import settings
+    if row.scenario == CHAT_SCENARIO or not settings.local_demo:
         payload = _payload(row) or {}
         if (row.user_id != user.user_id or payload.get(_ROLE_KEY) != user.role
                 or payload.get("_scope") != scope_key(user)):
             return HIDDEN
     return row.summary[:160]
+
+
+def require_review_scope(trace: AIAnalysis, user: UserContext) -> None:
+    """Do not let a previous role, permission set or demo trace authorize a new review."""
+    from app.core.config import settings
+    recorded = (_payload(trace) or {}).get("_scope")
+    if not settings.local_demo or recorded is not None:
+        if trace.user_id != user.user_id or recorded != scope_key(user):
+            raise PermissionError(HIDDEN)
 
 
 def clean_session_id(value: Any) -> str:

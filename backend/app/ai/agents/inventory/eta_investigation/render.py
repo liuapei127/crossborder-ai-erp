@@ -121,7 +121,8 @@ def render_logistics_response(
                 calculation_note=(
                     f"{label} {shp['stock_pool']}，剩余在途 {shp['remaining_qty']} 件（已发 {shp['shipped_qty']}/实收 {shp['received_qty']}），"
                     f"计划 ETA {shp['planned_eta'] or '缺失'} → 最新 ETA {eta}，"
-                    f"覆盖 {cover_txt} 天，阶段：{shp['fulfillment_stage_label']}"
+                    f"销量截至 {shp['sales_through'] or '未知'}，窗口 {facts['sales_window_days']} 天，决策 {facts['as_of']}，"
+                    f"可售日 {shp['sellable_date'] or '待核'}，连续覆盖缺口按等待减覆盖计算，与逐日缺件量分列。覆盖 {cover_txt} 天，阶段：{shp['fulfillment_stage_label']}"
                 ),
             )
         )
@@ -130,7 +131,9 @@ def render_logistics_response(
         anomaly_tags = "、".join(a["label"] for a in shp["anomalies"])
         if gap is None:
             unknown += 1
-            if shp["eta_pending"]:
+            if tl_class == "balance_unknown":
+                detail = "目的仓库存余额缺失，覆盖天数未知。补齐余额后重算，暂不评估损失与运费收益。"
+            elif shp["eta_pending"]:
                 detail = f"ETA 待确认，无法计算断货空窗；{anomaly_tags or '请向承运商核实最新到仓日'}。"
             else:
                 detail = f"缺少销量或仓库余额，覆盖天数未知；{anomaly_tags or '不臆测断货日期'}。"
@@ -163,12 +166,12 @@ def render_logistics_response(
                     sku_code=shp["sku_code"],
                 )
             )
-        elif tl_class == "planned_baseline_stockout" or (gap is not None and gap > 0):
+        elif tl_class == "planned_baseline_stockout":
             risks += 1
             planned_gap_only_count += 1
             detail = (
                 f"当前覆盖 {shp['site_cover_days'] if shp['site_cover_days'] is not None else shp['cover_days']} 天，"
-                f"预计 {eta} 到达，断货缺口 {gap} 天；按原计划即存在缺口（总缺口 {shp['total_shortage_qty']} 件，"
+                f"预计 {eta} 到达，单票连续覆盖缺口 {gap} 天。逐日联合推演窗口内总缺口 {shp['total_shortage_qty']} 件（"
                 f"本次延误新增 {shp['delay_added_shortage_qty']} 件），首次断货 {shp['first_stockout_date']}。"
             )
             findings.append(
@@ -254,7 +257,8 @@ def render_logistics_response(
         evidence_checks.append(
             EvidenceCheck(
                 need="库存余额在途与货件剩余量对账",
-                status="conflict" if facts["reconciliation_issues"] else "supported",
+                status="missing" if any(t["initial_available"] is None for t in facts["timelines"]) else
+                       "conflict" if facts["reconciliation_issues"] else "supported",
                 evidence_ids=shp_eids[:4],
             )
         )
@@ -300,7 +304,8 @@ def render_logistics_response(
         recommendations.append(
             RecommendationItem(
                 evidence_ids=shp_eids[:2],
-                action="向承运商补齐缺失 ETA 并核实站点近期有效销量",
+                action=("补齐目的仓库存余额后重新测算" if any(t["initial_available"] is None for t in facts["timelines"])
+                        else "向承运商补齐缺失 ETA 并核实站点近期有效销量"),
                 priority="P1",
                 rationale="资料不足时无法准确测算断货窗口，不臆测到货日与缺件数",
                 requires_approval=False,

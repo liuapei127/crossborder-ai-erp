@@ -92,7 +92,7 @@ def run(db, user, params, invoke):
                 "另加 priority 字段（仅 P0、P1 或 P2）。四个字段只可输出一个 JSON 对象，"
                 "不要包含 candidate_available、issues、字段名或其他内容。禁止选择已完成的工具。",
                 str(payload), fast=True, timeout=max(1, min(12, 25 - (at-start))), fallback_text="{}")
-            if not label.startswith("qwen:") or monotonic()-start > 26:
+            if not label.startswith(('qwen:', 'mock:')) or monotonic()-start > 26:
                 step("plan", label + " · 模型不可用或超时", at, "fallback")
                 degraded = True
                 notes.append("规则降级：模型未配置、不可用或超时")

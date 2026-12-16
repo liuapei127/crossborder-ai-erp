@@ -135,10 +135,13 @@ def evaluate_remediation_options(
     freight_summary: list[dict[str, Any]] = []
 
     for tl in facts["timelines"]:
+        if tl["initial_available"] is None:
+            continue
         pair = (tl["sku_id"], tl["warehouse_id"])
         shp_list = by_pair_shipments.get(pair, [])
         sim = tl["simulation"]
-        demand_val = tl["demand"]["daily_demand"]
+        from .fact_collector import simulation_demand
+        demand_val = simulation_demand(tl["demand"], scope_ctx["horizon_days"])
         store_ids = tl["demand"]["store_ids"]
         store_id = store_ids[0] if len(store_ids) == 1 else None
         site_currency = tl["demand"].get("currency")
@@ -557,6 +560,8 @@ def build_carrier_inquiry_drafts(facts: dict[str, Any]) -> list[dict[str, Any]]:
     """Generate copyable, strictly read-only carrier inquiry drafts grounded only in ERP facts."""
     drafts: list[dict[str, Any]] = []
     for shp in facts["active_shipments"]:
+        if shp["timeline_risk_classification"] == "balance_unknown":
+            continue
         needs_inquiry = (
             (shp["delay_days"] or 0) > 0
             or shp["eta_pending"]
@@ -697,9 +702,12 @@ def reconcile_with_agent12(
         }
 
     from app.domains.procurement import service as proc_service
+    from app.domains.procurement.decision import DEFAULTS
 
     items: list[dict[str, Any]] = []
     for tl in facts["timelines"]:
+        if tl["initial_available"] is None:
+            continue
         store_ids = tl["demand"]["store_ids"]
         store_id = store_ids[0] if len(store_ids) == 1 else None
         if not store_id:
@@ -718,7 +726,9 @@ def reconcile_with_agent12(
                 warehouse_id=tl["warehouse_id"],
                 user=user,
                 store_id=store_id,
-                historical=True,
+                as_of=facts["as_of_date"],
+                transit_days=DEFAULTS["transit_days"],
+                target_cover_days=DEFAULTS["target_cover_days"],
             )
         except (PermissionError, ValueError) as exc:
             items.append({
@@ -734,6 +744,10 @@ def reconcile_with_agent12(
         a12_daily = plan["daily_sales"]
         if a07_daily is not None and abs(float(a07_daily) - float(a12_daily)) > 0.05:
             diffs.append(f"日均销量差异：Agent 07 为 {a07_daily} 件/天，Agent 12 为 {a12_daily} 件/天")
+        if not plan["demand_scope"]["resolved"]:
+            items.append({"sku_code": tl["sku_code"], "warehouse_id": tl["warehouse_id"],
+                          "status": "unavailable", "differences": plan["data_limitations"]})
+            continue
         if int(tl["initial_available"]) != int(plan["overseas_available"]):
             diffs.append(
                 f"目的仓初始可售差异：Agent 07 为 {tl['initial_available']} 件，Agent 12 为 {plan['overseas_available']} 件"
@@ -745,7 +759,7 @@ def reconcile_with_agent12(
             )
         if facts["as_of"] != plan["decision_date"]:
             diffs.append(
-                f"日期锚点差异：Agent 07 基准日 {facts['as_of']}，Agent 12 历史口径基准日 {plan['decision_date']}"
+                f"日期锚点差异：Agent 07 基准日 {facts['as_of']}，Agent 12 基准日 {plan['decision_date']}"
             )
 
         items.append({
@@ -756,6 +770,8 @@ def reconcile_with_agent12(
             "status": "matched" if not diffs else "explained_diff",
             "agent07_available": tl["initial_available"],
             "agent12_available": plan["overseas_available"],
+            "agent12_transit_days": plan["transit_days"],
+            "agent12_target_cover_days": plan["target_cover_days"],
             "agent07_daily_sales": a07_daily,
             "agent12_daily_sales": a12_daily,
             "agent07_remaining_inbound": tl["shipments_remaining_total"],

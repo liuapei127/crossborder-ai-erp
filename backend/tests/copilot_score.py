@@ -75,7 +75,10 @@ def check_facts(case, result, daily):
     if kind == "I":
         rows = STOCK[sku]
         stores = list(rows) if case["warehouse"] == "all" else [case["warehouse"]]
-        if result.data_as_of != daily["end"] or len(facts) != len(stores) + int("eta" in case["needs"]):
+        # A domestic staging warehouse has no FBA demand series. Use the fixed
+        # query day for a domestic-only result, and require the explicit boundary.
+        cutoff = str(END) if stores == ["cn"] else daily["end"]
+        if result.data_as_of != cutoff or len(facts) != len(stores) + int("eta" in case["needs"]):
             return False
         for key in stores:
             wh = WAREHOUSES[key][1]
@@ -83,12 +86,15 @@ def check_facts(case, result, daily):
             rate = daily[sku]
             cover = f"{available/rate:.1f}".removesuffix(".0") + " 天" if rate else "未知"
             parts = [wh, f"可用 {available} 件", f"日均销量 {rate:g} 件", "覆盖 " + cover, f"在途 {inbound} 件"]
+            if key == "cn":
+                parts = [wh, f"可用 {available} 件", f"在途 {inbound} 件", "国内中转",
+                         "不分摊 FBA 销量", "不计算销售覆盖天数"]
             if not any(e.source_id == TOOLS[kind] and e.value == available and e.unit == "件"
-                       and e.as_of == daily["end"] and wh in (e.scope or "") and sku in e.scope
+                       and e.as_of == cutoff and wh in (e.scope or "") and sku in e.scope
                        and all(p in text.get(e.evidence_id, "") for p in parts) for e in facts):
                 return False
         if "eta" in case["needs"]:
-            gap = round(9 - round(18/daily[sku], 1), 1)
+            gap = round((date(2026,12,20) - END).days - 18 / daily[sku], 1)
             return any(e.source_id == ETA and e.unit == "天" and e.value == gap and e.as_of == str(END)
                        and all(p in text.get(e.evidence_id, "") for p in ("2026-12-20", f"{gap:g} 天缺货空窗"))
                        for e in facts)

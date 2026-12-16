@@ -97,3 +97,4 @@ class AIScenarioResponse(BaseModel):
     graph_trace: list[GraphStepTrace] = Field(default_factory=list)
     model_used: str = "deterministic-fallback"
     trace_id: str = ""
+    model_audit: dict | None = None

@@ -1,15 +1,14 @@
 """Allocate each store's demand and each domestic lot once within the authorized snapshot."""
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date
 from math import ceil, sqrt
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 
-from app.domains.inventory.operations import FBA_SETTLEMENT_STORES
-from app.models.entities import Listing, Shipment, Store, Warehouse
-from .forecast import HISTORY, observations, predict
+from app.domains.inventory.demand import routes
+from app.models.entities import Listing, Store, Warehouse
+from .forecast import observations, predict
 from .projection import simulate
-from .service import eligible_sales
 
 
 def split(qty, weights):
@@ -26,37 +25,18 @@ def split(qty, weights):
     return out
 
 
-def _routes(db, sku_id, store, balances, end):
-    candidates = [wid for wid, row in balances.items()
-                  if row["warehouse_type"] == f"fba_{store.marketplace.lower()}"
-                  and FBA_SETTLEMENT_STORES.get(wid, store.id) == store.id]
-    if len(candidates) <= 1:
-        return {wid: 1 for wid in candidates}
-    orders = eligible_sales().subquery()
-    # Same marketplace alone cannot establish a split across multiple fulfillment centers.
-    return {wid: int(qty) for wid, qty in db.execute(
-        select(Shipment.warehouse_id, func.sum(Shipment.qty))
-        .join(orders, orders.c.id == Shipment.order_id)
-        .where(orders.c.store_id == store.id, orders.c.fulfillment_channel == "fba",
-               orders.c.order_date.between(end - timedelta(days=HISTORY - 1), end),
-               Shipment.sku_id == sku_id, Shipment.warehouse_id.in_(candidates),
-               Shipment.shipment_type == "sales_fulfillment", Shipment.status.in_(("shipped", "delivered")),
-               Shipment.qty > 0).group_by(Shipment.warehouse_id))}
-
-
 def network(db, plan, end, horizon, options):
     scope, sku = plan["scope"], plan["sku_id"]
     stores = db.scalars(select(Store).join(Listing, Listing.store_id == Store.id)
-        .where(Listing.sku_id == sku, Listing.store_id.in_(scope["stores"]), Listing.listing_status == "active",
+        .where(Listing.sku_id == sku, Listing.store_id.in_(plan["selling_store_ids"]), Listing.listing_status == "active",
                Store.status == "active").distinct().order_by(Store.id)).all()
     active = set(db.scalars(select(Warehouse.id).where(Warehouse.id.in_(scope["warehouses"]),
                                                        Warehouse.status == "active")))
     balances = {w["warehouse_id"]: w for w in plan["warehouse_breakdown"] if w["warehouse_id"] in active}
     start = date.fromisoformat(plan["decision_date"])
-    series, pending, excluded = observations(db, plan, end)
+    series, pending, _ = observations(db, plan, end)
     forecasts, destinations, issues = [], {}, []
-    if excluded:
-        issues.append(f"含 {excluded} 件非 FBA 销量，需另核履约供给")
+    demand_by_site = defaultdict(int)
     if set(series) - {s.id for s in stores}:
         issues.append("有销量的店铺缺少有效上架映射")
     if not stores:
@@ -69,13 +49,20 @@ def network(db, plan, end, horizon, options):
         if path is None:
             issues.append(f"{store.marketplace} · {info['reason']}")
             continue
-        weights = _routes(db, sku, store, balances, end)
-        if not weights:
+        weights = routes(db, sku, store, end)
+        if not weights.keys() & balances.keys():
             issues.append(f"{store.marketplace} 未匹配唯一授权 FBA 仓或缺少分仓发货依据")
             continue
         quotas = split(sum(path), weights)
+        for wid, n in quotas.items():
+            demand_by_site[wid] += n
+        info["store_qty"] = info["qty"]
+        info["qty"] = sum(n for wid, n in quotas.items() if wid in balances)
+        info["next_week"] = 0
         remaining = quotas.copy()
         for wid in sorted(weights):
+            if wid not in balances:
+                continue
             row = balances[wid]
             info["routes"].append({"warehouse": row["warehouse_name"], "qty": quotas[wid]})
             destinations.setdefault(wid, {"warehouse": row["warehouse_name"], "warehouse_id": wid,
@@ -84,7 +71,10 @@ def network(db, plan, end, horizon, options):
             destinations[wid]["stores"].append(store.id)
         for day, qty in enumerate(path):
             for wid, amount in split(qty, remaining).items():
-                destinations[wid]["path"][day] += amount
+                if wid in destinations:
+                    destinations[wid]["path"][day] += amount
+                    if day < 7:
+                        info["next_week"] += amount
                 remaining[wid] -= amount
 
     domestic = []
@@ -108,10 +98,12 @@ def network(db, plan, end, horizon, options):
         if options.adaptive and not issues:
             # Approximate 95% cycle service with independent daily demand and lead time.
             variance = sum(r["deviation"] ** 2 for r in forecasts)
-            mean = sum(demand.values()) / horizon
+            mean = sum(demand_by_site.values()) / horizon
             buffer = ceil(1.645 * sqrt(plan["total_lead_time_days"] * variance +
                                        (mean * options.lead_deviation) ** 2))
-        safety = split(buffer, demand)
+            safety = split(buffer, demand_by_site)
+        else:
+            safety = split(buffer, demand)
         for wid, row in destinations.items():
             row.update(demand=demand[wid], safety=safety[wid])
     return forecasts, destinations, sorted(domestic), issues

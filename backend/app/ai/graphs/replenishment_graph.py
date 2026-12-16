@@ -47,6 +47,9 @@ class ReplenishmentHITLState(TypedDict, total=False):
 
 def _explain_replenishment(plan, *, creating):
     """Render only verified server-side statements."""
+    if not plan["demand_scope"]["resolved"]:
+        return (f"【演示数据】{plan['sku_code']} · 决策日 {plan['decision_date']}，销量截至 {plan['data_as_of']}。"
+                + "；".join(plan["blocks"]) + "。无法确认覆盖、断货日及采购量，未创建草稿。")
     options = {"review": "请核对库存、在途批次和采购交期。"}
     if plan.get("supplier_watch"):
         options["supplier"] = "默认供应商交期较长或准时率偏低，请复核交付承诺。"
@@ -234,7 +237,8 @@ def run_agent_12(db: Session, user: UserContext, params: dict) -> AIScenarioResp
             "selection": plan.get("selection"),
             "packing": plan["packing"], "boxes": plan["boxes"],
             "selling_store_ids": plan["selling_store_ids"],
-            "forecast_week": plan.get("forecast_week", round(plan["daily_sales"] * 7)),
+            "forecast_week": plan["forecast_week"],
+            "demand_scope": plan["demand_scope"],
             "sku_id": plan["sku_id"],
             "sku_code": plan["sku_code"],
             "supplier_id": plan["supplier_id"],
@@ -341,6 +345,14 @@ def run_agent_12(db: Session, user: UserContext, params: dict) -> AIScenarioResp
                f"总提前期 = 工厂 {plan['lead_time_days']} 天 + 头程 {plan['transit_days']} 天；"
                f"海外预计断货日：{plan['overseas_stockout_date'] or '本次未包含海外仓或暂无预测'}；有效在途 {plan['effective_inbound']} 件，已锁待发 {plan['locked_transfer_qty']} 件。",
         sku_code=plan["sku_code"])]
+    if not plan["demand_scope"]["resolved"]:
+        findings = [FindingItem(title=f"{plan['sku_code']} 供需待核", severity="medium",
+                                detail="；".join(plan["blocks"]), sku_code=plan["sku_code"])]
+        for item in evidence:
+            if item.metric in {"total_available", "overseas_available", "overseas_cover_days",
+                                "recommended_qty", "daily_sales"}:
+                item.value = None
+                item.calculation_note = plan["formula"]
     recommendations = [RecommendationItem(
         action=f"审批通过草稿 {draft_ref.draft_id} 以生成正式采购单" if draft_ref else
                ("；".join(plan["blocks"]) if plan["blocks"] else "核对收货仓、数量和金额后可拟采购草稿"),
@@ -396,6 +408,8 @@ def run_agent_12(db: Session, user: UserContext, params: dict) -> AIScenarioResp
                   "pending_review_qty", "daily_sales", "total_lead_time_days", "overseas_available",
                   "freshness", "shared_supply", "receiving_ids", "packing", "boxes")},
                   "decision_date": plan["decision_date"], "historical": plan["historical"],
+                  "demand_scope": plan["demand_scope"], "overseas_cover_days": plan["overseas_cover_days"],
+                  "continuous_gap_days": plan["continuous_gap_days"],
                   "overdue_qty": plan["overdue_qty"], "overdue_scenarios": overdue_scenarios(plan),
                   "projection": projection, "strategy": analysis, "recommendation_id": rec_id, "supplier": scorecard,
                   "sales_windows": plan["sales_windows"], "investigation": report},

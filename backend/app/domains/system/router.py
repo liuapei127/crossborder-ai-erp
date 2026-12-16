@@ -55,7 +55,8 @@ def _visible(user: UserContext):
 def _profile(db, user):
     count = db.scalar(select(func.count()).select_from(HandoffTodo).where(
         _visible(user), HandoffTodo.is_read.is_(False)))
-    return {"demo": True, **asdict(user), "can_view_cost": user.can_view_cost,
+    from app.core.config import settings
+    return {"demo": settings.local_demo, **asdict(user), "can_view_cost": user.can_view_cost,
             "can_view_money": user.can_view_money, "unread_todo_count": count}
 
 
@@ -72,6 +73,9 @@ class Login(BaseModel):
 
 @router.post("/auth/login")
 def login(body: Login, db: Session = Depends(get_db)):
+    from app.core.config import settings
+    if not settings.local_demo:
+        raise HTTPException(403, "演示登录未开放")
     employee = find_employee(db, body.username)
     disabled = employee is not None and employee.status != "active"
     failed = not employee or disabled or employee.password != body.password
@@ -279,7 +283,13 @@ def resolve(todo_id: str, db: Session = Depends(get_db), user: UserContext = Dep
     return {"demo": True, "ok": True, "id": todo.id, "status": todo.status, "item": todo}
 
 
-@router.post("/reset-demo-data")
+def _demo_only():
+    from app.core.config import settings
+    if not settings.local_demo:
+        raise HTTPException(403, "演示重置未开放")
+
+
+@router.post("/reset-demo-data", dependencies=[Depends(_demo_only)])
 def reset_demo_data(_actor: UserContext = Depends(_admin), db: Session = Depends(get_db)):
     from app.seed import reset_and_seed
 

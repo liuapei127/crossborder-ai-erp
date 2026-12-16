@@ -6,6 +6,7 @@ from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.ai.llm import get_qwen_chat_model
+from app.core.config import settings
 from app.ai.schemas import GraphStepTrace
 
 VIEWS = {'需求': ('daily', 'cover', 'gap'), '库龄': ('aged', 'unknown', 'slow'),
@@ -86,7 +87,7 @@ def investigate(rows, trace):
     graph.add_edge('inspect', 'choose')
     try:
         result = graph.compile().invoke(dict(evidence={}, choice={}, result=''), {'recursion_limit': 7})
-        return 'qwen:' + model_name, result['result']
+        return settings.model_label(model_name), result['result']
     except Exception as exc:
         trace.append(GraphStepTrace(node='fallback', status='fallback',
             summary=f'{model_name} · {type(exc).__name__} · {int((monotonic()-started)*1000)} ms'))

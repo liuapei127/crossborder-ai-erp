@@ -53,7 +53,7 @@ class Feedback(BaseModel):
         return (self.store, self.order, self.sku)
 
 
-def collect(db, user: UserContext, scope: Scope, legacy=False):
+def collect(db, user: UserContext, scope: Scope, legacy=False, *, totals=None):
     user.require_module_access("rma")
     if scope.store_id:
         user.require_store_access(scope.store_id)
@@ -92,32 +92,33 @@ def collect(db, user: UserContext, scope: Scope, legacy=False):
     start = end - timedelta(days=scope.days - 1)
     rows = []
     links = {}
-    for src, (stmt, ts, model) in queries.items():
-        if not legacy:
-            stmt = stmt.where(ts >= start - timedelta(days=scope.days), ts < end + timedelta(days=1)).limit(37)
-        for row, code in db.execute(stmt.order_by(ts.desc(), model.id)):
-            if not legacy and len(rows) >= 36:
-                raise ValueError("两期合计超过 36 条，请缩短日期或按店铺、SKU、来源分组核对")
-            data = dict(eid=f"E{len(rows)+1}", store=row.store_id, sku=code, source=src,
-                        day=getattr(row, ts.key).date(), reported_at=getattr(row, ts.key), status=row.status)
-            if src == "return":
-                balanced = (row.received_qty > 0 and row.status in {"received", "closed"}
-                            and min(row.qc_sellable_qty, row.qc_damaged_qty, row.hold_qty or 0) >= 0
-                            and row.received_qty <= row.requested_qty
-                            and row.qc_sellable_qty + row.qc_damaged_qty + (row.hold_qty or 0) == row.received_qty)
-                data.update(number=row.return_no, text=excerpt(row.customer_comment),
-                            reason=row.reason_category if row.reason_category in ENUM else "unclassified",
-                            requested=row.requested_qty,
-                            damaged=row.qc_damaged_qty if balanced and row.received_qty > (row.hold_qty or 0) else None)
-            elif src == "review":
-                data.update(number=row.review_no, text=excerpt(row.content), rating=row.rating,
-                            reason=row.topic if row.topic in ENUM else "unclassified")
-            else:
-                data.update(number=row.ticket_no, text=excerpt(row.customer_message), subject=excerpt(row.subject))
-            item = Feedback(**data)
-            if getattr(row, "order_id", None) and code:
-                links[item.eid] = row.order_id
-            rows.append(item)
+    if legacy:
+        selected = ((src, ts, row, code) for src, (stmt, ts, model) in queries.items()
+                    for row, code in db.execute(stmt.order_by(ts.desc(), model.id)))
+    else:
+        from .volume import documents
+        selected = documents(db, queries, start, end, scope.days, totals, ENUM)
+    for src, ts, row, code in selected:
+        data = dict(eid=f"E{len(rows)+1}", store=row.store_id, sku=code, source=src,
+                    day=getattr(row, ts.key).date(), reported_at=getattr(row, ts.key), status=row.status)
+        if src == "return":
+            balanced = (row.received_qty > 0 and row.status in {"received", "closed"}
+                        and min(row.qc_sellable_qty, row.qc_damaged_qty, row.hold_qty or 0) >= 0
+                        and row.received_qty <= row.requested_qty
+                        and row.qc_sellable_qty + row.qc_damaged_qty + (row.hold_qty or 0) == row.received_qty)
+            data.update(number=row.return_no, text=excerpt(row.customer_comment),
+                        reason=row.reason_category if row.reason_category in ENUM else "unclassified",
+                        requested=row.requested_qty,
+                        damaged=row.qc_damaged_qty if balanced and row.received_qty > (row.hold_qty or 0) else None)
+        elif src == "review":
+            data.update(number=row.review_no, text=excerpt(row.content), rating=row.rating,
+                        reason=row.topic if row.topic in ENUM else "unclassified")
+        else:
+            data.update(number=row.ticket_no, text=excerpt(row.customer_message), subject=excerpt(row.subject))
+        item = Feedback(**data)
+        if getattr(row, "order_id", None) and code:
+            links[item.eid] = row.order_id
+        rows.append(item)
     if links:
         # A document number in prose or a similar message is never a linkage key.
         stmt = select(SalesOrder.id, SalesOrder.store_id, SKU.sku_code, SalesOrder.order_no).join(

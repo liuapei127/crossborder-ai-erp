@@ -46,6 +46,7 @@ from app.ai.rag.library import catalog, current, search_library, visible
 from app.ai.registry import agent_registry, tool_registry
 from app.ai.schemas import AIScenarioResponse
 from app.core.audit import write_audit_log
+from app.ai import meter
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import UserContext, get_current_user
@@ -127,7 +128,7 @@ def _record_trace(
     response: AIScenarioResponse,
     latency_ms: int,
 ) -> str:
-    trace_id = f"tr-{uuid.uuid4().hex[:12]}"
+    trace_id = response.trace_id or f"tr-{uuid.uuid4().hex[:12]}"
     response.trace_id = trace_id
     # A past trace must not serve cached excerpts after the document is withdrawn.
     managed = any(e.source_type == "rag_document" and e.source_id.startswith("kb_") for e in response.evidence)
@@ -169,6 +170,29 @@ def _record_trace(
         from app.domains.catalog.product_review import compact
         trace_response = compact(response)
         stored_input = {k: input_payload.get(k) for k in ("sku_code", "store_id", "warehouse_id")}
+    if not settings.local_demo:
+        stored_input = {k: stored_input[k] for k in ('session_id', 'sku_code', 'store_id', 'warehouse_id') if k in stored_input}
+        stored_input.update(_role=user.role, _scope=chat_history.scope_key(user))
+        summary = '分析已完成，请按当前权限重新查询' if response.success else '请求未完成'
+        # Keep only the review preconditions for the two human confirmation workflows.
+        # Public history still receives a placeholder; no source text or raw model prompt.
+        redacted = chat_history.placeholder(trace_id, summary)
+        if scenario == "product_enrichment" and trace_response.product_analysis:
+            report = trace_response.product_analysis
+            for field in report["fields"].values():
+                proof = field["proof"]
+                if proof:
+                    field["proof"] = {"kind": proof["kind"], "value": proof["value"],
+                                      "digest": sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest()}
+            redacted.product_analysis = report
+            redacted.data_as_of = response.data_as_of
+        if scenario == "listing_optimization" and response.listing_analysis:
+            from app.domains.catalog.listing_optimization.facts import digest
+            source = response.listing_analysis
+            redacted.listing_analysis = {k: source[k] for k in
+                ("tools", "signals", "field_refs", "reasons", "risks", "changes")}
+            redacted.listing_analysis["target_digest"] = digest(source["target"])
+        trace_response = redacted
     response_json = trace_response.model_dump_json()
     if scenario in {"inventory_health", "sales_anomaly", "ad_diagnosis", "supplier_evaluation", "logistics_eta_risk"} and len(response_json.encode()) > 65_535:
         # Keep the live response intact. Audit summaries fit MySQL TEXT even for many windows.
@@ -206,6 +230,13 @@ def _record_trace(
     return trace_id
 
 
+@router.get('/usage')
+def usage(day: str = '', agent: str = '', model: str = '', trace: str = '', user=Depends(get_current_user)):
+    if user.role != 'admin' or not user.explicit_identity:
+        raise HTTPException(403, '仅管理员可查看用量')
+    return {'channel': settings.channel_status, 'items': meter.report(day, agent, model, trace)}
+
+
 @router.get("/registry")
 def get_ai_registry(_user: UserContext = Depends(get_current_user)):
     chunk_count = hybrid_rag.ensure_indexed()
@@ -216,7 +247,7 @@ def get_ai_registry(_user: UserContext = Depends(get_current_user)):
         "demo": True,
         "qwen_enabled": settings.qwen_enabled,
         "llm_model": settings.llm_model if settings.qwen_enabled else "deterministic-fallback",
-        "llm_base_url": settings.llm_base_url,
+        "model_status": settings.channel_status,
         "rag_indexed_chunks": chunk_count,
         "rag_backend": hybrid_rag.status(),
         "agents": agent_registry.list_metadata(),
@@ -362,11 +393,24 @@ def run_ai_scenario(
                 raise PermissionError("该 SKU 不在授权店铺范围")
         if scenario_key in {"return_insights", "logistics_eta_risk"}:
             db.rollback()  # The investigation uses short-lived read sessions during inference.
+        if not settings.local_demo:
+            user.require_scenario(scenario_key)
         if scenario_key == "morning_brief":
             db.rollback()
+        request = meter.Request(scenario_key)
+        token = meter.active.set(request)
+        state = 'failed'
+        try:
             resp = agent.handler(db=db, user=user, params=params)
-        else:
-            resp = agent.handler(db=db, user=user, params=params)
+            resp.trace_id = request.trace
+            adopted = bool(request.calls > request.failures and (resp.model_used or '').startswith(('qwen:', 'mock:')))
+            state = ('budget' if request.blocked else 'failed' if not resp.success else 'ok' if adopted
+                     else 'fallback' if request.calls else 'rules')
+            resp.model_audit = dict(channel=settings.channel_status, calls=request.calls, failures=request.failures,
+                                    adopted=adopted, state=state)
+        finally:
+            meter.active.reset(token)
+            request.record(0, '', 0, int((time.perf_counter()-t0)*1000), state)
     except PermissionError as exc:
         db.rollback()
         write_audit_log(db, user_id=user.user_id, action="ai.permission_denied", result="denied",

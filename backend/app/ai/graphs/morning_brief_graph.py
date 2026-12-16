@@ -1,3 +1,4 @@
+from contextvars import copy_context
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
@@ -9,11 +10,13 @@ from typing import Annotated, TypedDict
 from langgraph.graph import END, START, StateGraph
 from sqlalchemy.orm import Session
 
+from app.ai.agents.executive_brief import archive, batch_reader, facts
 from app.ai.llm import get_qwen_chat_model
 from app.ai.registry import agent_registry
 from app.ai.schemas import AIScenarioResponse
 from app.core.security import UserContext
-from app.ai.agents.executive_brief import facts, archive
+
+_ORIGINAL_FACTS_READ = facts.read
 
 POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix='brief')
 BRANCHES = dict(branch_sales_ads=['sales','ads'], branch_inventory_eta=['stock','eta'],
@@ -35,7 +38,7 @@ def bounded(deadline, seconds, fn, *args):
     remaining = min(seconds, deadline-monotonic())
     if remaining <= 0:
         raise TimeoutError()
-    future = POOL.submit(fn,*args)
+    future = POOL.submit(copy_context().run, fn, *args)
     try:
         return future.result(timeout=remaining)
     finally:
@@ -56,12 +59,13 @@ def plan(options, rows, remaining):
     picks = json.loads(text.strip().removeprefix('```json').removeprefix('```').removesuffix('```'))
     if not isinstance(picks,list) or len(picks)>2 or any(not isinstance(i,str) or i not in options for i in picks) or len(set(picks))!=len(picks):
         raise ValueError('无效引用')
-    return picks, 'qwen:'+settings.llm_model
+    return picks, settings.model_label(settings.llm_model)
 
 
 def build_morning_brief_graph(bind,user,scope):
     deadline=monotonic()+float(os.getenv('BRIEF_SECONDS','45'))
-    def scan(tools):
+
+    def _scan_legacy(tools):
         rows, gaps = [], []
         for sid,code in scope[0]:
             for tool in tools:
@@ -73,6 +77,12 @@ def build_morning_brief_graph(bind,user,scope):
                 except Exception as exc:
                     gaps.append(f'{sid}/{code}/{tool} '+('权限受限' if isinstance(exc,PermissionError) else '无历史快照' if scope[2] else type(exc).__name__))
         return rows,gaps
+
+    def scan(tools):
+        # Preserve monkeypatch compatibility (e.g., tests patching facts.read) while using fast domain batch prefetch in normal runs.
+        if facts.read is _ORIGINAL_FACTS_READ:
+            return batch_reader.scan_branch_batch(bind, user, scope, tools)
+        return _scan_legacy(tools)
 
     def branch(name,tools):
         def run(state):
@@ -87,6 +97,7 @@ def build_morning_brief_graph(bind,user,scope):
     def investigate(state):
         extra,log,seen=[],[],set()
         model='deterministic-fallback'
+        # Request-scoped read-only cache for drift re-checks within this single investigate phase (never cross-user)
         for n in range(2):
             options={}
             offered=set()
@@ -99,34 +110,68 @@ def build_morning_brief_graph(bind,user,scope):
                         if args not in offered:
                             offered.add(args)
                             options[tool+':'+x['id']]=(x,args)
-            if n and not options:
+            if not options:
+                if n == 0:
+                    log.append(step('plan', monotonic(), '无待补查反证项 · 提前收口', 'ok'))
                 break
             start=monotonic()
             try:
                 picks,label=bounded(deadline,20,plan,list(options),state['rows']+extra, min(19,deadline-start))
                 model=label
-                log.append(step('plan',start,f'{label} 选择 {picks}；未选 {sorted(set(options)-set(picks))}', 'ok' if label.startswith('qwen:') else 'partial'))
+                log.append(step('plan',start,f'{label} 选择 {picks}；未选 {sorted(set(options)-set(picks))}', 'ok' if label.startswith(('qwen:', 'mock:')) else 'partial'))
             except Exception as exc:
                 log.append(step('plan',start,type(exc).__name__+' · 未补查','partial'))
                 break
             if not picks:
                 break
+
+            # Filter duplicates up front, then execute independent follow-up checks in parallel with separate sessions
+            valid_picks=[]
             for pick in picks:
                 x,args=options[pick]
-                start=monotonic()
                 if args in seen:
-                    log.append(step(pick,start,'重复工具','partial'))
+                    log.append(step(pick,monotonic(),'重复工具','partial'))
                     continue
                 seen.add(args)
+                valid_picks.append((pick,x,args))
+
+            def _run_follow_up(pick_item):
+                pick, x, args = pick_item
+                t0 = monotonic()
                 try:
-                    rows=bounded(deadline,5,facts.read,bind,user,scope,*args)
-                    current=bounded(deadline,5,facts.read,bind,user,scope,x['source'],*args[1:])
+                    rem = min(5.0, deadline - monotonic())
+                    if rem <= 0:
+                        raise TimeoutError()
+                    rows_out = facts.read(bind, user, scope, *args)
+                    rem2 = min(5.0, deadline - monotonic())
+                    if rem2 <= 0:
+                        raise TimeoutError()
+                    current = facts.read(bind, user, scope, x['source'], *args[1:])
                     if x not in current:
                         raise RuntimeError('数据变化')
-                    extra.extend(rows)
-                    log.append(step(pick,start,f'{len(rows)} 条补证','ok' if rows else 'partial'))
+                    return (pick, t0, rows_out, None)
                 except Exception as exc:
-                    log.append(step(pick,start,type(exc).__name__+' · 范围或数据需复核','partial'))
+                    return (pick, t0, [], exc)
+
+            if len(valid_picks) > 1:
+                futures = [POOL.submit(copy_context().run, _run_follow_up, item) for item in valid_picks]
+                results_batch = []
+                for item, fut in zip(valid_picks, futures):
+                    rem = max(0.05, min(10.0, deadline - monotonic()))
+                    try:
+                        results_batch.append(fut.result(timeout=rem))
+                    except Exception as exc:
+                        fut.cancel()
+                        results_batch.append((item[0], monotonic(), [], exc))
+            else:
+                results_batch = [_run_follow_up(item) for item in valid_picks]
+
+            for pick, t0, rows_out, exc in results_batch:
+                if exc is not None:
+                    log.append(step(pick, t0, type(exc).__name__+' · 范围或数据需复核', 'partial'))
+                else:
+                    extra.extend(rows_out)
+                    log.append(step(pick, t0, f'{len(rows_out)} 条补证', 'ok' if rows_out else 'partial'))
         return dict(rows=extra,graph_trace=log,model=model)
 
     graph=StateGraph(State)

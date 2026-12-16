@@ -6,10 +6,10 @@ from math import ceil
 
 from sqlalchemy import func, select
 
-from app.domains.inventory import operations as ops, resale
+from app.domains.inventory import demand as fba, operations as ops, resale
 from app.domains.procurement import allocation, markets, projection, service
 from app.models.entities import (
-    InventoryBalance, InventoryBatch, PurchaseOrder, SalesOrder, SalesOrderItem, SKU, Warehouse,
+    InventoryBalance, InventoryBatch, PurchaseOrder, SKU, Warehouse,
     FbaShipmentPlan, FbaShipmentPlanItem, ReturnOrder,
 )
 
@@ -60,45 +60,19 @@ def lots(db, user, row, today):
 
 
 def demand(db, user, sku, rows, stores, today, window):
-    network = {r['warehouse_id']: r for r in rows}
-    for store in stores:
-        user.require_store_access(store.id)
-        candidates = [r for r in rows if r['stock_pool'] == 'B_FBA'
-                      and r['warehouse_type'] == 'fba_' + store.marketplace.lower()
-                      and ops.FBA_SETTLEMENT_STORES.get(r['warehouse_id'], store.id) == store.id]
-        if not candidates:
+    warehouses = [db.get(Warehouse, r["warehouse_id"]) for r in rows]
+    facts = fba.by_warehouse(db, user, sku.id, warehouses, today, window,
+                             stores[0].id if len(stores) == 1 else None)
+    for r in rows:
+        fact = facts.get(r["warehouse_id"])
+        if not fact:
             continue
-        orders = service.eligible_sales().where(SalesOrder.store_id == store.id,
-            SalesOrder.order_date <= today).subquery()
-        first, last = db.execute(select(func.min(orders.c.order_date), func.max(orders.c.order_date))).one()
-        end, samples, state = markets.sales_calendar(db, orders, [store.id], today, first, last, window, sku.id)
-        weights = allocation._routes(db, sku.id, store, network, end)
-        history = db.scalar(select(SalesOrderItem.id).join(orders, orders.c.id == SalesOrderItem.order_id)
-            .where(SalesOrderItem.sku_id == sku.id, orders.c.fulfillment_channel == 'fba',
-                   SalesOrderItem.ordered_qty > 0, SalesOrderItem.unit_price > 0).limit(1))
-        for r in candidates:
-            if not history and len(state['confirmed_zero_days'].get(store.id, [])) < window:
-                r['issues'].append('商品无销售历史，未证实零动销')
-            r['samples'].append(dict(store=store.id, through=state['through'], status=state['status'],
-                                     missing=state['gaps'].get(store.id, [])))
-            if r['warehouse_id'] not in weights:
-                r['issues'].append('缺分仓发货依据')
-            if len({s['through'] for s in r['samples']}) > 1:
-                r['issues'].append('多店销量截止日不一致')
-            if state['status'] in ('missing', 'expired') or state['gaps'] or state['sync_alerts'] or len(samples[window]) < window:
-                r['issues'].append('销量过期、同步异常或样本不足')
-        if not weights:
-            continue
-        for n, dates in samples.items():
-            qty = int(db.scalar(select(func.sum(SalesOrderItem.ordered_qty)).join(
-                orders, orders.c.id == SalesOrderItem.order_id).where(
-                orders.c.fulfillment_channel == 'fba', orders.c.order_date.in_(dates),
-                SalesOrderItem.sku_id == sku.id, SalesOrderItem.ordered_qty > 0,
-                SalesOrderItem.unit_price > 0)) or 0)
-            for wid, part in allocation.split(qty, weights).items():
-                r = network[wid]
-                r['sales'][str(n)] += part
-                r['days'][str(n)] = min(len(dates), r['days'].get(str(n), n))
+        for key in ("samples", "sales", "days"):
+            r[key] = fact[key]
+        r["issues"].extend(fact["issues"])
+        if fact["observed"] < window:
+            r["issues"].append("销量过期、同步异常或样本不足")
+        r["issues"] = list(dict.fromkeys(r["issues"]))
     totals = {r['warehouse_id']: r['sales'][str(window)] for r in rows if r['samples'] and not r['issues']}
     safety = allocation.split(sku.safety_stock, totals) if sum(totals.values()) else {}
     for r in rows:
@@ -116,6 +90,7 @@ def demand(db, user, sku, rows, stores, today, window):
         if daily:
             cover = Decimal(max(0, r['available']) * window) / totals[wid]
             r['cover'] = float(round(cover, 1))
+            r['legacy_low'] = cover < 7
             if cover < 365:
                 r['risk_date'] = str(today + timedelta(days=int(cover)))
         r['target'] = [ceil(totals[wid] * n / window) + r['safety'] for n in (14, 30)]
@@ -144,7 +119,7 @@ def supply(db, user, r, balance, today, store):
         events.append(('已锁待发', qty, plan.planned_eta))
     for ref, qty, eta in events:
         days = (eta - today).days if eta else None
-        reason = ('不一致' if not matched else '缺 ETA' if days is None else '逾期' if days < 0
+        reason = ('不一致' if not matched else '缺 ETA' if days is None else '逾期' if days <= 0
                   else '超期到达' if days > 30 else '抵扣')
         if reason in ('逾期', '缺 ETA'):
             r['issues'].append(reason + '，交 07 复核')
@@ -168,7 +143,7 @@ def snapshot(db, user, params):
         raise ValueError('窗口仅支持 7、14、30 天')
     from app.ai.graphs.copilot_graph import sku_in_scope
     from .plans import compare, matches
-    _, base = ops.balances(db, user, code)
+    _, base = ops.balances(db, user, code, physical_only=True)
     groups = defaultdict(list)
     for r in sorted(base, key=lambda x: (x['sku_code'], x['warehouse_id'])):
         groups[r['sku_id']].append(r)
@@ -193,8 +168,8 @@ def snapshot(db, user, params):
                 continue
             r.update(samples=[], issues=[], sales=defaultdict(int), days={}, events=[], incoming=0,
                      target=None, cover=None, daily=None, risk_date=None, gap=None, moves=[])
-            legacy_cover = r.pop('cover_days')
-            r['legacy_low'] = r['stock_pool'] == 'B_FBA' and legacy_cover is not None and legacy_cover < 7
+            r.pop('cover_days')
+            r['legacy_low'] = False
             r.pop('recent_daily_sales')
             if wh.status != 'active':
                 r['issues'].append('仓库停用')

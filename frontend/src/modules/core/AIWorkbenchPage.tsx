@@ -1,4 +1,5 @@
 import { TransferActions } from "../inventory/TransferActions";
+import { UsageTable } from "../../UsageTable";
 import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { KnowledgeCenter } from "./KnowledgeCenter";
 import { IndexDialog, BatchPanel } from "./WorkbenchTools";
@@ -716,6 +717,10 @@ export function AIWorkbenchPage({
             <button className="v-button" onClick={()=>setTab("traces")}>查看执行记录</button>
             {profile?.can_view_cost && profile.can_view_money &&
               <button className="v-button" onClick={()=>document.getElementById("executive-brief")?.scrollIntoView()}>经营晨报 ↓</button>}
+            {isAdmin && <button className="v-button" onClick={() => {
+              const panel = document.querySelector<HTMLDetailsElement>("#model-usage");
+              if (panel) { panel.open = true; panel.scrollIntoView({block:"start"}); }
+            }}>模型用量与参考费用 ↓</button>}
           </div>
           {coordCases.length > 0 && (
             <div className="space-y-3">
@@ -848,6 +853,7 @@ export function AIWorkbenchPage({
             /></div>
           )}
 
+          {isAdmin && <UsageTable key={`usage-${userVersion}`}/>}
           <div id="agent-list">
             <Card>
               <CardHeader className="flex flex-wrap items-center justify-between gap-2">

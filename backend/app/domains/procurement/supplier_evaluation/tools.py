@@ -173,6 +173,9 @@ def run_investigation_tool(
                     "summary": f"Agent 12 补货测算受限或未就绪：{exc}",
                     "data": {"agent12_unavailable": str(exc)},
                 }
+        if not plan["demand_scope"]["resolved"]:
+            return {"summary": "Agent 12 供需待核，暂不可交接。" + "；".join(plan["blocks"]),
+                    "data": {"blocks": plan["blocks"], "plan_hash": plan["plan_hash"]}}
         summary = (
             f"Agent 12（{plan['decision_date']}）：日均销量 {plan['daily_sales']} 件，"
             f"海外可用 {plan['overseas_available']} 件，国内可用 {plan['domestic_available']} 件，"

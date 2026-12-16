@@ -18,7 +18,7 @@ from app.core.database import get_db
 from app.models.entities import TrackingNode
 from app.core.security import UserContext, get_current_user
 from app.domains.finance_rma.service import record_cash_entry, sync_return_tasks
-from app.domains.inventory import operations as ops, service
+from app.domains.inventory import operations as ops, return_units, service
 from app.domains.system.router import create_handoff_todo
 from app.models.entities import (
     SKU, FbaPackingBox, FbaShipmentPlan, FbaShipmentPlanItem, FreightBill, HandoffTodo,
@@ -205,6 +205,7 @@ def qc_workbench(db: DB, user: Actor):
 
 
 class QCReceive(BaseModel):
+    return_scan: return_units.Scan | None = None
     sellable_qty: Qty = 0
     damaged_qty: Qty = 0
     hold_qty: Qty = 0
@@ -233,27 +234,34 @@ def qc_receive(return_id: str, body: QCReceive, db: DB, user: Actor):
                 or t.warehouse_id != wh for t in txns)
                 or {t.request_key: t.qty_delta for t in txns} != {k: v for k, v in keys.items() if v}):
             raise HTTPException(400, "request_key 已用于其他质检参数")
+        return_units.replay(db, user, ret, txns, body.return_scan)
     else:
         if ret.status not in ("authorized", "received"):
             raise HTTPException(400, "当前退货单状态不可收货")
         if total > ret.requested_qty - ret.received_qty:
             raise HTTPException(400, "实收数量超过退货单剩余待收数量")
+        ret.warehouse_id = wh
+        resolved = return_units.resolve(db, user, ret, body.return_scan, quantities)
         common = dict(user=user, sku_id=ret.sku_id, warehouse_id=wh, ref_id=ret.return_no)
         if body.sellable_qty + body.damaged_qty:
-            txns, _, _ = service.post_return_inbound(
+            txns, _, duplicate = service.post_return_inbound(
                 db, **common, sellable_qty=body.sellable_qty, damaged_qty=body.damaged_qty,
                 request_key=body.request_key,
             )
+            if duplicate:
+                raise HTTPException(409, "质检请求键冲突")
             if body.note:
                 for txn in txns:
                     txn.note = body.note
         if body.hold_qty:
-            txn, _, _ = service.post_inbound(
+            txn, _, duplicate = service.post_inbound(
                 db, **common, qty=body.hold_qty, ref_type="return_order", qc_status="hold",
                 request_key=f"{body.request_key}:hold", note=body.note or "退货待检入库",
             )
+            if duplicate:
+                raise HTTPException(409, "质检请求键冲突")
             txns.append(txn)
-        ret.warehouse_id = wh
+        return_units.record(db, user, ret, txns, resolved)
         ret.received_qty += total
         ret.qc_sellable_qty += body.sellable_qty
         ret.qc_damaged_qty += body.damaged_qty

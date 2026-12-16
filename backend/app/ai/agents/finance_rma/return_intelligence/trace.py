@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from sqlalchemy import inspect, select, text
 
 from app.domains.finance_rma.service import visible
+from app.domains.inventory import outbound_lots, resale, return_units
 from app.models.entities import (
     InventoryBatch as Batch, InventoryTransaction as Tx, PurchaseOrder as PO, PurchaseOrderItem as Line,
     PurchaseReceipt as Receipt, PurchaseReceiptItem as QC, Refund, ReturnOrder, SalesOrder, SalesOrderItem,
@@ -15,11 +16,32 @@ from .feedback import collect, parse
 from .model import REFUNDS, TRACE
 
 
+class Returned(BaseModel):
+    ref: str
+    return_no: str
+    status: Literal["已确认", "候选"]
+    quantity: int
+    initial_qc: str
+    qc_txn: str
+
+
 class Chain(BaseModel):
+    returned: list[Returned] | None = None
     status: Literal["已确认", "候选", "缺少关联"]
     refs: list[str]
     detail: str
     next_step: str
+    shipment: str | None = None
+    batch_no: str | None = None
+    quantity: int | None = None
+    purchase_order: str | None = None
+    supplier: str | None = None
+    receipt: str | None = None
+    outbound: str | None = None
+    inbound: str | None = None
+    order_item: str | None = None
+    resale_qty: int | None = None
+    resale_receipts: list[str] | None = None
 
 
 def allowed(user):
@@ -68,11 +90,20 @@ def allocation(db, txn):
 
 
 def lots(db, user, scope):
+    return trace_rows(db, user, current(db, user, scope, TRACE))
+
+
+def trace_rows(db, user, rows):
+    """Verify scoped feedback already selected by a trusted domain reader."""
+    if TRACE not in allowed(user):
+        raise PermissionError("当前岗位无权查询批次")
+    rows = [row for row in rows if row.order]
     groups = {}
-    for row in current(db, user, scope, TRACE):
-        groups.setdefault(row.key, []).append(row.eid)
+    verified = {}  # request-local only, never serialized or sent to the model
+    for row in rows:
+        groups.setdefault(row.key, {})[row.eid] = row.reported_at
     result = []
-    for (store, order, sku), refs in groups.items():
+    for (store, order, sku), reported in groups.items():
         user.require_store_access(store)
         lines = db.execute(select(SalesOrder.id, SalesOrderItem.id, SKU.id, SalesOrderItem.shipped_qty)
                            .join(SalesOrderItem, SalesOrderItem.order_id == SalesOrder.id)
@@ -88,16 +119,79 @@ def lots(db, user, scope):
             stmt = stmt.where(Shipment.warehouse_id.in_(user.allowed_warehouse_ids))
         shipments = db.scalars(stmt.order_by(Shipment.id)).all()
         prefix = f"{order} · {sku} · 订单行 " + "、".join(x[1] for x in lines)
-        if not shipments:
-            result.append(Chain(refs=refs, status="缺少关联", detail=prefix + " · 无可核实发货单",
+        unmatched = [eid for eid, at in reported.items() if not any(s.created_at <= at for s in shipments)]
+        if unmatched:
+            result.append(Chain(refs=unmatched, status="缺少关联", detail=prefix + " · 反馈前无可核实发货单",
                                 next_step="补订单行对应的发货单、出库流水与仓库授权"))
         for ship in shipments:
-            result.append(trace_shipment(db, user, ship, order, refs, prefix,
-                         len(shipments) == len(lines) == 1 and lines[0][3] == ship.qty))
+            refs = [eid for eid, at in reported.items() if ship.created_at <= at]
+            if not refs:
+                continue
+            result.extend(trace_shipment(db, user, ship, order, refs, prefix,
+                                         {line[1]: line[3] for line in lines},
+                                         len(shipments) == len(lines) == 1 and lines[0][3] == ship.qty, reported, verified))
+    for row in rows:
+        if row.source == "return":
+            attach_returns(db, user, row, [c for c in result if row.eid in c.refs and c.batch_no], verified)
     return result
 
 
-def trace_shipment(db, user, ship, order, refs, prefix, unique):
+def attach_returns(db, user, row, chains, verified):
+    """Only this RMA's own receipt can prove the units returned against a sales pick."""
+    if not chains:
+        return
+    ret = db.scalar(select(ReturnOrder).join(SalesOrder, SalesOrder.id == ReturnOrder.order_id)
+                    .join(SKU, SKU.id == ReturnOrder.sku_id).where(
+                        ReturnOrder.return_no == row.number, ReturnOrder.store_id == row.store,
+                        SalesOrder.store_id == row.store, SalesOrder.order_no == row.order,
+                        SKU.sku_code == row.sku))
+    if not ret or not ret.received_qty or ret.status not in ("received", "closed"):
+        return
+    user.require_store_access(ret.store_id)
+    user.require_warehouse_access(ret.warehouse_id)
+    txns = db.scalars(select(Tx).where(
+        Tx.ref_type == "return_order", Tx.ref_id == ret.return_no,
+        Tx.sku_id == ret.sku_id, Tx.warehouse_id == ret.warehouse_id,
+        Tx.txn_type.in_(return_units.KINDS.values())).order_by(Tx.id)).all()
+    labels = {"damaged": "次品隔离", "sellable": "良品可售", "hold": "待检复核"}
+    evidence = {}
+    try:
+        if not (0 < ret.received_qty <= ret.requested_qty and
+                ret.received_qty == ret.qc_sellable_qty + ret.qc_damaged_qty + (ret.hold_qty or 0) and
+                ret.received_qty == sum(t.qty_delta for t in txns)):
+            raise ValueError("实收与流水件数不符")
+        for txn in txns:
+            entry = return_units.inbound(db, user, ret, txn)
+            if not entry:
+                continue
+            events = outbound_lots.serial_events(db, "ship", (x.cycle for x in entry.links))
+            for link in entry.links:
+                pair = verified.get((link.outbound_id, link.batch_id))
+                if not pair:
+                    continue
+                outgoing, pick = pair
+                if not return_units.verify_pick(events, outgoing, pick, link):
+                    raise ValueError("实物标识与发货不一致")
+                key = (outgoing.txn_no, pick.batch_no, txn.txn_no, bool(link.serial_hash))
+                if key not in evidence:
+                    evidence[key] = Returned(ref=row.eid, return_no=row.number, quantity=0,
+                        status="已确认" if link.serial_hash else "候选",
+                        initial_qc=labels[return_units.bucket(txn)], qc_txn=txn.txn_no)
+                evidence[key].quantity += 1
+    except ValueError:
+        for chain in chains:
+            chain.next_step += f" {row.eid} 退件凭证冲突，请核对面单、序列号及原始质检流水。"
+        return
+    for chain in chains:
+        hits = [v for k, v in evidence.items() if k[:2] == (chain.outbound, chain.batch_no)]
+        if hits and sum(x.quantity for x in hits) <= chain.quantity:
+            chain.returned = (chain.returned or []) + hits
+            chain.next_step = ("仅列本批已核对的退件记录，其他件待核。初检结果不代表最终复检或供应商责任。"
+                               if any(x.status == "已确认" for x in chain.returned)
+                               else "仅面单和批号相符，缺少逐件序列号。请复核实物，不能据此判责。")
+
+
+def trace_shipment(db, user, ship, order, refs, prefix, line_qty, unique, reported, verified):
     wh, sid = ship.warehouse_id, ship.sku_id
     user.require_warehouse_access(wh)
     detail = f"{prefix} → {wh} / {ship.shipment_no}"
@@ -105,8 +199,74 @@ def trace_shipment(db, user, ship, order, refs, prefix, unique):
         Tx.ref_id == order, Tx.txn_type == "sales_outbound", Tx.warehouse_id == wh,
         Tx.sku_id == sid, Tx.qty_delta == -ship.qty, Tx.qty_delta < 0))
     if not txn:
-        return Chain(refs=refs, status="缺少关联", detail=detail, next_step="补同幂等键、同仓、同数量销售出库流水")
+        return [Chain(refs=refs, status="缺少关联", detail=detail, next_step="补同幂等键、同仓、同数量销售出库流水")]
+    late = [eid for eid in refs if txn.created_at > reported[eid]]
+    pending = [Chain(refs=late, status="缺少关联", detail=detail,
+                     next_step="出库过账晚于反馈，请核对发货时间")] if late else []
+    matching = [eid for eid in refs if eid not in late]
+    if matching:
+        pending.extend(trace_posting(db, user, ship, txn, order, matching, detail, line_qty, unique, verified))
+    return pending
+
+
+def trace_posting(db, user, ship, txn, order, refs, detail, line_qty, unique, verified):
+    wh, sid = ship.warehouse_id, ship.sku_id
     detail += f" → {txn.txn_no}"
+    try:
+        manifest = outbound_lots.read(db, user, ship, txn)
+    except ValueError:
+        return [Chain(refs=refs, status="缺少关联", detail=detail, next_step="出库分配凭证冲突，请核对原始流水及审计指纹")]
+    if manifest is not None:
+        if line_qty.get(manifest.line_id, 0) < ship.qty:
+            return [Chain(refs=refs, status="缺少关联", detail=detail, next_step="分配行或已发数量冲突，请核对销售明细")]
+        head = f"{order} · 订单行 {manifest.line_id} → {wh} / {ship.shipment_no} → {txn.txn_no}"
+        common = dict(refs=refs, shipment=ship.shipment_no, outbound=txn.txn_no, order_item=manifest.line_id)
+        result = []
+        if manifest.unbatched_qty:
+            result.append(Chain(**common, status="缺少关联", quantity=manifest.unbatched_qty, detail=head,
+                          next_step="无批号库存出库，需补退件照片、原箱标签和仓库拣货记录，不能反推采购批次"))
+        history = resale.History(db, user)
+        for pick in manifest.batches:
+            batch = db.scalar(select(Batch).where(
+                Batch.id == pick.batch_id, Batch.batch_no == pick.batch_no,
+                Batch.sku_id == sid, Batch.receipt_id == pick.receipt_id, Batch.po_id == pick.po_id,
+                Batch.qty_received >= pick.before, Batch.qty_remaining >= 0, Batch.qty_remaining <= pick.after))
+            at = min(ship.created_at, txn.created_at)
+            ancestry = set()
+            try:
+                if not batch or (batch.warehouse_id != wh and len(pick.returned_from) != pick.qty):
+                    raise ValueError("发货仓与采购批次冲突")
+                user.require_warehouse_access(batch.warehouse_id)
+                if pick.returned_from:
+                    tokens = [outbound_lots.cycle_key(d, r) for d, r in pick.returned_from.items()]
+                    events = outbound_lots.serial_events(db, "ship", tokens)
+                    for digest, receipt_id in pick.returned_from.items():
+                        token = outbound_lots.cycle_key(digest, receipt_id)
+                        outbound_lots.check_serial(events, txn, token, "ship")
+                        ancestry.update(history.follow(digest, receipt_id, batch, wh, at))
+                origin = outbound_lots.provenance(db, user, batch, at)
+            except (ValueError, PermissionError):
+                result.append(Chain(**common, status="缺少关联", detail=head,
+                              next_step="复售或原批次凭证不完整或受限，请核对上次良品入库、原出库与仓库权限"))
+                continue
+            if not origin or origin[3].id != pick.supplier_id or origin[4].id != pick.inbound_id:
+                result.append(Chain(**common, status="缺少关联", detail=head,
+                              next_step="批次结余、采购收货、供应商或入库流水不一致，请核对原始采购与质检凭证"))
+                continue
+            receipt, qc, po, supplier, inbound = origin
+            verified[txn.id, pick.batch_id] = txn, pick
+            result.append(Chain(**common, status="已确认", quantity=pick.qty, batch_no=batch.batch_no,
+                purchase_order=po.po_no, supplier=supplier.name, receipt=receipt.receipt_no, inbound=inbound.txn_no,
+                resale_qty=len(pick.returned_from) or None, resale_receipts=sorted(ancestry) or None,
+                detail=f"{head} → {batch.batch_no} × {pick.qty} 件 → {inbound.txn_no} / {receipt.receipt_no} "
+                       f"收货合格{qc.passed_qty}、次品{qc.damaged_qty}、待检{qc.hold_qty} → {po.po_no} → {supplier.name}",
+                next_step="已确认发货来源。退件批次仍待核，请核对退件标签或序列号及留样，不能据此判责。"))
+        return result
+    return [historical(db, ship, txn, refs, detail, unique)]
+
+
+def historical(db, ship, txn, refs, detail, unique):
+    wh, sid = ship.warehouse_id, ship.sku_id
     allocated = allocation(db, txn)
     stmt = select(Batch, Receipt.receipt_no, Receipt.request_key, QC, PO.po_no, Supplier.name).join(
         PO, PO.id == Batch.po_id).join(Supplier, Supplier.id == PO.supplier_id).join(
@@ -140,6 +300,8 @@ def trace_shipment(db, user, ship, order, refs, prefix, unique):
                       f"收货合格{qc.passed_qty}、次品{qc.damaged_qty}、待检{qc.hold_qty} → {po} → {supplier}")
     if verified:
         return Chain(refs=refs, status="已确认", detail=detail + " → " + pieces[0],
+                     batch_no=batch.batch_no, purchase_order=po, supplier=supplier, receipt=receipt,
+                     shipment=ship.shipment_no, quantity=ship.qty, outbound=txn.txn_no, inbound=inbound[0],
                      next_step="仅确认发货来源，复核退件序列号与留样，不能据此判责")
     if pieces:
         detail += " · 候选 " + "；".join(pieces) + ("（仅列前三）" if len(candidates) > 3 else "")

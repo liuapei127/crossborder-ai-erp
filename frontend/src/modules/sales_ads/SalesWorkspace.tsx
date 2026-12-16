@@ -1,5 +1,6 @@
 import { DataState, Head } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { OutboundLots, useOutboundLots } from "./OutboundLots";
 import { OrderTrends } from "./OrderTrends";
 import "./orders.css";
 import { inQueue, orderTypes, validOrderPrice, orderLabels, orderStage, orderWeek, queues, reviewLabels, type Order, type Queue } from "./orderQueue";
@@ -96,6 +97,10 @@ export function SalesWorkspace({
     carrier: "UPS-Demo",
     request_key: "",
   });
+
+  const lots = useOutboundLots(shippingOrder?.id, shipForm.order_item_id, shipForm.warehouse_id,
+    Number(shipForm.ship_qty), userVersion);
+  useEffect(()=>{setShippingOrder(null)},[userVersion]);
 
   const qs = new URLSearchParams({ limit: "100" });
   if (search) qs.set("q", search);
@@ -272,7 +277,7 @@ export function SalesWorkspace({
   }
 
   async function handleShip() {
-    if (!shippingOrder || shipBusy) return;
+    if (!shippingOrder || shipBusy || !lots.valid) return;
     const current = orders.find(o => o.id === shippingOrder.id);
     if (!canOps || !current || !inQueue(current, "dispatch")) {
       setShipError("订单尚未审核通过或状态已变更，请返回列表重新核实。");
@@ -296,6 +301,7 @@ export function SalesWorkspace({
       const res = await apiFetch<any>(`/api/sales-ads/orders/${shippingOrder.id}/ship`, {
         method: "POST",
         body: JSON.stringify({
+          ...lots.payload,
           order_item_id: shipForm.order_item_id,
           warehouse_id: shipForm.warehouse_id,
           ship_qty: Number(shipForm.ship_qty),
@@ -306,7 +312,9 @@ export function SalesWorkspace({
       setNotice(
         res.idempotent_replay
           ? `该批次已发货，未重复扣减库存。原运单 ${res.shipment_no}`
-          : `发货成功！运单 ${res.shipment_no} · 库存流水 ${res.inventory_txn_no} · 剩余可用库存 ${res.remaining_available} 件`,
+          : `发货成功！运单 ${res.shipment_no} · 库存流水 ${res.inventory_txn_no} · 剩余可用库存 ${res.remaining_available} 件` +
+              (res.batch_allocations?.length ? ` · 已登记 ${res.batch_allocations.length} 个采购批次` : " · 无批号库存") +
+              (lots.payload.batch_allocations.some(p=>p.resale_qty) ? " · 已核销退回良品序列号" : ""),
       );
       setShippingOrder(null);
       await loadOrders();
@@ -754,7 +762,7 @@ export function SalesWorkspace({
 <Button variant="outline" disabled={shipBusy} onClick={() => setShippingOrder(null)}>
                 取消
               </Button>
-              <Button disabled={shipBusy} onClick={() => void handleShip()}>{shipBusy ? "提交中…" : "确认出库并生成运单"}</Button>
+              <Button disabled={shipBusy || !lots.valid} onClick={() => void handleShip()}>{shipBusy ? "提交中…" : "确认出库并生成运单"}</Button>
           </>}
           title={`销售订单分批发货出库 · ${shippingOrder.order_no}`}
           subtitle="已审核通过。请核对仓库及本次发货数量，重试同一批次不会重复扣减库存。"
@@ -811,6 +819,7 @@ export function SalesWorkspace({
                 />
               </label>
             </div>
+            <OutboundLots lots={lots} busy={shipBusy}/>
             <details className="text-slate-500"><summary>防重复提交编号</summary>
               <code>{shipForm.request_key}</code>
             </details>

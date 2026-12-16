@@ -34,6 +34,7 @@ import {
   CopyCode,
 } from "@/components/ui/primitives";
 import { ReplenishmentDecision } from "./procurement/ReplenishmentDecision";
+import type { SupplierEvalQuery } from "./procurement/SupplierEvaluationPanel";
 import { AIPanel } from "@/components/ai/AIPanel";
 
 interface RegistryResp {
@@ -78,12 +79,16 @@ const CHECK_TITLES = [
   "Agent 11 并行晨报与 Trace 落库"
 ];
 
+import {Executive} from './brief/Executive';
 export function AIWorkbenchPage({
+  ask,go:briefNavigate,
   userVersion,
   profile,
   deepLink,
 }: {
   deepLink?: DeepLinkTarget | null;
+  ask?:(prompt:string)=>void;
+  go?:(m:import('@/lib/api').NavModuleKey,tab?:string,ref?:string)=>void;
   userVersion: number;
   profile?: UserProfile | null;
 }) {
@@ -119,6 +124,16 @@ export function AIWorkbenchPage({
     return ()=>{active=false;scenarioSeq.current++};
   },[userVersion,profile?.can_view_cost]);
   const [skuParam, setSkuParam] = useState("SKU-A100");
+  const [listingRows,setListingRows]=useState<ListingRow[]>([]);
+  const [listingId,setListingId]=useState('');
+  useEffect(()=>{
+    let active=true;
+    setListingId('');setListingRows([]);
+    if(profile?.allowed_modules.includes('catalog')) void apiFetch<{items:ListingRow[]}>('/api/catalog/listings')
+      .then(r=>{if(active)setListingRows(r.items)}).catch(()=>{if(active)setListingRows([])});
+    return ()=>{active=false};
+  },[userVersion,profile]);
+  const candidates=listingRows.filter(r=>r.sku_code===skuParam.trim());
   const [runResult, setRunResult] = useState<AIScenarioResponse | null>(null);
   const [runBusy, setRunBusy] = useState(false);
 
@@ -229,7 +244,7 @@ export function AIWorkbenchPage({
     }
   }
 
-  async function executeScenario(scenarioKey: string) {
+  async function executeScenario(scenarioKey: string, extraOverrides?: Record<string, unknown>) {
     const seq=++scenarioSeq.current;
     setRunResult(null);
     setSelectedScenario(scenarioKey);
@@ -239,7 +254,13 @@ export function AIWorkbenchPage({
     try {
       const payload: Record<string, unknown> = {};
       if(scenarioKey==="profit_attribution") Object.assign(payload,profitPayload(profitFilters));
-      if (skuParam.trim()) payload.sku_code = skuParam.trim();
+      if (scenarioKey !== "supplier_evaluation" && skuParam.trim()) payload.sku_code = skuParam.trim();
+      if (scenarioKey === "supplier_evaluation" && extraOverrides) Object.assign(payload, extraOverrides);
+      if(scenarioKey==='listing_optimization'){
+        const row=candidates.length===1?candidates[0]:candidates.find(r=>r.id===listingId);
+        if(!row)throw Error('请选择匹配的店铺及 MSKU');
+        Object.assign(payload,rowParams(row));
+      }
       if (scenarioKey === "smart_replenishment") {
         if (!skuParam.trim()) throw new Error("请选择补货商品");
         payload.mode = "diagnose";
@@ -479,6 +500,7 @@ export function AIWorkbenchPage({
   const filtered=visibleAgents.filter(a=>(!owner||owner===a.owner)&&(!priority||a.priority===priority)&&(!scope||roles[numberOf(a.agent_id)]===scope));
   const descriptions: Record<string, string> = {
     global_copilot: "根据当前岗位权限查询经营数据和知识库，回答时列出依据。",
+    supplier_evaluation: "核对真实采购履约凭证、多供应商同口径比价、MOQ/产能/预算约束与分单试算。",
     smart_replenishment: "查看补货量和断货推演。需要拟单时，请在采购页确认收货仓。",
     profit_attribution: "按币种核对销售、成本和退款，解释贡献利润的变化。",
     sales_anomaly: "比较两期销量，定位变化最大的 SKU，查证库存、广告和客诉等可能原因。",
@@ -671,6 +693,8 @@ export function AIWorkbenchPage({
           <div className="v-row" style={{marginBottom:22}}>
             <button className="v-button active" onClick={()=>document.getElementById("agent-list")?.scrollIntoView({block:"center"})}>查看全部 {visibleAgents.length} 个助手</button>
             <button className="v-button" onClick={()=>setTab("traces")}>查看执行记录</button>
+            {profile?.can_view_cost && profile.can_view_money &&
+              <button className="v-button" onClick={()=>document.getElementById("executive-brief")?.scrollIntoView()}>经营晨报 ↓</button>}
           </div>
           {coordCases.length > 0 && (
             <div className="space-y-3">
@@ -782,6 +806,8 @@ export function AIWorkbenchPage({
             </div>
           )}
 
+          {profile?.can_view_cost && profile.can_view_money &&
+            <Executive key={userVersion} profile={profile} ask={ask} go={briefNavigate}/>}
           {(runResult || runBusy) && (
             <div id="agent-result">
               {!runBusy && runResult?.decision && <ReplenishmentDecision key={runResult.trace_id} decision={runResult.decision} asOf={runResult.data_as_of}
@@ -792,6 +818,8 @@ export function AIWorkbenchPage({
               loading={runBusy}
               error={null}
               canApprove={canFinal}
+              supplierBusy={runBusy}
+              onRerunSupplier={(q: SupplierEvalQuery) => void executeScenario("supplier_evaluation", q as Record<string, unknown>)}
               onDraftExecuted={() => void loadAll()}
             /></div>
           )}
@@ -816,6 +844,9 @@ export function AIWorkbenchPage({
                   return <div key={a.scenario_key} id={"scenario-"+a.scenario_key} className={"flex min-h-[180px] flex-col gap-2 rounded-xl border border-[#dfe6f4] bg-white p-4 "+(deepLink?.refId===a.scenario_key?"ring-2 ring-indigo-500":"")}>
                     <div className="flex items-center gap-2"><Badge tone="indigo">{a.agent_id.slice(-2)}</Badge><b className="text-[14px]">{a.name}</b><Badge>{a.priority}</Badge></div>
                     <p className="grow text-slate-600">{descriptions[a.scenario_key] ?? a.description}</p>
+                    {a.scenario_key==='listing_optimization'&&<select className="w-full min-w-0" aria-label="目标 Listing" value={candidates.length===1?candidates[0].id:listingId} onChange={e=>{clearAnalysis();setListingId(e.target.value)}}>
+                      <option value="">选择店铺与 MSKU</option>{candidates.map(r=><option key={r.id} value={r.id}>{rowLabel(r)}</option>)}
+                    </select>}
                     {a.scenario_key==="profit_attribution"&&<details>
                       <summary className="cursor-pointer text-xs font-medium text-teal-800">分析条件与提问 · 每期 {profitFilters.days} 天</summary>
                       <ProfitControls value={profitFilters} stores={profitStores}
@@ -965,3 +996,4 @@ export function AIWorkbenchPage({
     </div>
   );
 }
+import {rowLabel,rowParams,type Row as ListingRow} from '../catalog/ListingReview';

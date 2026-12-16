@@ -27,6 +27,7 @@ from app.domains.finance_rma.profit import compute_profit_breakdown
 from app.domains.finance_rma.service import (
     DEMO_DATE, close_todos, commit, document, fields, handoff, new_id, number, receipt, visible,
 )
+from app.domains.inventory import return_units
 from app.domains.inventory.service import post_return_inbound
 from app.models.entities import (
     AuditLog, CommercialInvoice, CustomerTicket, ExchangeRateVersion, FinancialTransaction, InventoryTransaction,
@@ -81,6 +82,7 @@ class ReturnApplication(OrderSelection):
 
 
 class Inspection(Input):
+    return_scan: return_units.Scan | None = None
     sellable_qty: int = Field(default=0, strict=True)
     damaged_qty: int = Field(default=0, strict=True)
     request_key: str = Field(default_factory=lambda: new_id("qc"), min_length=1, max_length=71)
@@ -320,7 +322,7 @@ def update_return_tracking(return_id: str, payload: ReturnTracking, db: DB, user
     require_status(ret, "authorized", "received")
     ret.return_carrier = payload.carrier.strip()
     ret.return_tracking_no = payload.tracking_no.strip()
-    return commit(db, user, ret, "rma.return.tracking")
+    return commit(db, user, ret, "rma.return.tracking", audit_detail=return_units.registration(ret))
 
 
 @router.post("/returns/{return_id}/qc-receive")
@@ -340,16 +342,20 @@ def qc_receive(return_id: str, payload: Inspection, db: DB, user: Actor):
                 or txn.warehouse_id != ret.warehouse_id for txn in prior)
                 or [quantities.get(key, 0) for key in keys] != [payload.sellable_qty, payload.damaged_qty, 0]):
             raise HTTPException(400, "质检幂等键已用于其他入库或数量")
+        return_units.replay(db, user, ret, prior, payload.return_scan)
         return receipt(ret, idempotent_replay=True)
     require_status(ret, "authorized", "received")
     if total > ret.requested_qty - ret.received_qty:
         raise HTTPException(400, f"超出待收数量，最多可收 {ret.requested_qty - ret.received_qty} 件")
-    _, balance, replay = post_return_inbound(
+    resolved = return_units.resolve(db, user, ret, payload.return_scan,
+                                    {"sellable": payload.sellable_qty, "damaged": payload.damaged_qty})
+    txns, balance, replay = post_return_inbound(
         db, user=user, sku_id=ret.sku_id, warehouse_id=ret.warehouse_id, ref_id=ret.return_no,
         sellable_qty=payload.sellable_qty, damaged_qty=payload.damaged_qty, request_key=payload.request_key,
     )
     if replay:
         raise HTTPException(409, "质检幂等键已使用")
+    return_units.record(db, user, ret, txns, resolved)
     ret.received_qty += total
     ret.qc_sellable_qty += payload.sellable_qty
     ret.qc_damaged_qty += payload.damaged_qty

@@ -42,7 +42,7 @@ def _get_or_create_balance(db: Session, sku_id: str, warehouse_id: str) -> Inven
     stmt = select(InventoryBalance).where(
         InventoryBalance.sku_id == sku_id,
         InventoryBalance.warehouse_id == warehouse_id,
-    )
+    ).with_for_update()
     balance = db.execute(stmt).scalar_one_or_none()
     if balance is None:
         balance = InventoryBalance(

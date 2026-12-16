@@ -166,6 +166,7 @@ export interface EvidenceItem {
 }
 
 export interface FindingItem {
+  evidence_ids?: string[];
   title: string;
   severity: "high" | "medium" | "low" | "info";
   detail: string;
@@ -273,9 +274,258 @@ export interface ReplenishmentDecision {
     shadow_qty: number; safety_stock: number; purchase_day: number; pre_arrival_lost: number } | null;
 }
 
+export interface SupplierObservedMetrics {
+  total_po_count: number;
+  committed_po_count: number;
+  due_po_count: number;
+  not_due_count: number;
+  missing_expected_date_count: number;
+  uncommitted_count: number;
+  cancelled_count: number;
+  on_time_full_count: number;
+  partial_on_time_count: number;
+  late_full_count: number;
+  overdue_unreceived_count: number;
+  short_closed_count: number;
+  promise_change_count: number;
+  total_ordered_qty: number;
+  due_ordered_qty: number;
+  total_received_qty: number;
+  on_time_received_qty: number;
+  short_delivery_qty: number;
+  passed_qty: number;
+  damaged_qty: number;
+  hold_qty: number;
+  qc_total_qty: number;
+  po_amount_by_currency: Record<string, string>;
+  observed_on_time_full_rate: number | null;
+  observed_on_time_qty_rate: number | null;
+  observed_qc_pass_rate: number | null;
+  observed_qc_inspected_pass_rate: number | null;
+  observed_defect_rate: number | null;
+  avg_delay_days: number | null;
+  sample_sufficiency: "sufficient" | "insufficient";
+  sample_sufficiency_note: string;
+  numerators_denominators: Record<string, string>;
+}
+
+export interface SupplierEvidenceVoucher {
+  po_id: string;
+  po_no: string;
+  warehouse_id: string;
+  status: string;
+  order_date: string;
+  expected_date: string | null;
+  original_expected_date: string | null;
+  last_receipt_date: string | null;
+  sku_codes: string[];
+  ordered_qty: number;
+  received_qty: number;
+  passed_qty: number;
+  damaged_qty: number;
+  hold_qty: number;
+  bucket: string;
+  delay_days: number | null;
+  promise_changed: boolean;
+  receipt_nos: string[];
+  change_nos: string[];
+  polarity: "support" | "oppose" | "neutral";
+  reconciliation_gaps: string[];
+}
+
+export interface SupplierEvaluationCard {
+  supplier_id: string;
+  code: string;
+  name: string;
+  status: string;
+  master: { lead_time_days: number; on_time_rate: number; qc_pass_rate: number; currency: string };
+  observed: SupplierObservedMetrics;
+  sku_observed?: SupplierObservedMetrics | null;
+  risk_flag: "healthy" | "watch" | "high" | "disabled";
+  risk_reasons: string[];
+  supporting_vouchers: SupplierEvidenceVoucher[];
+  opposing_vouchers: SupplierEvidenceVoucher[];
+  vouchers: SupplierEvidenceVoucher[];
+}
+
+export interface SupplierSchemeAllocation {
+  supplier_id: string;
+  supplier_name: string;
+  quote_id: string;
+  quote_version: number;
+  qty: number;
+  unit_cost: number;
+  currency: string;
+  moq: number;
+  packing_multiple: number;
+  packing_source: string;
+  batch_capacity: number | null;
+  boxes: PackSummary;
+  goods_amount: number;
+  freight_amount: number | null;
+  total_known_cost: number | null;
+  budget_share_pct: number | null;
+  lead_time_days: number;
+  transit_days: number;
+  stage_days: number;
+  supplier_delivery_date: string;
+  domestic_arrival_date: string;
+  overseas_sellable_date: string;
+  risk_flag: string;
+  risk_reasons: string[];
+}
+
+export interface SupplierScheme {
+  scheme_code: "lowest_cost" | "fastest_delivery" | "quality_first" | "split_order";
+  scheme_name: string;
+  feasible: boolean;
+  currency: string;
+  requested_qty: number;
+  allocated_qty: number;
+  deliverable_qty: number;
+  shortage_qty: number;
+  over_purchase_qty: number;
+  total_goods_amount: number;
+  total_freight_amount: number | null;
+  total_known_cost: number | null;
+  budget_used_pct: number | null;
+  max_stage_days: number | null;
+  expected_dates: {
+    supplier_delivery_date: string;
+    domestic_arrival_date: string;
+    overseas_sellable_date: string;
+  } | null;
+  allocations: SupplierSchemeAllocation[];
+  blocking_reasons: string[];
+  negotiation_conditions: string[];
+  rationale: string;
+  execution_mode: "agent12_handoff_ready" | "trial_only";
+  agent12_link: {
+    supported: boolean;
+    reason?: string;
+    plan_hash?: string;
+    choice_id?: string;
+    route?: string;
+    order_date?: string;
+  };
+}
+
+export interface SupplierEvaluationAnalysis {
+  entry_mode: "overview" | "sku_partial" | "comparison";
+  as_of: string;
+  stat_unit: string;
+  date_anchor: string;
+  warehouse_scope_note: string;
+  absolute_ranking_suppressed: boolean;
+  suppliers: SupplierEvaluationCard[];
+  concentration: {
+    scope_label: string;
+    total_committed_qty: number;
+    qty_shares: { supplier_id: string; supplier_name: string; ordered_qty: number; share_pct: number }[];
+    amount_shares_by_currency: Record<string, { supplier_id: string; supplier_name: string; amount: string; share_pct: number }[]>;
+    top1_qty_share_pct: number;
+    hhi_qty: number | null;
+    risk_level: string;
+    risk_note: string;
+    alternatives: { supplier_id: string; supplier_name: string; quote_version: number; unit_cost: number; currency: string; lead_time_days: number; moq: number; is_default: boolean }[];
+  };
+  trends: {
+    split_date: string;
+    prior: SupplierObservedMetrics;
+    recent: SupplierObservedMetrics;
+    delivery_trend: string;
+    quality_trend: string;
+    overdue_note: string;
+  };
+  quality_trace: {
+    status: "restricted" | "verified_available" | "no_batch_allocation";
+    attributed_to_supplier_defect_rate: boolean;
+    reason: string;
+    confirmed_links: { return_no: string; order_no: string; sku_code: string; reason_category: string; qc_damaged_qty: number | null; batch_no: string; receipt_no: string; po_no: string; supplier_id: string; supplier_name: string; note: string }[];
+    unattributed_returns: { return_no: string; order_no: string; sku_code: string; reason_category: string; requested_qty: number; qc_damaged_qty: number; note: string }[];
+  };
+  quote_comparison?: {
+    sku_code: string;
+    sku_title: string;
+    entry_mode: string;
+    target_currency: string;
+    multi_currency_blocked: boolean;
+    required_qty?: number;
+    qty_source?: string;
+    required_days?: number | null;
+    target_stage?: string;
+    transit_days?: number;
+    transit_source?: string;
+    user_budget?: number | null;
+    warehouse_budget?: { warehouse_id: string; currency: string; month: string; cap: number | null; reserved: number; spent: number; available: number | null } | null;
+    effective_budget?: number | null;
+    freight_unit: number | null;
+    freight_source: string;
+    freight_kind: string;
+    quotes: {
+      supplier_id: string; code: string; name: string; quote_id: string; version: number;
+      quote_currency: string; target_currency: string; unit_cost: number; moq: number;
+      lead_time_days: number; transit_days: number; stage_days: number;
+      supplier_delivery_date: string; domestic_arrival_date: string; overseas_sellable_date: string;
+      packing: PackRule; deadline_met: boolean; delay_over_deadline_days: number;
+      risk_flag: string; risk_reasons: string[];
+    }[];
+    eliminated_suppliers: { supplier_id: string; supplier_name: string; quote_version: number | null; reason: string }[];
+    schemes: SupplierScheme[];
+    excluded_costs: string[];
+    facts_vs_estimates: { facts: string[]; estimates: string[]; assumptions: string[] };
+  } | null;
+  recommended_scheme_code?: string | null;
+  counter_examples: { title: string; detail: string }[];
+  inquiry_drafts: { supplier_id: string; supplier_name: string; purpose: string; read_only: boolean; content: string }[];
+  run_meta: {
+    run_mode: "model" | "rules" | "partial";
+    model_used: string;
+    fallback_reason: string | null;
+    unfinished_items: string[];
+    rounds: number;
+    model_calls: number;
+    tools_called: string[];
+    snapshot_changed: boolean;
+  };
+}
+
+export interface SupplierHandoffCheckResp {
+  demo: boolean;
+  read_only: boolean;
+  valid: boolean;
+  agent12_supported: boolean;
+  differences: string[];
+  sku_code: string;
+  supplier_id: string;
+  supplier_name: string;
+  quote_version: number | null;
+  qty: number;
+  unit_cost: number;
+  currency: string;
+  agent12_plan_hash?: string | null;
+  agent12_choice_id?: string | null;
+  agent12_recommended_qty?: number | null;
+  message: string;
+}
+
+export interface BriefFact {
+  id:string; store:string; sku:string; source:string; object:string; date:string|null; text:string; currency:string; stale:boolean;
+}
+export interface BriefIssue extends BriefFact {
+  risk:string; owner:string; action:string; priority:string; reason:string; review:string; first:string; trend:string; refs:string[];
+}
+export interface ExecutiveBrief {
+  id:string; generated:string; cutoff:string|null; zone:string; status:string; days:number; model:string;
+  filters:{store_id?:string; sku_code?:string; as_of?:string}; issues:BriefIssue[]; rows:BriefFact[];
+  log:{node:string;status:string;summary:string}[]; review:{store:string;sku:string;risk:string;result:string}[];
+}
 export interface AIScenarioResponse {
+  listing_analysis?: import('@/modules/catalog/ListingReview').ListingReport | null;
+  executive_brief?:ExecutiveBrief|null;
   profit_analysis?: import("@/components/ai/ProfitAnalysisPanel").ProfitAnalysis | null;
   ad_analysis?: import("@/modules/sales_ads/AdDecisionPanel").AdOptimizationPayload | null;
+  supplier_analysis?: SupplierEvaluationAnalysis | null;
   decision?: ReplenishmentDecision | null;
   route?: string | null;
   answer_status?: "answered" | "partial" | "clarify" | "refused" | "denied" | null;

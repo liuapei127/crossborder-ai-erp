@@ -1,3 +1,4 @@
+import {Executive} from './brief/Executive';
 import { DataState } from "@/components/ui/Workspace";
 import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { useCallback, useEffect, useState } from "react";
@@ -93,7 +94,7 @@ export function DashboardPage({
   onToggleExecutiveView: () => void;
   onOpenTodos?: () => void;
   onAskCopilot?: (prompt: string) => void;
-  onNavigate?: (mod: NavModuleKey, tab?: string) => void;
+  onNavigate?: (mod: NavModuleKey, tab?: string,ref?:string) => void;
 }) {
   const [biTab, setBiTab] = useState<BiTab>("overview");
   const [profit, setProfit] = useState<ProfitResp | null>(null);
@@ -103,14 +104,6 @@ export function DashboardPage({
   const [openTodos, setOpenTodos] = useState<number | null>(null);
   const [stockDate, setStockDate] = useState("");
 
-  const [briefCollapsed, setBriefCollapsed] = useState(false);
-  const [briefDay, setBriefDay] = useState<"today" | "yesterday">("today");
-  const [scheduleTime, setScheduleTime] = useState("08:30");
-  const [watermarkBannerOn, setWatermarkBannerOn] = useState(true);
-  const [scheduleModalOpen, setScheduleModalOpen] = useState(false);
-
-  const [brief, setBrief] = useState<AIScenarioResponse | null>(null);
-  const [loadingBrief, setLoadingBrief] = useState(false);
   const [biQuestion, setBiQuestion] = useState("对比美国站 SKU-A100 与 SKU-A300 近 7 天的广告效率与库存覆盖天数");
   const [biAnswer, setBiAnswer] = useState<AIScenarioResponse | null>(null);
   const [biBusy, setBiBusy] = useState(false);
@@ -165,23 +158,9 @@ export function DashboardPage({
 
   useEffect(() => {
     void loadData();
-    setBrief(null);
     setBiAnswer(null);
   }, [loadData, userVersion]);
 
-  async function triggerMorningBrief() {
-    setBiTab("overview");
-    setLoadingBrief(true);
-    setError(null);
-    try {
-      const res = await runAIScenario("morning_brief");
-      setBrief(res);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoadingBrief(false);
-    }
-  }
 
   async function runBiQuery(qText?: string) {
     const query = (qText ?? biQuestion).trim();
@@ -247,11 +226,10 @@ export function DashboardPage({
           <p>2026-12-11 · Amazon 自营店铺 · 本地演示数据 · 分币种核算</p>
         </div>
         <div className="bi-actions">
+          {biTab==="overview" && canViewCost && profile?.can_view_money &&
+            <button onClick={()=>document.getElementById("executive-brief")?.scrollIntoView()}>经营晨报 ↓</button>}
           {biTab !== "overview" && profile?.allowed_modules.includes("ai_workbench") &&
             <button onClick={() => onNavigate?.("ai_workbench","agents")}>{profile.role === "approver" ? 5 : 12} Agent 全景</button>}
-          {canViewCost && <button className={biTab === "overview" ? "bi-ai" : "bi-primary"} onClick={triggerMorningBrief} disabled={loadingBrief}>
-            ✦ Agent 11 {loadingBrief ? "生成中…" : "生成晨报"}
-          </button>}
           {biTab === "overview" && profile?.role === "admin" && <button className="bi-primary" onClick={() => {
             setBiTab("overview");
             onToggleExecutiveView();
@@ -322,106 +300,6 @@ export function DashboardPage({
           <span>{label}　<b>{i===3&&delayedBatch?"● 迟到 "+delayedBatch.delay_hours+"h 告警":"● 正常"}</b></span>
           <strong>{["09:42 PST · 0 min","09:30 PST · 12 min","09:40 PST · 2 min","2026-12-10 15:00 PST"][i]}</strong></button>)}
       </div>}
-      {isExecutive && biTab === "overview" && (
-        <div className="mb-4 rounded-xl border border-indigo-200/90 bg-gradient-to-r from-[#F5F3FF] via-white to-indigo-50/40 shadow-2xs">
-          {briefCollapsed ? (
-            <div className="flex h-[42px] items-center justify-between gap-3 px-4 text-xs">
-              <div className="flex min-w-0 items-center gap-2 truncate">
-                <Badge tone="indigo">今日 {scheduleTime} 站内晨报</Badge>
-                <span className="truncate font-medium text-[#171826]">
-                  {coverageText} · {delayText}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setBriefCollapsed(false)}
-                className="inline-flex shrink-0 items-center gap-1 font-semibold text-indigo-700 hover:underline cursor-pointer"
-              >
-                展开晨报 <ChevronDown className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          ) : (
-            <div className="px-4 py-3">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-indigo-100/80 pb-2">
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className="font-bold text-indigo-950">
-                    {briefDay === "today" ? `今日 ${scheduleTime} 站内晨报 · 打开页面时更新` : "昨日 08:30 历史示例"}
-                  </span>
-                  {watermarkBannerOn && briefDay === "today" && delayedBatch && (
-                    <Badge tone="amber">
-                      {delayText}
-                    </Badge>
-                  )}
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setScheduleModalOpen(true)}
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-[#64748B] hover:border-indigo-300 hover:text-indigo-700 cursor-pointer"
-                  >
-                    <Clock className="h-3 w-3" />
-                    定时与历史
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setBriefCollapsed(true)}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-[#64748B] hover:text-slate-900 cursor-pointer"
-                  >
-                    收起 <ChevronUp className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              <div className="mt-2.5 grid gap-3 lg:grid-cols-[1fr_auto] lg:items-center">
-                {briefDay === "today" ? (
-                  <ul className="space-y-1.5 text-xs leading-5 text-[#171826]">
-                    <li className="flex items-start gap-2">
-                      <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-rose-500" />
-                      <span>
-                        <b>FBA 库存覆盖</b> · {coverageText}。{riskCount > 0 && "请核对在途到仓时间，再决定是否调整广告预算。"}
-                      </span>
-                    </li>
-                    <li className="flex items-start gap-2">
-                      <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-amber-500" />
-                      <span>
-                        <b>近 7 天贡献利润</b> · {fmtMoney(usdTotals?.contribution_profit, "USD")} · {fmtMoney(gbpTotals?.contribution_profit, "GBP")}（{profit?.recent_range || "待加载"}）
-                      </span>
-                    </li>
-                    <li className="flex items-start gap-2">
-                      <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
-                      <span>
-                        <b>美国站 SP 广告</b> · 花费 {fmtMoney(usAdSummary?.spend)} · ACOS {fmtPct(usAdSummary?.acos_pct)} · ROAS {usAdSummary?.roas ?? "—"}（{adsDash?.date_range || "暂无报告"}）
-                      </span>
-                    </li>
-                  </ul>
-                ) : (
-                  <ul className="space-y-1.5 text-xs leading-5 text-[#4A4D63]">
-                    <li>· 昨日摘要：A100 可售覆盖 4.8 天，SP 广告花费上升 19%，已发出首次低库存预警。</li>
-                    <li>· 昨日结算：英国站周结算已对平（GBP 0.00 差异），美国站周结算批次进入等待窗口。</li>
-                    <li>· 昨日履约：美西头程货件 FBA-INB-20261204 海关查验顺延 2 天，已同步采购评估安全库存。</li>
-                  </ul>
-                )}
-
-                <div className="flex flex-wrap items-center gap-2 lg:flex-col lg:items-stretch">
-                  <Button size="sm" onClick={() => onOpenTodos?.()}>
-                    查看待办 ({openTodos ?? "—"})
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() =>
-                      onAskCopilot?.("基于今日 08:30 晨报，请拆解 SKU-A100 利润下滑、广告零转化词和 FBA 断货风险的完整数据证据")
-                    }
-                  >
-                    <Bot className="h-3.5 w-3.5 text-indigo-600" />
-                    向 AI 追问晨报
-                  </Button>
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
 
       {error && (
         <div className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">
@@ -432,19 +310,13 @@ export function DashboardPage({
 
       {biTab === "overview" && (
         <div className="space-y-4">
-          {canViewCost && (loadingBrief || brief) && (
-            <AIPanel
-              title="Agent 11 · 每日经营诊断晨报（LangGraph 并行扇出-扇入）"
-              result={brief}
-              loading={loadingBrief}
-              error={null}
-            />
-          )}
 
           {loading && !profit && !adsDash ? <p role="status">正在加载经营快照…</p> :
             <BusinessOverview profit={profit} advertising={adsDash} canViewCost={canViewCost}
               showStats={() => setBiTab("store_stats")}
               showProfit={() => profile?.allowed_modules.includes("finance") ? onNavigate?.("finance") : setBiTab("store_stats")} />}
+          {profile && canViewCost && profile.can_view_money &&
+            <Executive key={userVersion} profile={profile} ask={onAskCopilot} go={onNavigate}/>}
           <div className="flex flex-wrap gap-3 text-xs">
             <Button variant="outline" size="sm" onClick={() => setBiTab("supply")}>FBA 库存预警 · {coverageText}</Button>
             {openTodos != null && <Button variant="outline" size="sm" onClick={onOpenTodos}>待办交接 · {openTodos}</Button>}
@@ -695,53 +567,6 @@ export function DashboardPage({
         </Card>
       )}
 
-      {scheduleModalOpen && (
-        <AccessibleModal footer={<>
-<Button onClick={() => setScheduleModalOpen(false)}>完成设置</Button>
-          </>}
-          title="站内自动晨报 · 定时与历史归档"
-          subtitle="演示时间仅用于本页显示，打开页面时更新摘要。历史为示例，不向外部推送。"
-          onClose={() => setScheduleModalOpen(false)}
-          maxWidth="max-w-md"
-        >
-          <div className="space-y-4 text-xs">
-            <div className="space-y-1.5">
-              <div className="font-semibold text-slate-700">切换晨报期次</div>
-              <PillSwitch
-                value={briefDay}
-                onChange={setBriefDay}
-                options={[
-                  { key: "today", label: "今日晨报 (2026-12-11)" },
-                  { key: "yesterday", label: "昨日历史 (2026-12-10)" },
-                ]}
-              />
-            </div>
-
-            <label className="block space-y-1">
-              <span className="font-semibold text-slate-700">站内晨报显示时间</span>
-              <input
-                type="time"
-                value={scheduleTime}
-                onChange={(e) => setScheduleTime(e.target.value || "08:30")}
-                className={erpInputClass}
-              />
-            </label>
-
-            <label className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 p-3 cursor-pointer">
-              <div>
-                <div className="font-semibold text-slate-800">开启站内红线预警横幅</div>
-                <div className="text-[11px] text-[#64748B]">结算账单迟到时在晨报上方高亮提示</div>
-              </div>
-              <input
-                type="checkbox"
-                checked={watermarkBannerOn}
-                onChange={(e) => setWatermarkBannerOn(e.target.checked)}
-              />
-            </label>
-
-            </div>
-        </AccessibleModal>
-      )}
     </div>
   );
 }

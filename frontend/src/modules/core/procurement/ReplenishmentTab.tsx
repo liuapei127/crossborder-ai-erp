@@ -14,12 +14,13 @@ const tdClass = "break-words px-3 py-3 align-top text-xs leading-5 text-slate-70
 
 export interface ScanParams { store_id?: string; target_cover_days: number; sales_window_days: number; warehouse_id: string; transit_days: number }
 export function ReplenishmentTab({ meta, scan, recommendations, params, setParams, loading, canManage, canGenerate,
-  aiBusy, highlightSku, onPick, onRefresh, onGenerate, onAI, onManual, onDismiss, onOpenPO }: {
+  aiBusy, highlightSku, onPick, onRefresh, onGenerate, onAI, onSupplierAI, onManual, onDismiss, onOpenPO }: {
   meta: ProcurementMeta; scan: ReplenishmentScanResp | null; recommendations: ReplenishmentRecommendationItem[];
   params: ScanParams; setParams: (p: ScanParams) => void; loading: boolean; canManage: boolean; canGenerate: boolean; aiBusy: boolean;
   highlightSku?: string | null; onPick:(sku:string)=>void;
   onRefresh: () => void; onGenerate: () => void;
   onAI: (p: ReplenishmentPlanItem, rec?: ReplenishmentRecommendationItem) => void;
+  onSupplierAI?: (p: ReplenishmentPlanItem) => void;
   onManual: (p: ReplenishmentPlanItem, rec?: ReplenishmentRecommendationItem) => void;
   onDismiss: (rec: ReplenishmentRecommendationItem) => void; onOpenPO: (id: string) => void;
 }) {
@@ -65,6 +66,7 @@ export function ReplenishmentTab({ meta, scan, recommendations, params, setParam
           {user?.allowed_modules.includes("inventory")&&<Button variant="outline" onClick={()=>go("inventory","balances",active.sku_code)}>查看库存</Button>}
           {user?.allowed_modules.includes("logistics")&&<Button variant="outline" onClick={()=>go("logistics","overview",active.sku_code)}>查看物流</Button>}
           <Button variant="outline" onClick={()=>onAI(active)} disabled={aiBusy}>补货诊断</Button>
+          {onSupplierAI && <Button variant="outline" onClick={()=>onSupplierAI(active)} disabled={aiBusy}>供应商比选 (Agent 02)</Button>}
         </div>
       </CardHeader>
       <div className="grid grid-cols-2 gap-3 md:grid-cols-6">{[["海外仓可售",active.overseas_available+" 件"],["还能卖",cover(active)==null?"—":cover(active)+" 天"],["国内仓现货",active.domestic_available+" 件"],["有效在途",active.effective_inbound+" 件"],["已锁待发",(active.locked_transfer_qty ?? 0)+" 件"],["下一批海外到货",active.earliest_overseas_inbound_days==null?"待确认":active.earliest_overseas_inbound_days+" 天"]].map(([key,val])=><div key={key} className="border-l border-slate-200 pl-3 text-xs text-slate-500">{key}<b className="mt-1 block text-lg text-slate-900">{val}</b></div>)}</div>

@@ -16,6 +16,8 @@ from app.core.audit import write_audit_log
 from app.core.database import get_db
 from app.core.security import UserContext, get_current_user
 from app.domains.procurement import service, watch, arrivals, packing, adjustments, freight, portfolio, amazon, sales_feed, limits, order_reviews
+from app.domains.procurement.supplier_evaluation.contracts import HandoffCheckInput
+from app.domains.procurement.supplier_evaluation.handoff import handoff_check
 from app.domains.procurement.guards import PlanConflict, lock_skus
 from app.models.entities import AuditLog, PurchaseOrder, SKU, Store, Supplier, Warehouse
 
@@ -489,3 +491,13 @@ def review_adjustment(key: str, body: adjustments.Review, db: Session = Depends(
         message = adjustments.review(db, user, key, body)
         db.commit()
         return {"demo": True, "message": message}
+
+
+@router.post("/supplier-evaluation/handoff-check")
+def check_supplier_handoff(
+    body: HandoffCheckInput,
+    db: Session = Depends(get_db),
+    user: UserContext = Depends(get_current_user),
+):
+    with api_errors(db):
+        return handoff_check(db, user, body)

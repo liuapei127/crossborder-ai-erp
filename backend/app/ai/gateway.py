@@ -13,8 +13,7 @@ from __future__ import annotations
 - GET  /api/ai/registry                 : 查看已注册的 12 个 Agent 与白名单 Tool Registry
 """
 
-from contextlib import ExitStack
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
 import json
@@ -23,15 +22,16 @@ from typing import Literal
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import desc, select, update
-from sqlalchemy.orm import Session, scoped_session
+from sqlalchemy.orm import Session
 
 from app.domains.procurement import decision as replenishment
 from app.domains.procurement.guards import PlanConflict, lock_skus
 from app.domains.procurement.strategy import StrategyOptions
 from app.domains.procurement.offers import Adoption
 from app.domains.procurement import adoption
+from app.domains.procurement.supplier_evaluation.contracts import parse_supplier_request
 from app.ai import chat_history
 from app.ai.agents.finance_rma.profit_contracts import ProfitInput, parse_profit_request, validate_question
 from app.ai.agents import register_all_agents_and_tools
@@ -63,6 +63,10 @@ router = APIRouter(prefix="/api/ai", tags=["统一 AI Gateway · LangChain / Lan
 
 
 class ScenarioRunRequest(BaseModel):
+    listing_id: str | None = Field(None, min_length=1, max_length=64)
+    msku: str | None = Field(None, min_length=1, max_length=64)
+    asin: str | None = Field(None, min_length=1, max_length=32)
+    version_label: str | None = Field(None, min_length=1, max_length=32)
     mode: Literal["diagnose", "create_draft"] | None = None
     strategy: StrategyOptions | None = None
     adoption: Adoption | None = None
@@ -80,6 +84,18 @@ class ScenarioRunRequest(BaseModel):
     warehouse_id: str | None = None
     recommendation_id: str | None = None
     session_id: str | None = None
+    supplier_id: str | None = None
+    from_replenishment: bool | None = None
+    required_qty: int | None = None
+    required_delivery_date: date | None = None
+    required_days: int | None = None
+    target_stage: Literal["supplier_delivery", "domestic_arrival", "overseas_sellable"] | None = None
+    currency: str | None = None
+    budget: Decimal | None = None
+    freight_per_unit: Decimal | None = None
+    period_days: int | None = None
+    as_of: date | None = None
+    analysis_mode: Literal["auto", "quick", "rules"] | None = None
     extra: dict = Field(default_factory=dict)
 
 
@@ -116,7 +132,7 @@ def _record_trace(
     managed = any(e.source_type == "rag_document" and e.source_id.startswith("kb_") for e in response.evidence)
     summary = "知识库检索记录 · 请按当前权限重新查询" if managed else response.summary
     stored_input = input_payload
-    if scenario in {"profit_attribution", "smart_replenishment", "sales_anomaly", "ad_diagnosis", "return_insights"}:
+    if scenario in {"listing_optimization", "profit_attribution", "smart_replenishment", "sales_anomaly", "ad_diagnosis", "return_insights", "supplier_evaluation"}:
         stored_input = {k: v for k, v in input_payload.items() if k != "question"}
         stored_input["_role"] = user.role
     if scenario == chat_history.CHAT_SCENARIO:
@@ -142,12 +158,14 @@ def _record_trace(
                 case.pop("details", None)
         for step in (trace_response.decision.get("investigation") or {}).get("steps", []):
             step.pop("events", None)  # The original supply events are already in decision.
+    if scenario == 'morning_brief' and response.executive_brief:
+        trace_response = response.model_copy(update={'executive_brief': {'id':response.executive_brief['id']},'evidence':[],'findings':[],'recommendations':[], 'graph_trace':[]})
     response_json = trace_response.model_dump_json()
-    if scenario in {"sales_anomaly", "ad_diagnosis"} and len(response_json.encode()) > 65_535:
+    if scenario in {"sales_anomaly", "ad_diagnosis", "supplier_evaluation"} and len(response_json.encode()) > 65_535:
         # Keep the live response intact. Audit summaries fit MySQL TEXT even for many windows.
         digest = sha256(response_json.encode()).hexdigest()
         compact = trace_response.model_copy(update={
-            "ad_analysis": None, "summary": summary[:2000], "evidence": [], "findings": [],
+            "ad_analysis": None, "supplier_analysis": None, "summary": summary[:2000], "evidence": [], "findings": [],
             "claims": [], "recommendations": [], "evidence_checks": [], "missing_items": [],
             "limitations": [f"大报告仅存审计摘要，完整响应 SHA-256 {digest}",
                             f"证据 {len(response.evidence)} 条，建议 {len(response.recommendations)} 项"],
@@ -159,12 +177,13 @@ def _record_trace(
         trace_id=trace_id,
         user_id=user.user_id,
         scenario=scenario,
-        input_json=json.dumps(stored_input, ensure_ascii=False),
+        input_json=json.dumps(stored_input, ensure_ascii=False, default=str),
         summary=summary,
         response_json=response_json,
         model_name=response.model_used,
         prompt_version={"profit_attribution": "profit-v2", "sales_anomaly": "sales-v2",
-                        "ad_diagnosis": "ad-opt-v2", "return_insights": "returns-v2"}.get(scenario, "v1.3"),
+                        "ad_diagnosis": "ad-opt-v2", "return_insights": "returns-v2",
+                        "supplier_evaluation": "supplier-eval-v2"}.get(scenario, "v1.3"),
         latency_ms=latency_ms,
         status="success" if response.success else "denied_or_failed",
     )
@@ -221,6 +240,14 @@ def run_ai_scenario(
 
     t0 = time.perf_counter()
     params = body.model_dump(exclude_none=True, exclude={"historical", "accept_overdue"})
+    if scenario_key == "listing_optimization":
+        if body.extra or body.mode == "create_draft":
+            raise HTTPException(422, "Listing 仅接受顶层范围，生成不保存草稿")
+    else:
+        params.pop("listing_id", None)
+        params.pop("asin", None)
+        params.pop("msku", None)
+        params.pop("version_label", None)
     if scenario_key == "global_copilot" and "sales_window_days" not in body.model_fields_set:
         params.pop("sales_window_days", None)
     # Keep omission distinct from an explicit 0 so a linked REP can supply its saved transit time.
@@ -256,7 +283,24 @@ def run_ai_scenario(
             raise HTTPException(422, "请在顶层指定店铺、SKU 和窗口，不可通过附加字段覆盖查询范围")
         if "days" in body.extra and "sales_window_days" in params and body.extra["days"] != body.sales_window_days:
             raise HTTPException(422, "广告分析的统计天数不一致")
-    if "extra" in params:
+    if scenario_key == "morning_brief":
+        params = body.model_dump(exclude_unset=True, exclude_none=True)
+        if set(body.extra) - {"as_of"} or set(params) - {"store_id", "sku_code", "sales_window_days", "extra", "question"}:
+            raise HTTPException(422, "晨报仅支持店铺、内部 SKU、天数、问题和 extra.as_of")
+    supplier_fields = {
+        "supplier_id", "from_replenishment", "required_qty", "required_delivery_date", "required_days",
+        "target_stage", "currency", "budget", "freight_per_unit", "period_days", "as_of", "analysis_mode",
+    }
+    if scenario_key != "supplier_evaluation" and (supplier_fields & body.model_fields_set):
+        raise HTTPException(400, "供应商比选与履约周期参数仅适用于供应商评估场景")
+    if scenario_key == "supplier_evaluation":
+        try:
+            raw_supplier = body.model_dump(exclude_none=True, exclude_unset=True)
+            parse_supplier_request(raw_supplier)
+            params = raw_supplier
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(422, f"供应商评估参数无效：{exc}") from exc
+    if "extra" in params and scenario_key != "supplier_evaluation":
         extra = params.pop("extra")
         if scenario_key == "global_copilot" and extra.keys() & {
             "sku_code", "warehouse_id", "store_id", "session_id", "question", "user", "user_id", "role",
@@ -270,15 +314,17 @@ def run_ai_scenario(
             user.require_store_access(params["store_id"])
         if params.get("warehouse_id"):
             user.require_warehouse_access(params["warehouse_id"])
+        if params.get("receiving_warehouse_id"):
+            user.require_warehouse_access(params["receiving_warehouse_id"])
         if scenario_key == "ad_diagnosis":
             user.require_module_access("ads")
         if scenario_key != "global_copilot":
-            if not user.can_view_cost and scenario_key in {"smart_replenishment", "profit_attribution", "morning_brief"}:
+            if not user.can_view_cost and scenario_key in {"smart_replenishment", "profit_attribution", "morning_brief", "supplier_evaluation"}:
                 raise PermissionError("无成本查看权")
             if not user.can_view_money and scenario_key not in {"inventory_health", "logistics_eta_risk", "return_insights"}:
                 raise PermissionError("当前岗位无金额查看权")
             code = params.get("sku_code")
-            if not code and scenario_key in {"product_enrichment", "listing_optimization"}:
+            if not code and scenario_key == "product_enrichment":
                 code = "SKU-A100"
             if scenario_key == "profit_attribution":
                 validate_question(user, params)
@@ -289,11 +335,8 @@ def run_ai_scenario(
         if scenario_key == "return_insights":
             db.rollback()  # The investigation uses short-lived read sessions during inference.
         if scenario_key == "morning_brief":
-            # 并行图的三个只读分支不可共用请求 Session 的连接及 ORM 身份映射。
-            bind = db.get_bind()
-            with ExitStack() as sessions:
-                readers = scoped_session(lambda: sessions.enter_context(Session(bind)))
-                resp = agent.handler(db=readers, user=user, params=params)
+            db.rollback()
+            resp = agent.handler(db=db, user=user, params=params)
         else:
             resp = agent.handler(db=db, user=user, params=params)
     except PermissionError as exc:
@@ -384,6 +427,8 @@ def search_knowledge(
 
 
 def _draft_visible(db, user, draft):
+    if draft.action_type == "listing_revision":
+        return False  # Only the catalog review route can execute these drafts.
     payload = json.loads(draft.payload_json)
     if draft.action_type.startswith("ad_") and not (
         user.can_view_money and user.can_access_module("ads") and payload.get("store_id")
@@ -693,10 +738,12 @@ def list_ai_traces(
                 "trace_id": r.trace_id,
                 "user_id": r.user_id,
                 "scenario": r.scenario,
-                "summary": ("利润分析 · 请按当前权限重新查询" if r.scenario == "profit_attribution"
+                "summary": ("经营晨报 · 请按当前权限重新查询" if r.scenario == "morning_brief"
+                            else "利润分析 · 请按当前权限重新查询" if r.scenario == "profit_attribution"
                             else "售后分析 · 请按当前权限重新查询" if r.scenario == "return_insights"
                             else "广告分析 · 请按当前权限重新查询" if r.scenario == "ad_diagnosis"
                             else "销售分析 · 请按当前权限重新查询" if r.scenario == "sales_anomaly"
+                            else "供应商评估 · 请按当前权限重新查询" if r.scenario == "supplier_evaluation"
                             else chat_history.trace_summary(r, _user)),
                 "model_name": r.model_name,
                 "prompt_version": r.prompt_version,

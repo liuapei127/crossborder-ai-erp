@@ -9,7 +9,9 @@ type Sample = {
   text: string; meaning: string; order?: string; reason?: string; rating?: number;
   requested?: number; damaged?: number; review: boolean;
 };
-type Chain = {status:string; refs:string[]; detail:string; next_step:string};
+type Returned = {ref:string; return_no:string; status:"候选"|"已确认"; quantity:number; initial_qc:string; qc_txn:string};
+type Chain = {resale_qty?:number; resale_receipts?:string[]; returned?:Returned[];status:string; refs:string[]; detail:string; next_step:string; batch_no?:string;
+  quantity?:number; supplier?:string; shipment?:string; outbound?:string; purchase_order?:string};
 type Item = EvidenceItem & { evidence_id:string; value:Sample };
 const sources = { return:"退货", review:"评价", ticket:"工单" };
 const measures = {
@@ -154,8 +156,27 @@ function QualityReport({data,openSource}:{data:AIScenarioResponse;openSource:Pro
         {chains.map(e=>{
           const chain=e.value as Chain;
           return <article key={e.evidence_id}>
-            <b>{e.evidence_id} · {chain.status}</b>　{chain.refs.join(" / ")}
-            <p>{chain.detail}</p><p>{chain.next_step}</p>
+            <b>{e.evidence_id} · 发货来源 · {chain.status}</b>　{chain.refs.join(" / ")}
+            {chain.batch_no && <div className="mt-2">
+              <strong>发货批次 {chain.batch_no} · {chain.quantity} 件</strong>
+              <p>{chain.supplier} · {chain.purchase_order}</p>
+              {chain.resale_qty && <div className="my-2 rounded-md bg-emerald-50 p-2 text-emerald-900">
+                <strong>其中原序列号复售 {chain.resale_qty} 件</strong>
+                <p>历次入库与复检凭证 · {chain.resale_receipts?.join("、")}</p>
+                <p>已核对历次发货和退回记录，复售件未重复扣减采购批次。</p>
+              </div>}
+            </div>}
+            {chain.batch_no ? <details><summary><ChevronRight size={15}/>核对运单与质检流水</summary>
+              <p>{chain.detail}</p></details> : <p>{chain.detail}{chain.quantity ? " · "+chain.quantity+" 件" : ""}</p>}
+            {chain.returned?.map(item=><div key={item.ref+item.qc_txn+item.status}
+              className="my-2 rounded-md border border-slate-200 bg-white p-2">
+              <strong className={item.status==="已确认"?"text-emerald-800":"text-amber-800"}>
+                退件批次{item.status} · {item.quantity} 件</strong>
+              <p>{item.ref} · {item.return_no}</p>
+              <p>{item.status==="已确认"?"面单与出库序列号一致":"面单与实物批号一致，序列号缺失"}</p>
+              <p>初检{item.initial_qc} · {item.qc_txn}</p>
+            </div>)}
+            <p>{chain.next_step}</p>
           </article>;
         })}
         {!chains.length && <p>{data.limitations.find(l=>l.startsWith("发货与采购")) || "没有可核对的批次凭证。"}</p>}

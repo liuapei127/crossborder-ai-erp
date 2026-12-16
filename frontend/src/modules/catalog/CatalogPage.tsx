@@ -1,5 +1,6 @@
 import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { Competitors } from "./Competitors";
+import {ListingReview, Measurements} from './ListingReview';
 import { useWorkspace } from "@/components/ui/WorkspaceContext";
 import { Head, actor, Metrics, DataState } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -57,6 +58,7 @@ export function CatalogPage({
   const [tab, setTab] = useState<CatalogTab>(isAdsRole ? "listings" : "master");
   const [skus, setSkus] = useState<any[]>([]);
   const [listings, setListings] = useState<any[]>([]);
+  const [review,setReview]=useState<{code:string;id?:string}>();
   const [stores, setStores] = useState<any[]>([]);
   const [suppliers, setSuppliers] = useState<any[]>([]);
   const [quotes, setQuotes] = useState<any[]>([]);
@@ -207,6 +209,7 @@ export function CatalogPage({
   async function runAgent(key: "product_enrichment" | "listing_optimization", codeOverride?: string) {
     const code = codeOverride || selectedSkuCode;
     if (!code || loadingAi || !skus.some(s => s.sku_code === code)) return;
+    if(key==='listing_optimization'){setReview({code});return;}
     setAgentSku(code);
     setLoadingAi(true);
     setErr(null);
@@ -298,7 +301,7 @@ export function CatalogPage({
     setErr(null);
     setNotice(null);
     try {
-      const updated = await apiFetch<any>(`/api/catalog/listings/${drawerListing.id}`, {
+      const updated = await apiFetch<any>(`/api/catalog/listings/${drawerListing.id}?version=${encodeURIComponent(drawerListing.version_label)}`, {
         method: "PATCH",
         body: JSON.stringify(editListingForm),
       });
@@ -678,6 +681,7 @@ export function CatalogPage({
                                 moq: String(s.moq ?? 100),
                               });
             }}>校订属性</Button>}</div>
+          {current&&canEditSku&&<Measurements key={current.id} sku={current} reload={loadAll}/>}
           {current&&<><ResponsiveTable><thead><tr><th>属性项</th><th>当前主档值</th><th>数据来源</th><th>完整度</th></tr></thead><tbody>
             {[["内部 SKU",current.sku_code],["商品名称",current.title],["品牌",current.brand],["类目",current.category],["外箱尺寸 (cm)",current.specs?.box_cm?.join(" × ")],["毛重 (g)",current.specs?.weight_g],["主材质",current.specs?.material],...Object.entries(current.visible_compliance||{})].map(([key,value])=>
               <tr key={key}><td>{key}</td><td>{String(value??"—")}</td><td>商品主档</td><td><Badge tone={value?"emerald":"amber"}>{value?"已填":"待补充"}</Badge></td></tr>)}
@@ -749,6 +753,7 @@ export function CatalogPage({
                       <Badge tone={l.listing_status === "active" ? "emerald" : "slate"}>{l.listing_status}</Badge>
                     </td>
                     <td className="px-4 py-3 text-right">
+                      <Button size="sm" variant="outline" onClick={()=>setReview({code:l.sku_code,id:l.id})}>诊断与版本</Button>
                       <Button size="sm" variant="outline" onClick={() => openListingDrawer(l)}>
                         <Eye className="h-3.5 w-3.5" />
                         {canEditListing ? "查看 / 编辑文案" : "查看 Listing 详情"}
@@ -1366,6 +1371,7 @@ export function CatalogPage({
         </AccessibleModal>
       )}
 
+      {review&&<ListingReview rows={listings.filter(l=>l.sku_code===review.code)} initial={review.id} close={()=>setReview(undefined)} reload={loadAll}/>}
       {/* New Listing Modal */}
       {newListingOpen && (
         <AccessibleModal footer={<>

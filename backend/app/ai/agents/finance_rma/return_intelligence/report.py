@@ -92,7 +92,7 @@ def report(user, scope, base, state, model):
             metric="反馈", time_range="本期" if r.day >= start else "上期", value=value))
     for i, chain in enumerate(state["results"].get(TRACE, []), 1):
         evidence.append(EvidenceItem(evidence_id=f"L{i}", source_type="domain_tool", source_id=TRACE,
-                                     metric="批次追溯", value=chain.model_dump()))
+                                     metric="批次追溯", value=chain.model_dump(exclude_none=True)))
     for i, rf in enumerate(state["results"].get(REFUNDS, []), 1):
         evidence.append(EvidenceItem(evidence_id=f"R{i}", source_type="erp_table", source_id=rf["number"],
             metric="已退款", value=rf["amount"], currency=rf["currency"], calculation_note=rf["ref"]))

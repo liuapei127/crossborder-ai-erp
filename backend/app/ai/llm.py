@@ -52,12 +52,14 @@ def invoke_qwen_text(
     *,
     fast: bool = False,
     fallback_text: str,
+    timeout: float | None = None,
 ) -> tuple[str, str]:
     """
     通过 LangChain 调用 Qwen 生成中文业务分析文本。
     返回 (text, model_used)。
     """
-    llm = get_qwen_chat_model(fast=fast)
+    llm = (get_qwen_chat_model(fast=fast,timeout=timeout,max_retries=0)
+           if timeout else get_qwen_chat_model(fast=fast))
     if llm is None:
         return fallback_text, "deterministic-fallback (未配置 DASHSCOPE_API_KEY)"
     try:

@@ -1,218 +1,184 @@
-from __future__ import annotations
-
-"""
-【核心 LangGraph #2】Agent 11 经营诊断与每日 AI 晨报（LangGraph 并行扇出 Fan-out / 扇入 Fan-in 工作流）
-图结构：
-                ┌─> branch_sales_ads (B工具) ─────┐
-  START -> init ├─> branch_inventory_eta (C工具) ─┼─> executive_synthesis (Qwen) -> END
-                └─> branch_finance_rma (D工具) ───┘
-"""
-
-from datetime import date
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import json
 import operator
-from typing import Annotated, Any, TypedDict
+import os
+from time import monotonic
+from typing import Annotated, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from sqlalchemy.orm import Session
 
-from app.ai.llm import invoke_qwen_text
-from app.ai.registry import agent_registry, tool_registry
-from app.ai.schemas import AIScenarioResponse, EvidenceItem, FindingItem, GraphStepTrace, RecommendationItem
+from app.ai.llm import get_qwen_chat_model
+from app.ai.registry import agent_registry
+from app.ai.schemas import AIScenarioResponse
 from app.core.security import UserContext
-from app.domains.finance_rma.profit import describe
+from app.ai.agents.executive_brief import facts, archive
+
+POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix='brief')
+BRANCHES = dict(branch_sales_ads=['sales','ads'], branch_inventory_eta=['stock','eta'],
+                branch_finance_rma=['profit','quality'], branch_progress=['progress'])
+CHECKS = dict(ads=['terms','ledger','supply'], profit=['ledger','terms','orders'],
+              sales=['orders','supply','terms'], quality=['supply','ledger'], stock=['supply','orders'], eta=['supply'])
+ACTION = dict(stock=(95,'采购','核实可售与 ETA，暂缓放量','覆盖至少7天'), eta=(100,'物流','核对目的仓和到货计划','模拟缺口归零'),
+              quality=(85,'售后','复查破损凭证与发货分配','窗口内破损订单少于2'), profit=(80,'财务','复核五项账本影响','贡献利润变动非负'),
+              ads=(65,'投放','复查归因窗口和零转化词','ACOS 低于40%'), sales=(60,'运营','复核订单与缺日','降幅不超过20%'))
 
 
-class MorningBriefState(TypedDict):
-    findings: Annotated[list[dict[str, Any]], operator.add]
-    evidence: Annotated[list[dict[str, Any]], operator.add]
-    recommendations: Annotated[list[dict[str, Any]], operator.add]
-    graph_trace: Annotated[list[dict[str, str]], operator.add]
-    summary: str
-    model_used: str
+class State(TypedDict):
+    rows: Annotated[list,operator.add]
+    graph_trace: Annotated[list,operator.add]
+    model: str
 
 
-def build_morning_brief_graph(db: Session, user: UserContext):
-    def init_brief(_state: MorningBriefState) -> dict[str, Any]:
-        return {
-            "graph_trace": [
-                {"node": "init_brief", "status": "ok", "summary": f"以角色 {user.role} 启动并行经营诊断晨报"}
-            ]
-        }
+def bounded(deadline, seconds, fn, *args):
+    remaining = min(seconds, deadline-monotonic())
+    if remaining <= 0:
+        raise TimeoutError()
+    future = POOL.submit(fn,*args)
+    try:
+        return future.result(timeout=remaining)
+    finally:
+        future.cancel()
 
-    def branch_sales_ads(_state: MorningBriefState) -> dict[str, Any]:
-        ad = tool_registry.invoke("get_ad_metrics", db=db, user=user)
-        anomalies = [x for x in ad["items"] if x["is_anomalous"]]
-        findings = [
-            {
-                "title": f"[广告异常] {a['sku_code']} ACOS 飙升至 {a['acos_pct']}%（前7天 {a['prev_acos_pct']}%）",
-                "severity": "high",
-                "detail": f"活动 {a['campaign_name']} 花费 {a['prev_spend']}→{a['spend']} {a['currency']}，归因销售 {a['prev_attributed_sales']}→{a['attributed_sales']}。",
-                "sku_code": a["sku_code"],
-            }
-            for a in anomalies
-        ]
-        evidence = [
-            {
-                "source_type": "domain_tool",
-                "source_id": "get_ad_metrics",
-                "metric": f"{a['sku_code']} ACOS",
-                "value": f"{a['acos_pct']}%",
-                "currency": a["currency"],
-                "time_range": ad["date_range"],
-                "calculation_note": f"spend={a['spend']}, attributed_sales={a['attributed_sales']}, window={a['attribution_window']}",
-            }
-            for a in anomalies
-        ]
-        recs = [
-            {
-                "action": f"复核 {a['sku_code']} 广告搜索词报告并提交预算优化草稿",
-                "priority": "P0",
-                "rationale": f"ACOS 高达 {a['acos_pct']}%，严重吞噬贡献利润",
-                "requires_approval": True,
-            }
-            for a in anomalies
-        ]
-        return {
-            "findings": findings,
-            "evidence": evidence,
-            "recommendations": recs,
-            "graph_trace": [{"node": "branch_sales_ads[并行]", "status": "ok", "summary": f"扫描广告活动 {len(ad['items'])} 个，发现异常 {len(anomalies)} 个"}],
-        }
 
-    def branch_inventory_eta(_state: MorningBriefState) -> dict[str, Any]:
-        inv = tool_registry.invoke("get_sku_inventory", db=db, user=user)
-        eta = tool_registry.invoke("get_shipment_eta_risks", db=db, user=user)
-        findings: list[dict[str, Any]] = []
-        evidence: list[dict[str, Any]] = []
-        recs: list[dict[str, Any]] = []
+def step(node, start, summary, status='ok'):
+    return dict(node=node, status=status, summary=f'{summary} · {int((monotonic()-start)*1000)}ms')
 
-        for x in inv["items"]:
-            if x["risk_tag"] == "stockout_critical":
-                findings.append({
-                    "title": f"[断货急报] {x['sku_code']}@{x['warehouse_code']} 可用仅余 {x['available']} 件（覆盖 {x['cover_days']} 天）",
-                    "severity": "high",
-                    "detail": f"日均销量 {x['daily_sales_7d']}，在途 {x['inbound']} 件（ETA {x['inbound_eta'] or '未知'}）。",
-                    "sku_code": x["sku_code"],
-                })
-                evidence.append({
-                    "source_type": "domain_tool",
-                    "source_id": "get_sku_inventory",
-                    "metric": f"{x['sku_code']}@{x['warehouse_code']} 覆盖天数",
-                    "value": x["cover_days"],
-                    "unit": "天",
-                    "calculation_note": f"available={x['available']}, daily={x['daily_sales_7d']}",
-                })
-                recs.append({
-                    "action": f"通过 Agent 12 核实 {x['sku_code']} 的断货窗口，再决定是否拟单",
-                    "priority": "P0",
-                    "rationale": f"当前可用库存仅覆盖 {x['cover_days']} 天",
-                    "requires_approval": True,
-                })
-            elif x["risk_tag"] == "slow_moving_aging":
-                findings.append({
-                    "title": f"[滞销预警] {x['sku_code']}@{x['warehouse_code']} 库龄达 {x['avg_age_days']} 天",
-                    "severity": "medium",
-                    "detail": f"可用 {x['available']} 件，按当前日均销量需 {x['cover_days']} 天消化。",
-                    "sku_code": x["sku_code"],
-                })
 
-        for e in eta["items"]:
-            if e["is_stockout_before_eta"]:
-                findings.append({
-                    "title": f"[物流延误] {e['sku_code']} 货件 {e['shipment_no']} 延误 {e['delay_days']} 天",
-                    "severity": "high",
-                    "detail": f"预计在到货前出现 {e['potential_stockout_gap_days']} 天断货缺口（ETA {e['estimated_eta']}，模拟值）。",
-                    "sku_code": e["sku_code"],
-                })
+def plan(options, rows, remaining):
+    from app.core.config import settings
+    llm = get_qwen_chat_model(timeout=remaining, max_retries=0, temperature=0)
+    if llm is None:
+        return [], 'deterministic-fallback'
+    payload = dict(choices=options, facts=[{k:x[k] for k in ('id','source','risk','date','text','currency','stale')} | {'scope':facts.key([x['store'],x['sku']])[:8]} for x in rows if x['source']!='progress'])
+    text = llm.invoke([('system','你是经营总监。选择最有价值的反证调查。supply 核对补货与断货，ledger 核查五项影响，terms 查零转化，orders 查异常订单。只返回 JSON 数组，最多两个 choices 中的编号字符串；证据足够或无选项返回 []。不要解释。'),('human',json.dumps(payload,ensure_ascii=False))]).content
+    picks = json.loads(text.strip().removeprefix('```json').removeprefix('```').removesuffix('```'))
+    if not isinstance(picks,list) or len(picks)>2 or any(not isinstance(i,str) or i not in options for i in picks) or len(set(picks))!=len(picks):
+        raise ValueError('无效引用')
+    return picks, 'qwen:'+settings.llm_model
 
-        return {
-            "findings": findings,
-            "evidence": evidence,
-            "recommendations": recs,
-            "graph_trace": [{"node": "branch_inventory_eta[并行]", "status": "ok", "summary": f"扫描库存 {len(inv['items'])} 条、在途货件 {len(eta['items'])} 票"}],
-        }
 
-    def branch_finance_rma(_state: MorningBriefState) -> dict[str, Any]:
-        profit = tool_registry.invoke("get_profit_breakdown", db=db, user=user)
-        rma = (tool_registry.invoke("get_return_insights", db=db, user=user)
-               if user.can_access_module("rma") else {"sample_count": 0})
-        drops = [x for x in profit["items"] if x["comparable"] and x["profit_delta"] < 0]
+def build_morning_brief_graph(bind,user,scope):
+    deadline=monotonic()+float(os.getenv('BRIEF_SECONDS','45'))
+    def scan(tools):
+        rows, gaps = [], []
+        for sid,code in scope[0]:
+            for tool in tools:
+                try:
+                    result=facts.read(bind,user,scope,tool,sid,code)
+                    rows.extend(result)
+                    if not result and tool!='progress':
+                        gaps.append(f'{sid}/{code}/{tool} 无样本')
+                except Exception as exc:
+                    gaps.append(f'{sid}/{code}/{tool} '+('权限受限' if isinstance(exc,PermissionError) else '无历史快照' if scope[2] else type(exc).__name__))
+        return rows,gaps
 
-        findings = [
-            {
-                "title": f"[利润下滑] {d['sku_code']} 近7天贡献利润环比下降 {abs(d['profit_delta']):.2f} {d['currency']}",
-                "severity": "high",
-                "detail": describe(d),
-                "sku_code": d["sku_code"],
-            }
-            for d in drops
-        ]
-        evidence = [
-            {
-                "source_type": "domain_tool",
-                "source_id": "get_profit_breakdown",
-                "metric": f"{d['sku_code']} 贡献利润环比",
-                "value": d["profit_delta"],
-                "currency": d["currency"],
-                "time_range": d["recent_range"],
-                "calculation_note": f"本期={d['contribution_profit']}, 上期={d['prev_contribution_profit']}",
-            }
-            for d in drops
-        ]
-        for row in profit["items"]:
-            if not row["comparable"]:
-                findings.append(dict(title=f"[利润待核] {row['sku_code']} · {row['currency']}",
-                                     severity="medium", detail=describe(row), sku_code=row["sku_code"]))
-        if rma["sample_count"] > 0:
-            evidence.append({
-                "source_type": "domain_tool",
-                "source_id": "get_return_insights",
-                "metric": "退货原因聚类",
-                "value": str(rma["category_distribution"]),
-                "unit": f"{rma['sample_count']} 单",
-            })
+    def branch(name,tools):
+        def run(state):
+            start=monotonic()
+            try:
+                rows,gaps=bounded(deadline,10,scan,tools)
+            except TimeoutError:
+                rows,gaps=[],['超时']
+            return dict(rows=rows,graph_trace=[step(name,start,f'{len(rows)} 条证据 '+'；'.join(gaps),'partial' if gaps else 'ok')])
+        return run
 
-        return {
-            "findings": findings,
-            "evidence": evidence,
-            "recommendations": [],
-            "graph_trace": [{"node": "branch_finance_rma[并行]", "status": "ok", "summary": f"分解利润记录 {len(profit['items'])} 条，退货样本 {rma['sample_count']} 条"}],
-        }
+    def investigate(state):
+        extra,log,seen=[],[],set()
+        model='deterministic-fallback'
+        for n in range(2):
+            options={}
+            offered=set()
+            for x in sorted(state['rows'],key=lambda r:r['id']):
+                if not x['risk']:
+                    continue
+                for tool in CHECKS[x['source']]:
+                    args=(tool,x['store'],x['sku'])
+                    if args not in seen and user.can_access_module(facts.MODULE[tool]) and (not scope[2] or tool=='ledger') and (tool!='terms' or scope[1]==7):
+                        if args not in offered:
+                            offered.add(args)
+                            options[tool+':'+x['id']]=(x,args)
+            if n and not options:
+                break
+            start=monotonic()
+            try:
+                picks,label=bounded(deadline,20,plan,list(options),state['rows']+extra, min(19,deadline-start))
+                model=label
+                log.append(step('plan',start,f'{label} 选择 {picks}；未选 {sorted(set(options)-set(picks))}', 'ok' if label.startswith('qwen:') else 'partial'))
+            except Exception as exc:
+                log.append(step('plan',start,type(exc).__name__+' · 未补查','partial'))
+                break
+            if not picks:
+                break
+            for pick in picks:
+                x,args=options[pick]
+                start=monotonic()
+                if args in seen:
+                    log.append(step(pick,start,'重复工具','partial'))
+                    continue
+                seen.add(args)
+                try:
+                    rows=bounded(deadline,5,facts.read,bind,user,scope,*args)
+                    current=bounded(deadline,5,facts.read,bind,user,scope,x['source'],*args[1:])
+                    if x not in current:
+                        raise RuntimeError('数据变化')
+                    extra.extend(rows)
+                    log.append(step(pick,start,f'{len(rows)} 条补证','ok' if rows else 'partial'))
+                except Exception as exc:
+                    log.append(step(pick,start,type(exc).__name__+' · 范围或数据需复核','partial'))
+        return dict(rows=extra,graph_trace=log,model=model)
 
-    def executive_synthesis(state: MorningBriefState) -> dict[str, Any]:
-        high_cnt = sum(1 for f in state["findings"] if f["severity"] == "high")
-        fallback = (
-            f"【演示数据 · 今日 AI 经营晨报】共 {len(state['findings'])} 项关注点，其中高危 {high_cnt} 项。\n"
-            + "\n".join(f"{f['title']} · {f['detail']}" for f in state["findings"])
-        )
-        summary, model_used = invoke_qwen_text(
-            "你是跨境电商公司总经理的 AI 经营参谋。请将三大并行域的发现总结为简洁、按 P0/P1 排优的每日晨报，必须保留原币种，严禁虚构指标。",
-            f"三大域发现：{state['findings']}\n证据：{state['evidence']}",
-            fast=False,
-            fallback_text=fallback,
-        )
-        return {
-            "summary": summary,
-            "model_used": model_used,
-            "graph_trace": [{"node": "executive_synthesis[扇入汇总]", "status": "ok", "summary": f"生成每日经营晨报 ({model_used})"}],
-        }
+    graph=StateGraph(State)
+    for name,tools in BRANCHES.items():
+        graph.add_node(name,branch(name,tools))
+        graph.add_edge(START,name)
+    graph.add_node('investigate',investigate)
+    graph.add_edge(list(BRANCHES),'investigate')
+    graph.add_edge('investigate',END)
+    return graph.compile()
 
-    builder = StateGraph(MorningBriefState)
-    builder.add_node("init_brief", init_brief)
-    builder.add_node("branch_sales_ads", branch_sales_ads)
-    builder.add_node("branch_inventory_eta", branch_inventory_eta)
-    builder.add_node("branch_finance_rma", branch_finance_rma)
-    builder.add_node("executive_synthesis", executive_synthesis)
 
-    builder.add_edge(START, "init_brief")
-    builder.add_edge("init_brief", "branch_sales_ads")
-    builder.add_edge("init_brief", "branch_inventory_eta")
-    builder.add_edge("init_brief", "branch_finance_rma")
-    builder.add_edge("branch_sales_ads", "executive_synthesis")
-    builder.add_edge("branch_inventory_eta", "executive_synthesis")
-    builder.add_edge("branch_finance_rma", "executive_synthesis")
-    builder.add_edge("executive_synthesis", END)
-    return builder.compile()
+def rank(rows):
+    issues=[]
+    for x in rows:
+        if not x['risk']:
+            continue
+        src=x['source']
+        same=[r for r in rows if (r['store'],r['sku'])==(x['store'],x['sku']) and (not x['currency'] or not r['currency'] or r['currency']==x['currency'])]
+        def matches(kind):
+            return [r for r in same if r['source']==kind and (not r.get('warehouse') or not x.get('warehouse') or x['warehouse']==r['warehouse'])]
+        if src=='stock' and any(r['risk'] for r in matches('eta')):
+            continue
+        score,owner,action,review=ACTION[src]
+        reasons=[{'eta':'预计可售无法覆盖到货等待期','stock':'按近7天日均销量，覆盖不足一周','quality':'至少两笔独立订单出现破损','profit':'相邻窗口贡献利润减少','ads':'活动 ACOS 达到40%复查线，不等于亏损','sales':'基期至少10件，销量下降至少20%'}[src]]
+        if src in ('eta','stock') and matches('ads') and any(r['positive'] for r in matches('profit')):
+            reasons.append('SKU 贡献利润仍为正，先核可售与 ETA，再评估放量')
+        if src=='profit' and x['spend_up']:
+            reasons.append('广告费用上升已计入利润，交 08 对账，不重复累计损失')
+        if src=='quality' and any(r['replenish'] for r in matches('supply')):
+            reasons.append('补货前由采购复核质量，不能推定供应商责任')
+            score+=10
+        if x['stale']:
+            score-=30
+            reasons.append('来源过期，先刷新')
+        related=[x]
+        if src=='eta':
+            related.extend(matches('stock'))
+        if src in ('eta','stock'):
+            related.extend(matches('supply'))
+            related.extend(matches('profit'))
+            related.extend(matches('ads'))
+        if src=='profit':
+            related.extend(r for r in matches('ledger') if r['date']==x['date'])
+        if src=='ads':
+            related.extend(r for r in matches('terms') if x['object'].startswith(r['object']+' ·') and r['date']==x['date'])
+        if src=='quality':
+            related.extend(matches('supply'))
+        if src=='sales':
+            related.extend(matches('orders'))
+        issues.append(dict(**x,score=score,owner=owner,action=action,review=review,reason='；'.join(reasons),refs=[r['id'] for r in related],priority='P0' if score>=90 else 'P1' if score>=65 else 'P2'))
+    return sorted(issues,key=lambda i:(-i['score'],i['id']))
 
 
 @agent_registry.register(
@@ -225,30 +191,22 @@ def build_morning_brief_graph(db: Session, user: UserContext):
     description="并行汇总销售/广告、库存/物流、财务/售后三大领域事实，生成带证据的每日经营晨报",
 )
 def run_agent_11(db: Session, user: UserContext, params: dict) -> AIScenarioResponse:
-    graph = build_morning_brief_graph(db, user)
-    final_state: MorningBriefState = graph.invoke({
-        "findings": [],
-        "evidence": [],
-        "recommendations": [],
-        "graph_trace": [],
-        "summary": "",
-        "model_used": "",
-    })
-    return AIScenarioResponse(
-        scenario="morning_brief",
-        agent_id="Agent 11",
-        owner="core",
-        summary=final_state["summary"],
-        findings=[FindingItem(**f) for f in final_state["findings"]],
-        recommendations=[RecommendationItem(**r) for r in final_state["recommendations"]],
-        evidence=[EvidenceItem(**e) for e in final_state["evidence"]],
-        data_as_of=date.today().isoformat(),
-        confidence=0.91,
-        requires_approval=bool(final_state["recommendations"]),
-        limitations=[
-            "演示模拟数据，范围严格受当前登录账号的店铺/仓库权限约束",
-            "贡献利润未包含头程、仓储及管理费用，不等同于最终净利润",
-        ],
-        graph_trace=[GraphStepTrace(**g) for g in final_state["graph_trace"]],
-        model_used=final_state["model_used"],
-    )
+    scope=facts.scopes(db,user,params)
+    bind=db.get_bind()
+    db.rollback()
+    state=build_morning_brief_graph(bind,user,scope).invoke(dict(rows=[],graph_trace=[],model=''))
+    rows=sorted(state['rows'],key=lambda r:r['id'])
+    issues=rank(rows)
+    partial=not rows or any(t['status']!='ok' for t in state['graph_trace']) or any(x['stale'] or x.get('missing') for x in rows)
+    report=dict(generated=datetime.now(facts.ZONE).isoformat(timespec='seconds'),zone='Asia/Shanghai',days=scope[1],
+                cutoff=scope[2] or max((x['date'] for x in rows if x['date'] and x['source']!='progress'),default=None),
+                status='部分完成' if partial else '完成',issues=issues,rows=rows,filters={k:v for k,v in params.items() if k!='question'},log=state['graph_trace'],model=state['model'])
+    report=archive.save(bind,user,scope,report)
+    issues=report['issues']
+    summary=f"演示数据 · 经营晨报 · {report['status']}，{len(issues)} 项关注"+'；'.join(f"{i['store']} {i['sku']} {i['risk']}：{i['action']}" for i in issues[:3])
+    return AIScenarioResponse(scenario='morning_brief',agent_id='Agent 11',owner='core',summary=summary,
+        executive_brief=report,graph_trace=state['graph_trace'],model_used=state['model'],data_as_of=report['cutoff'] or '未知',
+        confidence=.45 if partial else .85,limitations=['各源独立截止，非同期变化不能推断因果。贡献利润未扣头程、仓储和管理费用。'],
+        findings=[dict(title=i['risk']+' · '+i['sku'],severity='high' if i['priority']=='P0' else 'medium',detail=i['text']+i['currency'],sku_code=i['sku'],evidence_ids=i['refs']) for i in issues],
+        recommendations=[dict(action=i['action'],priority=i['priority'],rationale=i['reason'],evidence_ids=i['refs']) for i in issues],
+        evidence=[dict(source_type='domain_tool',source_id=r['id'],metric=r['store']+' '+r['sku']+' '+r['object'],value=r['text'],currency=r['currency'],time_range=r['date']) for r in rows])

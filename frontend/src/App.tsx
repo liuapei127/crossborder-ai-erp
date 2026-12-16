@@ -208,7 +208,7 @@ export function App() {
               <FinanceRmaPage mode="rma" userVersion={userVersion} profile={profile} deepLink={deepLink} />
             )}
             {activeNav === "ai_workbench" && (
-              <AIWorkbenchPage userVersion={userVersion} profile={profile} deepLink={deepLink} />
+              <AIWorkbenchPage userVersion={userVersion} profile={profile} deepLink={deepLink} go={handleNavigateDeepLink} ask={p=>{setCopilotPrompt(p);setCopilotOpen(true)}} />
             )}
             {activeNav === "system" && (
               <SystemPage

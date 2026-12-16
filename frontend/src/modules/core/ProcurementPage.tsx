@@ -4,11 +4,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { CheckCircle2 } from "lucide-react";
 import { apiFetch, getCurrentDemoUser, runAIScenario, type AIScenarioResponse, type AIActionDraft,
   type DemoUser, type ProcurementMeta, type PurchaseOrder, type ReplenishmentRecommendationItem,
-  type ReplenishmentScanResp, type ReplenishmentPlanItem } from "@/lib/api";
+  type ReplenishmentScanResp, type ReplenishmentPlanItem, type SupplierHandoffCheckResp } from "@/lib/api";
 import { Button } from "@/components/ui/primitives";
 import { AIPanel } from "@/components/ai/AIPanel";
 import { ReplenishmentDecision } from "./procurement/ReplenishmentDecision";
 import { ReplenishmentTab, type ScanParams } from "./procurement/ReplenishmentTab";
+import type { SupplierEvalQuery } from "./procurement/SupplierEvaluationPanel";
 import { OrderChanges } from "./procurement/OrderChanges";
 import { PurchaseOrdersTab } from "./procurement/PurchaseOrdersTab";
 import { RiskCenter } from "./procurement/RiskCenter";
@@ -47,6 +48,7 @@ function ProcurementWorkspace({ highlightRef, risk }: { highlightRef?: string | 
   const [editor, setEditor] = useState<POEditorSeed | null>(null), [receipt, setReceipt] = useState<PurchaseOrder | null>(null);
   const [traceId, setTraceId] = useState<string | null>(null), [reason, setReason] = useState<ReasonAction | null>(null);
   const loadId = useRef(0);
+  const aiSeq = useRef(0);
   const canPatrol = ["admin","buyer","approver"].includes(role);
   const canManage = ["admin", "buyer"].includes(role), canGenerate = ["admin", "buyer", "operator"].includes(role);
   const canReceive = ["admin", "buyer", "warehouse"].includes(role);
@@ -122,6 +124,7 @@ function ProcurementWorkspace({ highlightRef, risk }: { highlightRef?: string | 
   }
 
   async function runAI(plan?: ReplenishmentPlanItem, rec?: ReplenishmentRecommendationItem, patrolSku?: string) {
+    const seq = ++aiSeq.current;
     setAiBusy(true); setAiError(null); setAiResult(null);
     try {
       const payload = patrolSku ? {mode: "diagnose", sku_code: patrolSku, transit_days: 15, sales_window_days: 7, target_cover_days: 30} : plan ? { mode: "diagnose", sku_code: plan.sku_code, target_cover_days: plan.target_cover_days,
@@ -129,9 +132,29 @@ function ProcurementWorkspace({ highlightRef, risk }: { highlightRef?: string | 
         transit_days: rec?.transit_days ?? plan.transit_days ?? applied.transit_days,
         ...(rec ? { recommendation_id: rec.id } : {}) } : {};
       const result = await runAIScenario(plan || patrolSku ? "smart_replenishment" : "supplier_evaluation", payload);
+      if (seq !== aiSeq.current) return;
       setAiResult(result);
       requestAnimationFrame(() => document.getElementById("procurement-ai")?.scrollIntoView({ behavior: "smooth", block: "start" }));
-    } catch (e) { setAiError(errorText(e)); } finally { setAiBusy(false); }
+    } catch (e) { if (seq === aiSeq.current) setAiError(errorText(e)); } finally { if (seq === aiSeq.current) setAiBusy(false); }
+  }
+
+  async function runSupplierAI(query: SupplierEvalQuery = {}) {
+    const seq = ++aiSeq.current;
+    setAiBusy(true); setAiError(null);
+    try {
+      const result = await runAIScenario("supplier_evaluation", query as Record<string, unknown>);
+      if (seq !== aiSeq.current) return;
+      setAiResult(result);
+      requestAnimationFrame(() => document.getElementById("procurement-ai")?.scrollIntoView({ behavior: "smooth", block: "start" }));
+    } catch (e) { if (seq === aiSeq.current) setAiError(errorText(e)); } finally { if (seq === aiSeq.current) setAiBusy(false); }
+  }
+
+  async function handoffToAgent12(check: SupplierHandoffCheckResp) {
+    if (!check.agent12_supported) return;
+    pick(check.sku_code);
+    setTab(0);
+    const matchingPlan = scan?.items.find(x => x.sku_code === check.sku_code);
+    await runAI(matchingPlan || undefined, undefined, matchingPlan ? undefined : check.sku_code);
   }
 
   function onExecuted(poId?: string) {
@@ -171,8 +194,8 @@ function ProcurementWorkspace({ highlightRef, risk }: { highlightRef?: string | 
     {tab === 3 && canPatrol && <RiskCenter canManage={canManage} refresh={refresh}
       diagnose={code => {pick(code); setTab(0); void runAI(undefined, undefined, code);}}
       openPO={setTraceId} openTransfers={() => go("inventory","transfers")}/>}
-    {tab === 0 && <ReplenishmentTab meta={meta} scan={scan} recommendations={recommendations} params={params} setParams={setParams} loading={loading || busy} canManage={canManage} canGenerate={canGenerate} aiBusy={aiBusy} highlightSku={sku} onPick={code => { pick(code); setAiResult(null); }}
-      onRefresh={() => { setAiResult(null); setApplied({ ...params }); }} onGenerate={generate} onAI={runAI} onManual={(plan, rec) => setEditor({ plan, recommendationId: rec?.id })}
+    {tab === 0 && <ReplenishmentTab meta={meta} scan={scan} recommendations={recommendations} params={params} setParams={setParams} loading={loading || busy} canManage={canManage} canGenerate={canGenerate} aiBusy={aiBusy} highlightSku={sku} onPick={code => { aiSeq.current++; pick(code); setAiResult(null); }}
+      onRefresh={() => { aiSeq.current++; setAiResult(null); setApplied({ ...params }); }} onGenerate={generate} onAI={runAI} onSupplierAI={p => void runSupplierAI({ sku_code: p.sku_code, from_replenishment: true, store_id: p.store_id || undefined, warehouse_id: p.warehouse_id || undefined, transit_days: p.transit_days })} onManual={(plan, rec) => setEditor({ plan, recommendationId: rec?.id })}
       onDismiss={rec => setReason({ title: `忽略补货建议 · ${rec.rec_no}`, path: `/api/procurement/replenishment/recommendations/${rec.id}/dismiss`, description: "忽略后补货单将归档，保留当时的计算依据和处理原因。" })} onOpenPO={setTraceId} />}
     {tab === 1 && (canManage || role==="approver") && <OrderChanges orders={orders}
       manage={canManage} approve={["admin","approver"].includes(role)} refresh={refresh}/>}
@@ -197,7 +220,7 @@ function ProcurementWorkspace({ highlightRef, risk }: { highlightRef?: string | 
           setAiResult(result); void refresh();
           requestAnimationFrame(() => document.getElementById("procurement-ai")?.scrollIntoView({ behavior: "smooth", block: "start" }));
         } : undefined} />}
-      <AIPanel title="采购 AI 决策与审批" result={aiResult} loading={aiBusy} error={aiError} procurementMeta={meta} canApprove={canManage} onDraftExecuted={onExecuted} /></div>}
+      <AIPanel title="采购 AI 决策与审批" result={aiResult} loading={aiBusy} error={aiError} procurementMeta={meta} canApprove={canManage} onDraftExecuted={onExecuted} supplierBusy={aiBusy} onRerunSupplier={q => void runSupplierAI(q)} onOpenPO={setTraceId} onHandoffAgent12={c => void handoffToAgent12(c)} /></div>}
     {editor && <POEditor meta={meta} seed={editor} plans={scan?.items} onClose={() => setEditor(null)} onSaved={po => { setEditor(null); setNotice({ text: `${po.po_no} 已保存，当前状态为${po.status === "submitted" ? "待审批" : "草稿"}。`, poId: po.id }); void refresh(); }} />}
     {receipt && <ReceiptDialog po={receipt} onClose={() => setReceipt(null)} onReceived={() => refresh()} />}
     {traceId && <TraceDrawer key={traceId} poId={traceId} onClose={() => setTraceId(null)} />}

@@ -101,6 +101,10 @@ function newSessionId() {
 }
 
 // Older gateways only accept an explicit SKU. Never replay prior answers as prompt text.
+function briefScope(question:string){
+  const match=/^晨报 ([\w.-]+) ([\w.-]+) 近(7|14|30)天：/.exec(question);
+  return match ? {store_id:match[1],sku_code:match[2],sales_window_days:Number(match[3])} : {};
+}
 function legacyFollowUpSku(question: string, turns: Turn[]) {
   if (/sku-|\bA\d{3}\b|全[部局店站]|所有|其他|其它|定义|区别|公式|是什么|政策|制度|知识库|流程|什么意思/i.test(question)) return;
   if (!/它|这款|上面|刚才|这个|该商品|那|呢|还[能剩有]|再看|继续/.test(question)) return;
@@ -382,7 +386,8 @@ export function CopilotDrawer({
     try {
       const result = await apiFetch<AIScenarioResponse>("/api/ai/chat", {
         method: "POST",
-        body: JSON.stringify({ question: query, session_id: sessionId, sku_code: followUpSku }),
+        body: JSON.stringify({ question: query, session_id: sessionId, sku_code: followUpSku,
+          ...briefScope(query) }),
         signal: controller.signal,
       });
       if (!result?.summary?.trim() || !Array.isArray(result.evidence)) {

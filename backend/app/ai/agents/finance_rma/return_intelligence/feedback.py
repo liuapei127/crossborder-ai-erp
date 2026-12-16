@@ -1,5 +1,5 @@
 from collections import Counter
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -38,6 +38,7 @@ class Feedback(BaseModel):
     store: str
     sku: str | None
     day: date
+    reported_at: datetime = Field(exclude=True)
     text: str
     order: str | None = None
     reason: str | None = None
@@ -98,7 +99,7 @@ def collect(db, user: UserContext, scope: Scope, legacy=False):
             if not legacy and len(rows) >= 36:
                 raise ValueError("两期合计超过 36 条，请缩短日期或按店铺、SKU、来源分组核对")
             data = dict(eid=f"E{len(rows)+1}", store=row.store_id, sku=code, source=src,
-                        day=getattr(row, ts.key).date(), status=row.status)
+                        day=getattr(row, ts.key).date(), reported_at=getattr(row, ts.key), status=row.status)
             if src == "return":
                 balanced = (row.received_qty > 0 and row.status in {"received", "closed"}
                             and min(row.qc_sellable_qty, row.qc_damaged_qty, row.hold_qty or 0) >= 0

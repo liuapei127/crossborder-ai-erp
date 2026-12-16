@@ -1,6 +1,7 @@
-import type { PurchaseSelection } from "@/lib/api";
+import type { PurchaseSelection, SupplierHandoffCheckResp } from "@/lib/api";
 import { useWorkspace } from "@/components/ui/WorkspaceContext";
 import { ProfitAnalysisPanel } from "./ProfitAnalysisPanel";
+import { SupplierEvaluationPanel, type SupplierEvalQuery } from "@/modules/core/procurement/SupplierEvaluationPanel";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -30,6 +31,10 @@ interface AIPanelProps {
   onDraftExecuted?: (poId?: string) => void;
   procurementMeta?: ProcurementMeta;
   canApprove?: boolean;
+  supplierBusy?: boolean;
+  onRerunSupplier?: (params: SupplierEvalQuery) => void;
+  onOpenPO?: (poId: string) => void;
+  onHandoffAgent12?: (check: SupplierHandoffCheckResp) => void;
 }
 
 export function PurchaseDraftApproval({ draft, procurementMeta, canApprove = true, onExecuted, onOpenPO }: {
@@ -196,7 +201,7 @@ export function CopySummaryButton({ text }: { text: string }) {
   );
 }
 
-export function AIPanel({ title, result, showReport = true, loading, error, onDraftExecuted, procurementMeta, canApprove }: AIPanelProps) {
+export function AIPanel({ title, result, showReport = true, loading, error, onDraftExecuted, procurementMeta, canApprove, supplierBusy, onRerunSupplier, onOpenPO, onHandoffAgent12 }: AIPanelProps) {
   const {go,user}=useWorkspace();
   const [reportCollapsed, setReportCollapsed] = useState(false);
   const [showAllEvidence, setShowAllEvidence] = useState(false);
@@ -538,6 +543,17 @@ export function AIPanel({ title, result, showReport = true, loading, error, onDr
             </section>}
 
             {result.profit_analysis && <ProfitAnalysisPanel data={result.profit_analysis}/>}
+            {result.supplier_analysis && (
+              <SupplierEvaluationPanel
+                data={result.supplier_analysis}
+                meta={procurementMeta}
+                missingItems={result.missing_items}
+                busy={supplierBusy}
+                onRerun={onRerunSupplier}
+                onOpenPO={onOpenPO}
+                onHandoffAgent12={onHandoffAgent12}
+              />
+            )}
             {/* 6. Evidence Table */}
             {result.evidence.length > 0 && (
               <section>

@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.core.audit import write_audit_log
 from app.core.database import get_db
 from app.core.security import UserContext, get_current_user
+from app.domains.inventory import outbound_lots
 from app.domains.inventory.service import post_outbound
 from app.domains.finance_rma.service import settle_batch
 from app.domains.sales_ads import service as svc
@@ -124,6 +125,8 @@ class Freeze(Input):
 
 
 class ShipOrderRequest(Input):
+    batch_allocations: list[outbound_lots.Pick] = Field(default_factory=list, max_length=32)
+    unbatched_qty: int | None = Field(default=None, strict=True, ge=0, le=2147483647)
     order_item_id: str
     warehouse_id: str = "wh-fba-us"
     ship_qty: Qty
@@ -377,8 +380,28 @@ def unfreeze(order_id: str, db: DB, user: Actor):
     return save_order(db, user, order, "unfreeze")
 
 
+@router.get("/orders/{order_id}/outbound-lots")
+def order_lots(order_id: str, order_item_id: str, warehouse_id: str, db: DB, user: Actor):
+    user.require_module_access("sales")
+    user.require_action("ops")
+    user.require_warehouse_access(warehouse_id)
+    order = scoped_row(db, user, SalesOrder, order_id)
+    item = next((i for i in order.items if i.id == order_item_id), None)
+    if not item:
+        raise HTTPException(404, "订单明细不存在")
+    try:
+        return outbound_lots.options(db, user, item, warehouse_id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 @router.post("/orders/{order_id}/ship")
 def ship_sales_order(order_id: str, payload: ShipOrderRequest, db: DB, user: Actor):
+    user.require_module_access("sales")
+    if db.get_bind().dialect.name == "sqlite":
+        conn = db.connection()
+        if not conn.connection.driver_connection.in_transaction:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
     order = editable(db, user, order_id, allow_frozen=True)
     user.require_warehouse_access(payload.warehouse_id)
     state = svc.review_state(order)
@@ -395,7 +418,12 @@ def ship_sales_order(order_id: str, payload: ShipOrderRequest, db: DB, user: Act
                 existing_ship.carrier) != (
                 order.id, payload.warehouse_id, item.sku_id, payload.ship_qty, payload.carrier):
             raise HTTPException(409, "发货幂等键已用于其他请求")
+        try:
+            original = outbound_lots.replay(db, user, order, item, existing_ship, payload)
+        except ValueError as exc:
+            raise HTTPException(409, "发货行、批次分配或原始出库凭证不符") from exc
         return {
+            **original,
             "idempotent_replay": True, "shipment_no": existing_ship.shipment_no,
             "order_no": order.order_no, "order_status": order.status,
         }
@@ -407,6 +435,7 @@ def ship_sales_order(order_id: str, payload: ShipOrderRequest, db: DB, user: Act
         raise HTTPException(status_code=400, detail=f"发货量 {payload.ship_qty} 超过待发量 {remaining}")
 
     try:
+        picks, unbatched = outbound_lots.prepare(db, user, item, payload)
         txn, balance, replay = post_outbound(
             db,
             user=user,
@@ -418,6 +447,9 @@ def ship_sales_order(order_id: str, payload: ShipOrderRequest, db: DB, user: Act
             request_key=payload.request_key,
             note=f"销售订单 {order.order_no} 发货出库",
         )
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "出库请求键冲突，请刷新重试") from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
@@ -443,9 +475,15 @@ def ship_sales_order(order_id: str, payload: ShipOrderRequest, db: DB, user: Act
         request_key=payload.request_key,
     )
     db.add(shipment)
-    db.commit()
+    try:
+        manifest = outbound_lots.record(db, user, item, shipment, txn, picks, unbatched)
+        db.commit()
+    except (IntegrityError, ValueError) as exc:
+        db.rollback()
+        raise HTTPException(409, "批次或出库凭证冲突，请刷新重试") from exc
 
     return {
+        **outbound_lots.public_picks(manifest),
         "idempotent_replay": False,
         "shipment_no": shipment.shipment_no,
         "order_no": order.order_no,

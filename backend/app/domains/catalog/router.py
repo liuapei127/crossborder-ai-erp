@@ -17,6 +17,7 @@ from app.core.audit import write_audit_log
 from app.core.changes import Change, change_fields, commit_change, replay
 from app.core.database import get_db
 from app.models.entities import CompetitorSnapshot
+from .listing_optimization import review
 from app.core.security import UserContext, get_current_user
 from app.domains.catalog.service import (
     MARKETS, CatalogScope, archive_precheck, compliance_of, listing_item, market_of,
@@ -83,6 +84,7 @@ class Payload(BaseModel):
 
 
 class Specs(Payload):
+    product_cm: tuple[PositiveFloat, PositiveFloat, PositiveFloat] | None = None
     box_cm: tuple[PositiveFloat, PositiveFloat, PositiveFloat] | None = None
     weight_g: PositiveFloat | None = None
     material: str | None = None
@@ -388,8 +390,12 @@ def create_listing(body: NewListing, scope: ListingEditor):
 
 
 @router.patch("/listings/{listing_id}")
-def edit_listing(listing_id: str, body: ListingChanges, scope: ListingEditor):
+def edit_listing(listing_id: str, body: ListingChanges, scope: ListingEditor, version: str | None = None):
     row = _listing(scope, listing_id)
+    original = version or row.version_label
+    scope.db.refresh(row, with_for_update=True)
+    if original != row.version_label:
+        raise HTTPException(409, '版本变化，请刷新')
     if body.store_id is not None:
         scope.user.require_store_access(body.store_id)
         if body.store_id != row.store_id:
@@ -404,6 +410,21 @@ def edit_listing(listing_id: str, body: ListingChanges, scope: ListingEditor):
     row.version_label = f"{major}.{int(minor) + 1}" if major and minor.isdigit() else "v1.1"
     _save(scope, "listing_update", row, DUPLICATE_MSKU)
     return get_listing(row.id, scope)
+
+
+@router.get('/listings/{listing_id}/revisions')
+def listing_versions(listing_id: str, scope: Scope):
+    return review.history(scope, listing_id)
+
+
+@router.post('/listings/{listing_id}/revisions')
+def propose_listing(listing_id: str, body: review.Proposal, scope: ListingEditor):
+    return review.save(scope, listing_id, body)
+
+
+@router.post('/listings/{listing_id}/revisions/{draft_id}/{action}')
+def decide_listing(listing_id: str, draft_id: str, action: Literal['confirm','cancel'], scope: ListingEditor):
+    return review.decide(scope, listing_id, draft_id, action)
 
 
 class NewQuote(Payload):

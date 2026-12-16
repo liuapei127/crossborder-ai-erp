@@ -7,6 +7,7 @@ from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.ai.gateway import router as ai_router
+from app.ai.agents.executive_brief import archive
 from app.ai.memory import redis_status
 from app.ai.rag.hybrid_rag import hybrid_rag
 from app.ai.rag.library import total_chunks
@@ -33,9 +34,14 @@ async def lifespan(_app: FastAPI):
     hybrid_rag.start_warmup()
     monitor = asyncio.create_task(hybrid_rag.monitor()) if hybrid_rag._use_milvus() else None
     patrol = asyncio.create_task(schedule()) if settings.app_env != "test" else None
+    brief = asyncio.create_task(archive.schedule()) if patrol else None
     try:
         yield
     finally:
+        if brief:
+            brief.cancel()
+            with suppress(asyncio.CancelledError):
+                await brief
         if monitor:
             monitor.cancel()
             with suppress(asyncio.CancelledError):
@@ -77,6 +83,7 @@ app.include_router(inventory_router)
 app.include_router(finance_router)
 app.include_router(procurement_router)
 app.include_router(ai_router)
+app.include_router(archive.router)
 app.include_router(knowledge_router)
 
 

@@ -1,3 +1,4 @@
+import { LabelRegistration } from "../inventory/ReturnLabels";
 import { ReturnInspection } from "../inventory/ReturnInspection";
 import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { useRef } from "react";
@@ -62,6 +63,8 @@ export function RmaWorkspace({
   const canWarehouseQc = (row: any) => profile?.role === "admin" || !!profile && profile.allowed_actions.includes("stock") &&
     (profile.allowed_warehouse_ids.includes("*") || profile.allowed_warehouse_ids.includes(row.warehouse_id || "wh-sz-cn"));
   const [qcRow, setQcRow] = useState<any>(null);
+  const [labelRow,setLabelRow] = useState<{id:string;return_no:string}|null>(null);
+  useEffect(()=>{setLabelRow(null); setQcRow(null);},[userVersion]);
   const [retError, setRetError] = useState("");
   const [retBusy, setRetBusy] = useState(false);
   const returnRequest = useRef(0);
@@ -630,6 +633,10 @@ export function RmaWorkspace({
                             授权退货
                           </Button>
                         )}
+                        {canOps && ["authorized","received"].includes(r.status) && r.received_qty < r.requested_qty &&
+                          <Button size="sm" variant="outline" onClick={()=>setLabelRow(r)}>
+                            {r.return_tracking_no?"更换退件标签":"登记退件标签"}
+                          </Button>}
                         {r.hold_qty > 0 && <Badge tone="amber">待复检 {r.hold_qty} 件</Badge>}
                         {["authorized", "received"].includes(r.status) && r.received_qty < r.requested_qty &&
                           (canWarehouseQc(r) ? (
@@ -961,6 +968,8 @@ export function RmaWorkspace({
         </AccessibleModal>
       )}
 
+      {labelRow && <LabelRegistration row={labelRow} close={()=>setLabelRow(null)}
+        saved={message=>{setLabelRow(null);setNotice(message);void loadAll();}}/>}
       {qcRow && <ReturnInspection row={qcRow} close={() => setQcRow(null)}
         saved={message => { setQcRow(null); setNotice(message); void loadAll(); }} />}
 

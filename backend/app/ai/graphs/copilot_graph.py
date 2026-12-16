@@ -419,7 +419,7 @@ def _compile_graph(bound: CopilotContext | None):
     def verify_evidence(state: CopilotState) -> CopilotState:
         user = context().user
         # This node has no edge back to ERP. A supplement can only fill a knowledge gap.
-        rag = revalidate(state["rag_result"], user, joint=True)
+        rag = revalidate(state["rag_result"], user, joint=True, deadline=state["deadline"])
         trace = list(state["graph_trace"])
         original = state["retrieval_query"]
         query = missing_query(state["plan"], rag, original)
@@ -441,7 +441,7 @@ def _compile_graph(bound: CopilotContext | None):
 
     def render_joint(state: CopilotState) -> CopilotState:
         user = context().user
-        rag = revalidate(state["rag_result"], user, joint=True)
+        rag = revalidate(state["rag_result"], user, joint=True, deadline=state["deadline"])
         answer = joint_answer(state["plan"], state["tool_outputs"], rag, user)
         checks = " · ".join(f"{c.need}={c.status}" for c in answer["evidence_checks"])
         answer["graph_trace"] = [*state["graph_trace"],

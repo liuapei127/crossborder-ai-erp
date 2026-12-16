@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from time import perf_counter
 
+from app.ai.rag.deadline import reads
 from app.ai.rag.library import recheck_hits
 from app.core.security import UserContext
 
@@ -11,9 +12,7 @@ def lookup(search, query: str, user: UserContext, pinned: tuple[str, ...], deadl
            *, supplement: bool = False) -> dict:
     start = perf_counter()
     try:
-        if deadline is not None and start >= deadline:
-            raise TimeoutError
-        result = search(query, user, top_k=4)
+        result = reads.call(lambda: search(query, user, top_k=4), deadline)
     except (TimeoutError, ConnectionError, FileNotFoundError):
         return {"found": False, "hits": [], "rag_backend": "unavailable", "unavailable": True,
                 "elapsed_ms": round((perf_counter() - start) * 1000)}
@@ -30,10 +29,10 @@ def lookup(search, query: str, user: UserContext, pinned: tuple[str, ...], deadl
             "stale": bool(result.get("stale") or unresolved)}
 
 
-def revalidate(result: dict, user: UserContext, *, joint: bool = False) -> dict:
+def revalidate(result: dict, user: UserContext, *, joint: bool = False, deadline: float | None = None) -> dict:
     try:
-        if joint or any(h.get("document_version") for h in result["hits"]):
-            result = recheck_hits(result, user)
+        if any(h.get("document_version") or (joint and h["chunk_id"].startswith("kb_")) for h in result["hits"]):
+            result = reads.call(lambda: recheck_hits(result, user), deadline)
     except (TimeoutError, ConnectionError, FileNotFoundError):
         return {**result, "hits": [], "found": False, "unavailable": True}
     if result.get("stale"):

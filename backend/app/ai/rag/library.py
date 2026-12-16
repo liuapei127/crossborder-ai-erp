@@ -23,6 +23,7 @@ from app.models.entities import AuditLog
 
 from app.core.config import settings
 from app.core.security import UserContext
+from .deadline import remaining
 from .hybrid_rag import DocChunk, _tokenize_mixed, hybrid_rag
 
 MAX_FILE = 5 * 1024 * 1024
@@ -35,7 +36,7 @@ def root() -> Path:
 
 def catalog_lock() -> FileLock:
     # Writers and GC take publish.lock first. Readers never wait on embedding.
-    return FileLock(str(root() / "catalog.lock"), timeout=10)
+    return FileLock(str(root() / "catalog.lock"), timeout=remaining(10))
 
 
 def _committed(marker: str) -> bool:

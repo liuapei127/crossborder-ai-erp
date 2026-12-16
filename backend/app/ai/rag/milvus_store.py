@@ -4,18 +4,19 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
 from contextlib import suppress
 from functools import lru_cache
 from math import isfinite
 from threading import Lock
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 from uuid import uuid4
 
 from app.core.config import settings
 
+from .deadline import expired, remaining
 from .timing import stage
 
 if TYPE_CHECKING:
@@ -25,6 +26,43 @@ DIM = 1024
 MANAGED_COLLECTION = "erp_managed_knowledge_v1"
 ENCODER_REVISION = "bge-cls-v1"
 QUERY_PREFIX = "为这个句子生成表示以用于检索相关文章："
+
+
+_inference_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rag-encoder")
+
+
+_Encode = Callable[[list[str]], list[list[float]]]
+
+
+class _QueryBatcher:
+    """Batch short cache misses already waiting for the same local encoder."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._pending: tuple[list[str], Future[list[list[float]]]] | None = None
+
+    def query(self, text: str, encode: _Encode) -> list[float]:
+        # Avoid padding every short question to the length of a large input.
+        if len(text) > 128 or settings.rag_query_batch_size == 1:
+            return _inference_pool.submit(encode, [text]).result()[0]
+        with self._lock:
+            if self._pending is None or len(self._pending[0]) >= settings.rag_query_batch_size:
+                batch: list[str] = []
+                self._pending = batch, _inference_pool.submit(self._run, batch, encode)
+            batch, future = self._pending
+            row = len(batch)
+            batch.append(text)
+        return future.result()[row]
+
+    def _run(self, batch: list[str], encode: _Encode) -> list[list[float]]:
+        # Seal the batch before encoding. A single request never waits for a timer.
+        with self._lock:
+            if self._pending is not None and batch is self._pending[0]:
+                self._pending = None
+        vectors = encode(batch)
+        if len(vectors) != len(batch):
+            raise ValueError("Unexpected BGE batch size")
+        return vectors
 
 
 class LocalBGE:
@@ -40,6 +78,7 @@ class LocalBGE:
         self.model = AutoModel.from_pretrained(path, local_files_only=True).eval()
         if self.model.config.hidden_size != DIM:
             raise ValueError("Expected a 1024-dimensional BGE model")
+        self._queries = _QueryBatcher()
 
     def encode(self, texts: list[str]) -> list[list[float]]:
         import torch
@@ -50,7 +89,7 @@ class LocalBGE:
             return torch.nn.functional.normalize(cls, dim=1).tolist()
 
     def query(self, text: str) -> list[float]:
-        return self.encode([QUERY_PREFIX + text])[0]
+        return self._queries.query(QUERY_PREFIX + text, self.encode)
 
 
 _model_lock = Lock()
@@ -152,7 +191,8 @@ class SearchScores(dict[int, float]):
         self.fallback_rows: set[int] = set()
 
 
-_collection_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix='rag-collection')
+# Eight simultaneous queries commonly need both a manual and an upload RPC.
+_collection_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix='rag-collection')
 
 
 class MilvusIndex:
@@ -162,13 +202,45 @@ class MilvusIndex:
         self.name = collection_name(chunks, self.encoder_revision)
         self.rows = {chunk.chunk_id: i for i, chunk in enumerate(chunks)}
         self._manual_ready = False
-        self.encoder = encoder_for_process(snapshot)
-        self.client = connect(settings.rag_database)
+        self._manual_lock = Lock()
+        self._checking: Future[bool] | None = None
+        with stage("encoder_load"):
+            self.encoder = encoder_for_process(snapshot)
+        with stage("milvus_connect"):
+            self.client = connect(settings.rag_database)
 
     def ready(self) -> bool:
         rows = self.client.query(self.name, filter="", output_fields=["chunk_id"], limit=len(self.rows) + 1,
-                                 consistency_level="Strong", timeout=5)
+                                 consistency_level="Strong", timeout=remaining(5))
         return {r["chunk_id"] for r in rows} == self.rows.keys()
+
+    def probe(self) -> bool:
+        # Transport errors retire the client. An absent manual must not hide uploads.
+        if not self.client.has_collection(self.name, timeout=2):
+            with self._manual_lock:
+                self._manual_ready = False
+            return False
+        return self.search("库存管理", 1) is not None
+
+    def _check_manual(self) -> bool:
+        # Share one readiness RPC even on failure. Never queue a second RPC behind it.
+        with self._manual_lock:
+            if self._manual_ready:
+                return True
+            pending = self._checking
+            if pending is None:
+                self._checking = check = Future()
+        if pending is not None:
+            return pending.result(timeout=remaining(5))
+        ready = False
+        try:
+            ready = self.ready()
+            return ready
+        finally:
+            with self._manual_lock:
+                self._manual_ready = ready
+                self._checking = None
+                check.set_result(ready)
 
     def search(self, text: str, limit: int, extra: list[DocChunk] | None = None) -> SearchScores | None:
         fingerprint = encoder_fingerprint()
@@ -190,32 +262,33 @@ class MilvusIndex:
             return None
         try:
             with stage("embedding"):
+                remaining(5)
                 vector = _query_cache.query(self.encoder, fingerprint, text)
+                remaining(5)
         except Exception:
             return None
 
         def fetch(name, allowed):
             try:
                 with stage("manual_search" if name == self.name else "managed_search"):
-                    if name == self.name and not getattr(self, "_manual_ready", True):
-                        self._manual_ready = self.ready()
-                        if not self._manual_ready:
-                            return None
+                    if name == self.name and not getattr(self, "_manual_ready", True) and not self._check_manual():
+                        return None
                     options = {}
                     if name == MANAGED_COLLECTION:
                         revisions = sorted({key.partition("#")[0] for key in allowed})
                         options["filter"] = f"revision in {json.dumps(revisions)}"
                     result = self.client.search(
                         name, data=[vector], anns_field="vector", **options,
-                        limit=min(limit, len(allowed)), timeout=5,
+                        limit=min(limit, len(allowed)), timeout=remaining(5),
                         search_params={"metric_type": "COSINE", "params": {}},
                     )
                 hits = result[0] if result else []
                 return {allowed[hit['chunk_id']]: float(hit['distance'])
                         for hit in hits if hit['chunk_id'] in allowed}
             except Exception:
-                if name == self.name:
-                    self._manual_ready = False
+                if name == self.name and not expired():
+                    with self._manual_lock:
+                        self._manual_ready = False
                 return None
 
         # Overlap every authorized collection (manual and each active upload);

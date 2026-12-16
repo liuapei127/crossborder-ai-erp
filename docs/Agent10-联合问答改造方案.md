@@ -8,7 +8,7 @@
 
 [验收报告与复跑命令](agent10-eval/README.md)包含[新增混合题](agent10-eval/questions.jsonl)、[首轮失败记录](agent10-eval/first/answers.json)、[复测结果](agent10-eval/answers.json)及[检索排名](agent10-eval/search.json)。同一批 30 题首轮 29 题通过。修复预算变更规则漏判后，同题回归 30 题通过。旧图只路由到单一来源。当前使用规则规划和按需补查，没有启用模型规划。
 
-纯 ERP 查询首轮耗时增幅超标。改为复用已编译的 LangGraph，按请求传入身份与数据库会话，并增加并发隔离测试。复测每组每路径 100 次，纯知识、纯 ERP 的 P95 均满足对应目标。真实 Milvus 的独立正例 Hit@4 为 30/30，MRR@5 为 0.8917。冷进程首次检索仍存在明显延迟，报告另列首次超时与预热后结果。
+纯 ERP 查询首轮耗时增幅超标。改为复用已编译的 LangGraph，按请求传入身份与数据库会话，并增加并发隔离测试。复测每组每路径 100 次，纯知识、纯 ERP 的 P95 均满足对应目标。真实 Milvus 的独立正例 Hit@4 为 30/30，MRR@5 为 0.8917。为避免首问等待 BGE 加载，FastAPI 默认在后台预热 Milvus，期间保留本地检索和降级提示。见[冷启动对照与运行开关](agent10-eval/README.md#冷启动优化复测2026-12-16)。
 
 ## 第四阶段实现记录 · 2026-12-16
 
@@ -52,7 +52,7 @@
 
 联合轮的短记忆保留范围、主题、来源版本和授权摘要，不保存问答正文。追问无法核实原版本时要求重新查询，不能切换到同名资料。受管回答的持久化副本只保留占位信息和追踪编号，原问题用于授权范围一致时恢复对话。岗位、仓库、店铺或模块授权变化后，客户端收到新身份资料会清空当前对话。服务端独立校验历史标题、详情和追踪摘要，无法确认旧权限的记录也显示占位。
 
-**耗时限制**　`COPILOT_JOINT_BUDGET_SECONDS` 默认 5 秒，在发起每次查询前检查。已开始的同步调用仍可能超过时限。本机演示库曾遇到向量检索冷启动超过 30 秒，因此改为先取库存。单次探测不能证明 P95 达标。
+**耗时限制**　`COPILOT_JOINT_BUDGET_SECONDS` 默认 5 秒。先读 ERP，首查、补查和受管资料复核共享剩余预算，单次读取还受 `RAG_LOOKUP_TIMEOUT_SECONDS` 限制。读取超时后，回答仅使用已核实的证据。已开始的 ERP 查询、模型推理和网络调用可能继续执行，因此不能据此承诺整个聊天接口在 5 秒内完成。见[故障恢复与监控](agent10-eval/README.md#故障恢复与监控)。
 
 **复现**　在 `backend/` 的独立 MySQL 测试环境执行 `uv run --frozen --no-sync pytest -v tests/test_copilot_joint_inventory.py tests/test_copilot_grounded_chat.py tests/test_chat_history.py tests/test_knowledge_center.py tests/test_redis_memory.py tests/test_rag_transaction.py`。联合测试覆盖开发样例 J01–J03、S01–S04、P01–P04、F01–F03，包含模拟降级和超时。广告及利润样例留在第三阶段。
 

@@ -32,6 +32,7 @@ from app.ai.graphs import register_all_graphs
 from app.ai.graphs.copilot_graph import sku_in_scope
 from app.ai.graphs.replenishment_graph import resume_replenishment_graph
 from app.ai.memory import check_rate_limit, clear_session_history
+from app.ai.rag.deadline import reads
 from app.ai.rag.hybrid_rag import hybrid_rag
 from app.ai.rag.library import catalog, current, search_library, visible
 from app.ai.registry import agent_registry, tool_registry
@@ -288,7 +289,12 @@ def search_knowledge(
     top_k: int = Query(default=4, ge=1, le=10),
     _user: UserContext = Depends(get_current_user),
 ):
-    result = search_library(q, _user, top_k)
+    try:
+        result = reads.call(lambda: search_library(q, _user, top_k))
+    except TimeoutError as exc:
+        raise HTTPException(504, "知识检索超时，请稍后重试") from exc
+    except ConnectionError as exc:
+        raise HTTPException(503, "知识检索繁忙，请稍后重试") from exc
     return {"demo": True, "query": q, **result}
 
 

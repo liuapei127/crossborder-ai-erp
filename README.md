@@ -66,7 +66,7 @@ uv run --extra milvus python -m app.index_knowledge
 
 每个知识版本对应一个 `erp_knowledge_<摘要>` 集合，向量为 1024 维，使用 FLAT 和 COSINE。中断后可重复执行以补齐缺失片段。文档、切片或模型路径变化后重新建索引并重启后端，旧集合保留。更换模型权重时应使用新的模型目录。后端启动不建库、不写向量。
 
-在 AI 工作台的 Hybrid RAG 页检索后，查看实际检索方式。首次检索会加载本地模型，加载耗时取决于硬件。`/api/health` 的 `rag_backend` 可为 `pending`（尚未连接）、`milvus`、`fallback`（模型、集合或服务不可用，30 秒后下次检索再试）或 `local`。词表直接命中时，检索接口返回 `retrieval_mode=glossary`，其余结果通过 RRF 融合。索引只包含公共文档，不要将受限资料放入这两个文件。
+Milvus 模式默认后台预热。AI 工作台的「知识库管理中心」显示检索状态、降级率、P95 和超时次数。预热和故障期间允许本地检索。`/api/health` 的 `rag_backend` 可为 `pending`、`milvus`、`fallback` 或 `local`。单独检查检索就绪状态用 `GET /api/health/rag?require_ready=true`。默认每 15 秒巡检，连接故障退避 30 秒再重试，详见[故障恢复与监控](docs/agent10-eval/README.md#故障恢复与监控)。词表直接命中时，检索接口返回 `retrieval_mode=glossary`，其余结果通过 RRF 融合。索引只包含公共文档，不要将受限资料放入这两个文件。
 
 #### 知识库管理中心
 

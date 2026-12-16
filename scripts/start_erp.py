@@ -134,8 +134,12 @@ def check(port):
         raise ValueError("健康检查与 ERP 不符")
     if health.get("database_backend") != "mysql" or health.get("database_target") != "demo":
         raise ValueError("当前服务未使用 MySQL 演示库 crossborder_erp_demo")
-    if port == WEB and health != json.loads(get(API, "/api/health")):
-        raise ValueError("前端代理与后端健康信息不一致")
+    if port == WEB:
+        direct = json.loads(get(API, "/api/health"))
+        # Probe age, request counts and backend readiness can change between samples.
+        dynamic = {"rag_health", "rag_warmup", "rag_backend"}
+        if any(health.get(key) != direct.get(key) for key in (health.keys() | direct.keys()) - dynamic):
+            raise ValueError("前端代理与后端健康信息不一致")
 
 
 def listening(port):

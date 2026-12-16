@@ -11,13 +11,14 @@ Hybrid RAG 知识检索引擎（BM25 关键词检索 + 向量余弦检索 + RRF 
 """
 
 from collections import Counter, OrderedDict, deque
+from contextvars import Context
 from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 import logging
 import math
 import re
-from threading import Lock
+from threading import BoundedSemaphore, Lock, Thread
 import time
 from typing import Any
 
@@ -26,6 +27,7 @@ from rank_bm25 import BM25Okapi
 
 from app.core.config import settings
 from .chunking import sections
+from .deadline import expired, reads, remaining
 from .milvus_store import MilvusIndex, encoder_fingerprint
 from .query_rewrite import expand_query
 from .reranker import rerank
@@ -78,8 +80,17 @@ class HybridRAGEngine:
         self._loaded = False
         self._index: MilvusIndex | None = None
         self._lock = Lock()
+        self._search_slots = BoundedSemaphore(settings.rag_search_concurrency)
+        self._readers: Counter[int] = Counter()
+        self._lifetime = object()
+        self._queue_timeouts = 0
+        self._last_probe: float | None = None
+        self._probe_failures = 0
+        self._recoveries = 0
+        self._probe_failed = False
         self._retry_after = 0.0
         self._unavailable = False
+        self._warmup: dict[str, Any] = {"state": "disabled"}
         self._metrics_lock = Lock()
         self._backends: Counter[str] = Counter()
         self._hits = self._fallbacks = 0
@@ -101,41 +112,213 @@ class HybridRAGEngine:
             return "fallback"
         return "milvus" if self._index else "pending"
 
+    def warmup_status(self) -> dict[str, Any]:
+        # Each attempt replaces the snapshot. Health checks never queue behind inference.
+        return self._warmup.copy()
+
+    def _record_probe_locked(self, ok: bool) -> None:
+        self._last_probe = time.monotonic()
+        self._probe_failures += not ok
+        self._recoveries += ok and self._probe_failed
+        self._probe_failed = not ok
+
+    def health(self) -> dict[str, Any]:
+        """Read snapshots only, including during cold startup or a Milvus outage."""
+        now = time.monotonic()
+        backend = self.status()
+        last = self._last_probe
+        stale = last is not None and now - last > 2 * settings.rag_probe_interval_seconds + 10
+        stats = self.metrics()
+        return {
+            "backend": backend,
+            "ready": backend == "local" or (backend == "milvus" and not self._probe_failed and not stale),
+            "probe_stale": stale,
+            "probe_age_seconds": None if last is None else round(max(0, now - last), 1),
+            "retry_in_seconds": max(0, math.ceil(self._retry_after - now)),
+            "probe_failures": self._probe_failures, "recoveries": self._recoveries,
+            "requests": stats["count"], "fallbacks": stats["fallback"],
+            "fallback_rate": stats["fallback"] / max(1, stats["count"]),
+            "queue_timeouts": stats["vector_queue_timeouts"],
+            **reads.metrics(),
+            "p50_ms": round(stats["p50_ms"], 2), "p95_ms": round(stats["p95_ms"], 2),
+        }
+
+    def probe(self, lifetime: object) -> None:
+        """A background probe leases the reader like a query, without touching user metrics."""
+        with self._lock:
+            if (lifetime is not self._lifetime or not self._use_milvus()
+                    or self._warmup["state"] == "warming" or time.monotonic() < self._retry_after):
+                return
+            index = self._index
+            if index is None:
+                if settings.rag_warmup_enabled:
+                    self._start_warmup_locked()
+                return
+            self._readers[id(index)] += 1
+        ok, error = False, None
+        try:
+            ok = index.probe()
+        except Exception as exc:
+            error = exc
+        finally:
+            self._release_index(index, ok, error, probe=True)
+
+    async def monitor(self) -> None:
+        import asyncio
+
+        lifetime = self._lifetime
+        while lifetime is self._lifetime:
+            await asyncio.sleep(settings.rag_probe_interval_seconds)
+            await asyncio.to_thread(self.probe, lifetime)
+
+    def start_warmup(self) -> None:
+        if not settings.rag_warmup_enabled or not self._use_milvus():
+            return
+        self.ensure_indexed()
+        with self._lock:
+            if self._index is None and time.monotonic() >= self._retry_after:
+                self._start_warmup_locked()
+
+    def _start_warmup_locked(self) -> None:
+        if self._warmup["state"] == "warming":
+            return
+        # An empty context keeps retries independent of the triggering user's request.
+        attempt = {"state": "warming"}
+        self._warmup = attempt
+        try:
+            Thread(target=Context().run, args=(self._warm_index, attempt, self.chunks),
+                   name="rag-warmup", daemon=False).start()
+        except RuntimeError as exc:
+            self._warmup = {"state": "failed"}
+            self._backoff_locked(exc)
+
+    def _warm_index(self, attempt: dict, chunks: list[DocChunk]) -> None:
+        started = time.perf_counter()
+        index = None
+        error = None
+        state = "failed"
+        # Build privately. Neither model loading nor the probe holds the query lock.
+        with measure() as stages:
+            try:
+                index = MilvusIndex(chunks)
+                if self._warmup is attempt:
+                    # A missing manual collection need not disable authorized uploads.
+                    state = "ready" if index.search("库存管理", 1) is not None else "degraded"
+            except Exception as exc:
+                error = exc
+        with self._lock:
+            # close() may have invalidated this attempt or a new lifespan may have started.
+            if self._warmup is attempt:
+                self._record_probe_locked(state == "ready")
+                if error is None:
+                    self._index, index = index, None
+                    self._retry_after = 0.0
+                    self._unavailable = state != "ready"
+                else:
+                    self._backoff_locked(error)
+                self._warmup = {
+                    "state": state,
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
+                    "stages_ms": {k: round(v, 2) for k, v in stages.items()},
+                }
+        if index is not None:
+            self._dispose(index)
+
+    def _backoff_locked(self, exc: Exception) -> None:
+        self._retry_after = time.monotonic() + settings.rag_retry_seconds
+        logger.warning("Milvus unavailable (%s), retry in %gs", type(exc).__name__, settings.rag_retry_seconds)
+
     def close(self) -> None:
         with self._lock:
+            self._lifetime = object()
+            self._last_probe = None
+            self._probe_failed = False
+            self._warmup = {"state": "disabled"}
             self._close_locked()
             self._unavailable = False
             self._retry_after = 0.0
 
     def _close_locked(self) -> None:
-        if self._index:
+        if self._index is not None:
             index, self._index = self._index, None
-            try:
-                index.client.close()
-            except Exception as exc:
-                logger.warning("Milvus close failed (%s)", type(exc).__name__)
+            # Retire immediately. The last in-flight reader owns final disposal.
+            if not self._readers[id(index)]:
+                self._dispose(index)
 
-    def _semantic_hits(self, query: str, limit: int, extra: list[DocChunk] | None = None) -> dict[int, float] | None:
-        if not self._use_milvus():
-            return None
+    @staticmethod
+    def _dispose(index: MilvusIndex) -> None:
+        try:
+            index.client.close()
+        except Exception as exc:
+            logger.warning("Milvus close failed (%s)", type(exc).__name__)
+
+    def _acquire_index(self, lifetime: object) -> MilvusIndex | None:
         with self._lock:
-            if time.monotonic() < self._retry_after:
+            if lifetime is not self._lifetime or time.monotonic() < self._retry_after:
                 return None
             try:
                 revision = getattr(self._index, "encoder_revision", None)
                 if isinstance(revision, str) and revision != encoder_fingerprint():
                     self._close_locked()
                 if self._index is None:
+                    if self._warmup["state"] != "disabled":
+                        self._start_warmup_locked()
+                        return None
                     self._index = MilvusIndex(self.chunks)
-                hits = self._index.search(query, limit, extra) if extra else self._index.search(query, limit)
-                self._unavailable = hits is None
-                self._retry_after = 0.0
-                return hits
+                self._readers[id(self._index)] += 1
+                return self._index
             except Exception as exc:
-                self._retry_after = time.monotonic() + 30
-                logger.warning("Milvus unavailable (%s), using TF-IDF for 30s", type(exc).__name__)
+                self._backoff_locked(exc)
                 self._close_locked()
                 return None
+
+    def _release_index(self, index: MilvusIndex, available: bool, error: Exception | None,
+                       *, probe: bool = False) -> bool:
+        with self._lock:
+            if index is self._index and (probe or not expired()):
+                if probe:
+                    self._record_probe_locked(available)
+                if error is not None:
+                    self._backoff_locked(error)
+                    self._close_locked()
+                else:
+                    self._unavailable = not available
+                    self._retry_after = 0.0
+            current = index is self._index
+            self._readers[id(index)] -= 1
+            last = not self._readers[id(index)]
+            if last:
+                del self._readers[id(index)]
+        if last and not current:
+            self._dispose(index)
+        return current
+
+    def _semantic_hits(self, query: str, limit: int, extra: list[DocChunk] | None = None) -> dict[int, float] | None:
+        if not self._use_milvus() or self._warmup["state"] == "warming":
+            return None
+        lifetime = self._lifetime
+        with stage("vector_queue"):
+            admitted = self._search_slots.acquire(timeout=remaining(settings.rag_queue_timeout_ms / 1000))
+        if not admitted:
+            with self._metrics_lock:
+                self._queue_timeouts += 1
+            return None
+        try:
+            index = self._acquire_index(lifetime)
+            if index is None:
+                return None
+            # Encoding, RPCs and per-request ACL mappings run outside the lifecycle lock.
+            hits = None
+            error = None
+            try:
+                hits = index.search(query, limit, extra) if extra else index.search(query, limit)
+            except Exception as exc:
+                error = exc
+            finally:
+                current = self._release_index(index, hits is not None, error)
+            return hits if current else None
+        finally:
+            self._search_slots.release()
 
     def _discover_markdown_files(self) -> list[Path]:
         from app.core.config import REPO_ROOT
@@ -259,6 +442,7 @@ class HybridRAGEngine:
                                 "p95_ms": ordered[math.ceil(len(ordered)*.95)-1]}
             return {
                 "stages": stages, "lexical_cache_hits": self._scope_hits,
+                "vector_queue_timeouts": self._queue_timeouts,
                 "count": self._backends.total(), "hit": self._hits,
                 "backend": dict(self._backends), "fallback": self._fallbacks,
                 "p50_ms": samples[math.ceil(len(samples) * .50) - 1],

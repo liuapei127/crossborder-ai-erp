@@ -100,6 +100,9 @@ def test_timed_failures_retry_and_masks_on_cache_hit(cache, monkeypatch):
     monkeypatch.setattr(store, "connect", lambda database: client)
     manual = SimpleNamespace(chunk_id="m", heading="h", content="c")
     index = store.MilvusIndex([manual])
+    # Initialization precedes the timed search and should only happen once per index.
+    assert stages == ["encoder_load", "milvus_connect"]
+    stages.clear()
     name = store.managed_collection_name("a")
     extra = [SimpleNamespace(chunk_id="a#1", vector_collection=name)]
     encoder.query.side_effect = [TimeoutError(), [0.5]]

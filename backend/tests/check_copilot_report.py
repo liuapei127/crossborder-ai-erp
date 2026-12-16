@@ -70,7 +70,8 @@ def verify(directory):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path, nargs="?", default=DATA)
+    parser.add_argument("directory", type=Path, nargs="?", default=DATA / "reliability",
+                        help="Saved run to verify against the current sources (default: reliability regression)")
     if not __debug__:
         parser.error("Run without -O so verification assertions are enabled")
     verify(parser.parse_args().directory)

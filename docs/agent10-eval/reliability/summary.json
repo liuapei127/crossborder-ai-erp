@@ -1,0 +1,393 @@
+{
+  "baseline": "ff4bab82725aaf79792db367d4650503ad1e1105",
+  "sha256": {
+    "backend/app/ai/graphs/copilot_graph.py": "d5b52d3ab9c9243b209140390012bc975cd1b7ee82e015480f35a9c2818f4279",
+    "docs/agent10-eval/questions.jsonl": "2fb08b8f5723abf789226196718761db3aa43a366a235bcaa583f1d9bfe003e0",
+    "backend/tests/test_copilot_eval.py": "2acee34fbe3e8eb9161e60969eb586b064b4cca3e37896734122d94a2db54fca",
+    "backend/tests/copilot_score.py": "d32f1ce02ed3882c7c84cec2bda360fd1116afe2d1711d360c9cfc7ff1f97c75",
+    "backend/app/ai/copilot/__init__.py": "4a5dbe3d8da6f90adea941946619b37917261eedde6274107f3fb5ff3df6ddcb",
+    "backend/app/ai/copilot/evidence.py": "77763524537cba4573c278700879efdb833e580c846036276817d856f61a0848",
+    "backend/app/ai/copilot/metrics.py": "2bf1f575182bc07f46c0f279fca9ca0adefe980633d5d4528a993f98f9edf359",
+    "backend/app/ai/copilot/planning.py": "713de5ddee115d6f142122a77167ac40fbc8c6f2a46a0f09a6432b1860519ae9",
+    "backend/app/ai/copilot/render.py": "f06fd6749d8b84789ac0a7d9d75ca19b837a1fce4ec3cdbc13cd70bf5b87c009",
+    "backend/app/ai/copilot/retrieval.py": "e6c9af247ea2566e842799b1451ecfc6e22a88518604afbb1e7aefb001acb14d",
+    "docs/knowledge_drafts/01-业务术语与指标口径.md": "d54064384430317a7f5dfb672f050f1d55a9400d71c66770d635858161d52d54",
+    "docs/knowledge_drafts/02-库存与补货SOP.md": "23a3420eec8278b1b8496faa62fa123d0239af5cdc2a087cfa61cc708e40911d",
+    "docs/knowledge_drafts/03-广告指标与预算调整规则.md": "42295d34676a812cfc722acb02aad4e38af28fc8f1c0593db53970237aad379b"
+  },
+  "daily": {
+    "end": "2026-12-10",
+    "SKU-A100": 5.29,
+    "SKU-A200": 3.0,
+    "SKU-A300": 6.0,
+    "SKU-A400": 4.0
+  },
+  "answers": {
+    "A": {
+      "passed": 0,
+      "by_topic": {
+        "I": 0,
+        "A": 0,
+        "P": 0
+      },
+      "errors": {
+        "tools": 21,
+        "scope": 30,
+        "facts": 30,
+        "complete": 30,
+        "binding": 30,
+        "sources": 30,
+        "support": 30,
+        "boundary": 13
+      },
+      "supplement": 0,
+      "fallback": 24,
+      "routes": {
+        "knowledge_rag": 7,
+        "erp_cross_domain": 23
+      },
+      "latency_ms": [
+        16.271,
+        34.347
+      ]
+    },
+    "B": {
+      "passed": 30,
+      "by_topic": {
+        "I": 10,
+        "A": 10,
+        "P": 10
+      },
+      "errors": {},
+      "supplement": 6,
+      "fallback": 0,
+      "routes": {
+        "joint": 30
+      },
+      "latency_ms": [
+        20.236,
+        42.329
+      ]
+    }
+  },
+  "gates": {
+    "quality": true,
+    "read_only": true,
+    "joint_p95": true,
+    "single_p95": true
+  },
+  "first_graph_ms": {
+    "A": {
+      "route": 0.271,
+      "erp": 4.965,
+      "render": 0.114,
+      "total": 11.837
+    },
+    "B": {
+      "route": 1.425,
+      "erp": 5.438,
+      "render": 0.137,
+      "total": 15.693
+    }
+  },
+  "forbidden": {},
+  "remote_calls": 0,
+  "remote_tokens": 0,
+  "timing_columns": [
+    "path",
+    "arm",
+    "iteration",
+    "case",
+    "route",
+    "supplement",
+    "offline_fallback",
+    "route_ms",
+    "erp_ms",
+    "search_ms",
+    "render_ms",
+    "total_ms"
+  ],
+  "perf": {
+    "knowledge": {
+      "A": {
+        "n": 100,
+        "supplement": 0,
+        "fallback": 0,
+        "routes": {
+          "knowledge_rag": 100
+        },
+        "route": [
+          0.07,
+          0.154
+        ],
+        "erp": null,
+        "search": [
+          7.421,
+          17.193
+        ],
+        "render": [
+          0.388,
+          1.074
+        ],
+        "total": [
+          14.955,
+          38.45
+        ]
+      },
+      "B": {
+        "n": 100,
+        "supplement": 0,
+        "fallback": 0,
+        "routes": {
+          "knowledge_rag": 100
+        },
+        "route": [
+          0.103,
+          0.22
+        ],
+        "erp": null,
+        "search": [
+          9.271,
+          22.213
+        ],
+        "render": [
+          0.411,
+          0.962
+        ],
+        "total": [
+          12.763,
+          30.581
+        ]
+      }
+    },
+    "erp": {
+      "A": {
+        "n": 100,
+        "supplement": 0,
+        "fallback": 100,
+        "routes": {
+          "erp_cross_domain": 100
+        },
+        "route": [
+          0.066,
+          0.098
+        ],
+        "erp": [
+          4.651,
+          6.898
+        ],
+        "search": null,
+        "render": [
+          0.097,
+          0.141
+        ],
+        "total": [
+          10.72,
+          14.578
+        ]
+      },
+      "B": {
+        "n": 100,
+        "supplement": 0,
+        "fallback": 100,
+        "routes": {
+          "erp_cross_domain": 100
+        },
+        "route": [
+          0.647,
+          1.097
+        ],
+        "erp": [
+          4.119,
+          5.902
+        ],
+        "search": null,
+        "render": [
+          0.099,
+          0.15
+        ],
+        "total": [
+          7.015,
+          10.419
+        ]
+      }
+    },
+    "I": {
+      "A": {
+        "n": 100,
+        "supplement": 0,
+        "fallback": 60,
+        "routes": {
+          "knowledge_rag": 40,
+          "erp_cross_domain": 60
+        },
+        "route": [
+          0.074,
+          0.121
+        ],
+        "erp": [
+          5.783,
+          8.168
+        ],
+        "search": [
+          6.339,
+          9.953
+        ],
+        "render": [
+          0.143,
+          0.667
+        ],
+        "total": [
+          12.912,
+          20.209
+        ]
+      },
+      "B": {
+        "n": 100,
+        "supplement": 20,
+        "fallback": 0,
+        "routes": {
+          "joint": 100
+        },
+        "route": [
+          1.221,
+          1.77
+        ],
+        "erp": [
+          5.248,
+          11.709
+        ],
+        "search": [
+          9.548,
+          16.202
+        ],
+        "render": [
+          2.314,
+          3.809
+        ],
+        "total": [
+          23.35,
+          34.157
+        ]
+      }
+    },
+    "A": {
+      "A": {
+        "n": 100,
+        "supplement": 0,
+        "fallback": 90,
+        "routes": {
+          "erp_cross_domain": 80,
+          "knowledge_rag": 20
+        },
+        "route": [
+          1.868,
+          2.682
+        ],
+        "erp": [
+          15.002,
+          27.917
+        ],
+        "search": [
+          5.85,
+          8.942
+        ],
+        "render": [
+          0.149,
+          0.399
+        ],
+        "total": [
+          23.6,
+          40.511
+        ]
+      },
+      "B": {
+        "n": 100,
+        "supplement": 40,
+        "fallback": 0,
+        "routes": {
+          "joint": 100
+        },
+        "route": [
+          2.918,
+          5.261
+        ],
+        "erp": [
+          4.156,
+          8.847
+        ],
+        "search": [
+          10.782,
+          19.487
+        ],
+        "render": [
+          2.704,
+          4.933
+        ],
+        "total": [
+          25.581,
+          48.335
+        ]
+      }
+    },
+    "P": {
+      "A": {
+        "n": 100,
+        "supplement": 0,
+        "fallback": 90,
+        "routes": {
+          "erp_cross_domain": 90,
+          "knowledge_rag": 10
+        },
+        "route": [
+          0.079,
+          0.115
+        ],
+        "erp": [
+          24.227,
+          34.932
+        ],
+        "search": [
+          6.347,
+          7.857
+        ],
+        "render": [
+          0.262,
+          0.527
+        ],
+        "total": [
+          30.46,
+          43.025
+        ]
+      },
+      "B": {
+        "n": 100,
+        "supplement": 0,
+        "fallback": 0,
+        "routes": {
+          "joint": 100
+        },
+        "route": [
+          1.569,
+          2.144
+        ],
+        "erp": [
+          4.551,
+          6.311
+        ],
+        "search": [
+          8.56,
+          10.848
+        ],
+        "render": [
+          2.159,
+          2.944
+        ],
+        "total": [
+          21.167,
+          27.771
+        ]
+      }
+    }
+  }
+}

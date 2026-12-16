@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.ai.gateway import router as ai_router
@@ -28,9 +29,15 @@ async def lifespan(_app: FastAPI):
     # Startup only creates missing tables. It never seeds or edits existing data.
     init_db()
     hybrid_rag.ensure_indexed()
+    hybrid_rag.start_warmup()
+    monitor = asyncio.create_task(hybrid_rag.monitor()) if hybrid_rag._use_milvus() else None
     try:
         yield
     finally:
+        if monitor:
+            monitor.cancel()
+            with suppress(asyncio.CancelledError):
+                await monitor
         hybrid_rag.close()
 
 
@@ -82,6 +89,18 @@ def health():
         "llm_model": settings.llm_model if settings.qwen_enabled else "deterministic-fallback",
         "rag_chunks": total_chunks(),
         "rag_backend": hybrid_rag.status(),
+        "rag_warmup": hybrid_rag.warmup_status(),
+        "rag_health": hybrid_rag.health(),
         "copilot_session_memory": True,
         "redis_backend": redis_status(),
     }
+
+
+@app.get("/api/health/rag", tags=["系统基础"])
+def rag_health(response: Response, require_ready: bool = False):
+    """RAG 进程级指标。就绪检查可单独返回 503，不影响 ERP 存活检查。"""
+    snapshot = hybrid_rag.health()
+    response.headers["Cache-Control"] = "no-store"
+    if require_ready and not snapshot["ready"]:
+        response.status_code = 503
+    return snapshot

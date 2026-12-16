@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, BookOpen, FileText, Files, FolderArchive, RefreshCw, Search, UploadCloud } from "lucide-react";
+import { Activity, ArrowLeft, BookOpen, FileText, Files, FolderArchive, RefreshCw, Search, UploadCloud } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { AccessibleModal, Badge, Button } from "@/components/ui/primitives";
 import "./knowledge.css";
@@ -7,8 +7,49 @@ import "./knowledge.css";
 const base = "/api/ai/knowledge";
 const docs = base + "/documents";
 const labels: Record<string,string> = {
-  milvus: "BGE · Milvus", local: "本地检索", fallback: "本地降级检索", pending: "检索时连接 Milvus",
+  milvus: "BGE · Milvus", local: "本地检索", fallback: "本地降级检索", pending: "向量检索尚未就绪",
 };
+type RetrievalHealth = {
+  backend: string; ready: boolean; probe_stale: boolean; requests: number; fallback_rate: number;
+  read_timeouts: number; queue_timeouts: number; p95_ms: number; retry_in_seconds: number;
+};
+
+function RetrievalStatus({refreshKey}:{refreshKey:unknown}) {
+  const [health, setHealth] = useState<RetrievalHealth>();
+  const [offline, setOffline] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      try {
+        const next = await apiFetch<RetrievalHealth>("/api/health/rag", {signal:controller.signal});
+        if (!controller.signal.aborted) {
+          setHealth(next);
+          setOffline(false);
+        }
+      } catch {
+        if (!controller.signal.aborted) setOffline(true);
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(poll, 15000);
+      }
+    }
+    void poll();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [refreshKey]);
+  if (offline) return <div className="kb-health warn" role="status">暂时无法读取检索状态</div>;
+  if (!health) return null;
+  const status = health.probe_stale ? "检索探测已超时"
+    : health.backend === "milvus" && !health.ready ? "手册向量检索异常" : labels[health.backend];
+  return <div className={health.ready ? "kb-health" : "kb-health warn"} aria-label="检索运行状态">
+    <strong role="status"><Activity size={15} aria-hidden/>{status}</strong>
+    {health.retry_in_seconds > 0 && <span>等待自动重连</span>}
+    <span>本进程检索 {health.requests} 次</span>
+    <span>降级率 {(100 * health.fallback_rate).toFixed(1)}%</span>
+    <span title="最近 1024 次检索的第 95 百分位耗时">P95 {health.requests ? Math.round(health.p95_ms) + " ms" : "—"}</span>
+    <span>排队超时 {health.queue_timeouts} 次</span>
+    <span>读取超时 {health.read_timeouts} 次</span>
+  </div>;
+}
 type DocumentRow = {
   id: string; title: string; filename: string; active: number; revision: number; archived: boolean;
   builtin: boolean; roles: string[]; chunks: number; updated: string | null; index: string;
@@ -22,7 +63,7 @@ type Detail = {
   versions: {number:number; author:string; created:string; filename:string; chunks:number}[];
 };
 type Results = {
-  rag_backend: string; retrieval_mode:string;
+  rag_backend: string; retrieval_mode:string; partial_fallback?: boolean;
   hits: {chunk_id:string; source_file:string; heading:string; snippet:string; bm25_score:number; vector_score:number}[];
 };
 type Task = "create"|"upload"|"preview"|"access"|"archive"|"restore"|"activate"|"reindex";
@@ -92,7 +133,7 @@ export function KnowledgeCenter({initialQuery}:{initialQuery:string}) {
       <div>
         <h2>知识库管理中心</h2>
         <div className="kb-meta">演示数据　{active.length} 份已发布文档 · {count} 个切片
-          {data && <span>{labels[results?.rag_backend ?? data.backend]}</span>}
+          {results && <span>本次使用{labels[results.rag_backend]}{results.partial_fallback && " · 部分降级"}</span>}
         </div>
       </div>
       <div className="kb-controls">
@@ -100,6 +141,7 @@ export function KnowledgeCenter({initialQuery}:{initialQuery:string}) {
         {manage && <Button onClick={()=>setDialog({task:"create"})}><UploadCloud size={16}/>上传文档</Button>}
       </div>
     </div>
+    {data && <RetrievalStatus refreshKey={results ?? data}/>}
     <div className="kb-finder">
       <form onSubmit={e=>{e.preventDefault();void search(query)}}>
         <Search size={18}/>

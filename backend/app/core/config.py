@@ -21,6 +21,8 @@ class Settings(BaseSettings):
 
     app_name: str = "跨境电商 AI ERP（4 天 MVP · V1.3）"
     app_env: str = "demo"
+    brief_user: str = ""
+    brief_at: str = "08:30"
     demo_mode: bool = True
     secret_key: str = "dev-demo-secret"
 

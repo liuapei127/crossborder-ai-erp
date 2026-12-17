@@ -2,6 +2,13 @@
 
 原库 work/liupeiyang 8606bc80d91db64f98b2acf8309c1f238ef6c66d 加未提交集成工作区。348 个文件逐一比对 SHA-256，清单在独立副本 .git/base.json。基线 Git 树 228f6fa3fe90f39316e632962ddededf1d964db1。无原库写入、无业务库 DDL、无提交。请在匹配工作区 git apply --check 后再集成，不能对裸 HEAD 套用。09 后续可能重叠：gateway.py、schemas.py、main.py、api.ts、App.tsx、AIWorkbenchPage.tsx、CopilotDrawer.tsx。未接触 09 专属目录及履约代码。
 
+## 2026-12-17 本机演示更新
+
+- 在项目根目录或 `backend/.env` 设置 `BRIEF_USER=u-admin,u-boss`、`BRIEF_AT=08:30` 后重启后端。这里是两个演示账号的示例，其他环境应使用各自已有的授权员工 ID。留空关闭。仅后端运行时检查，错过时刻后在当天补生成，不追补之前停机的日期。
+- `GET /api/ai/briefs/schedule` 返回当前账号的定时状态、下次计划和今日可见归档 ID。每天按上海日期独立归档，`scheduled_for` 表示定时版所属日期。定时版仅与上一次同范围定时版比较，演示业务日不随调度日期改变。
+- 驾驶舱和 AI 工作台的「定时与历史」可查看归档，「筛选与诊断」可手动生成。驾驶舱右侧为当前快照，切换历史版本时不回填历史库存。建议同时核对业务截止日、样本缺失与权限限制。
+- 模拟 Amazon 报告的请求区间按采购业务日计算，调度和重试仍用真实时间。供应商评估默认查全部历史时，单独显示退件追溯日期，纳入演示基准日后新登记的退件。指定截止日或统计天数时仍严格按指定范围查询。退件线索不计入供应商次品率。
+
 ## 变更清单
 - backend/app/ai/gateway.py
 - backend/app/ai/graphs/morning_brief_graph.py

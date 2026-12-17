@@ -1,8 +1,8 @@
 import asyncio
-from datetime import datetime
+from contextvars import ContextVar
+from datetime import datetime, timedelta
 import json
 import logging
-import os
 import time
 import zlib
 
@@ -23,6 +23,7 @@ from app.models.entities import CoordinationCase
 from .facts import key, ZONE, scopes, read, apply_risk_basis
 
 router=APIRouter(prefix='/api/ai/briefs')
+_scheduled_day = ContextVar('brief_scheduled_day', default=None)
 
 
 class ArchiveBase(DeclarativeBase):
@@ -85,6 +86,12 @@ def save(bind,user,scope,report):
     account=fingerprint(user)
     series=key([account,scope[0],scope[1],report['filters']])
     ident=key([series,scope[3],report['rows'],report['status'],report['model'],[(t['node'],t['status']) for t in report['log']]])
+    # The demo business clock is fixed. Daily editions follow Shanghai calendar
+    # dates and compare only with prior daily editions, never ad hoc queries.
+    if day := _scheduled_day.get():
+        report['scheduled_for'] = day
+        series = key(['daily', series])
+        ident = daily_id(user, day)
     report['id']=ident
     with Session(storage()) as db:
         # Serialize the short read/compare/insert step across workers sharing this SQLite archive.
@@ -116,10 +123,50 @@ def visible(db,user,entry):
     return data
 
 
-@router.get('')
-def history(db:Session=Depends(get_db), user=Depends(get_current_user)):
+def require_reader(user):
     if not user.explicit_identity or not user.can_view_cost or not user.can_view_money:
         raise HTTPException(403,'无晨报读取权限')
+
+
+def daily_id(user, day):
+    return key(['daily', fingerprint(user), day])
+
+
+def recipients():
+    return tuple(dict.fromkeys(uid.strip() for uid in settings.brief_user.split(',') if uid.strip()))
+
+
+@router.get('/schedule')
+def schedule_status(db:Session=Depends(get_db), user=Depends(get_current_user)):
+    require_reader(user)
+    if user.user_id not in recipients():
+        return dict(enabled=False, state='disabled')
+    now = datetime.now(ZONE)
+    try:
+        at = datetime.strptime(settings.brief_at, '%H:%M').time()
+    except ValueError:
+        return dict(enabled=False, state='invalid')
+    target = datetime.combine(now.date(), at, tzinfo=ZONE)
+    day = now.date().isoformat()
+    with Session(storage()) as local:
+        marker = local.get(Entry, key(['timer', user.user_id, day]))
+        state = 'waiting' if now < target else 'pending'
+        report_id = None
+        if marker and marker.series == 'done':
+            report = visible(db, user, local.get(Entry, daily_id(user, day)))
+            state = 'done' if report else 'unavailable'
+            report_id = report['id'] if report else None
+        elif marker:
+            state = 'retry' if marker.series == 'failed' else 'running'
+        if now >= target or state in ('done', 'unavailable'):
+            target += timedelta(days=1)
+        return dict(enabled=True, state=state, at=at.strftime('%H:%M'), next_at=target.isoformat(),
+                    report_id=report_id, zone='Asia/Shanghai')
+
+
+@router.get('')
+def history(db:Session=Depends(get_db), user=Depends(get_current_user)):
+    require_reader(user)
     query=select(Entry).where(Entry.account==fingerprint(user),Entry.payload.is_not(None)).order_by(Entry.stamp.desc()).limit(30)
     with Session(storage()) as local:
         return [data for row in local.scalars(query) if (data:=visible(db,user,row))]
@@ -159,30 +206,44 @@ def tick(now,identity,at):
     if not identity or now.strftime('%H:%M')<datetime.strptime(at,'%H:%M').strftime('%H:%M'):
         return False
     with Session(storage()) as db, SessionLocal() as business:
+        ident=key(['timer',identity,str(now.date())])
+        if db.scalar(select(Entry.series).where(Entry.id == ident)) == 'done':
+            return False
         from app.core.security import scheduled_user
         user=scheduled_user(identity,business)
         business.rollback()
-        ident=key(['timer',user.user_id,str(now.date())])
         stamp=time.time()
         db.add(Entry(id=ident,account=fingerprint(user),series='lease',stamp=stamp))
         try:
             db.commit()
         except IntegrityError:
             db.rollback()
-            if not db.execute(update(Entry).where(Entry.id==ident,Entry.series=='lease',Entry.stamp<stamp-300).values(stamp=stamp)).rowcount:
+            if not db.execute(update(Entry).where(Entry.id==ident,Entry.series.in_(['lease','failed']),Entry.stamp<stamp-300).values(stamp=stamp,series='lease',account=fingerprint(user))).rowcount:
                 return False
             db.commit()
-        run_ai_scenario('morning_brief',ScenarioRunRequest(),business,user)
-        db.execute(update(Entry).where(Entry.id==ident,Entry.stamp==stamp).values(series='done'))
+        token = _scheduled_day.set(str(now.date()))
+        marker = update(Entry).where(Entry.id==ident,Entry.stamp==stamp)
+        try:
+            run_ai_scenario('morning_brief',ScenarioRunRequest(),business,user)
+        except Exception:
+            db.execute(marker.values(series='failed'))
+            db.commit()
+            raise
+        finally:
+            _scheduled_day.reset(token)
+        db.execute(marker.values(series='done'))
         db.commit()
         return True
 
 
 async def schedule():
-    identity=os.getenv('BRIEF_USER','').strip()
-    while identity:
+    async def run(identity):
         try:
-            await asyncio.to_thread(tick,datetime.now(ZONE),identity,os.getenv('BRIEF_AT','08:30'))
+            await asyncio.to_thread(tick, datetime.now(ZONE), identity, settings.brief_at)
         except Exception as exc:
             logging.warning('晨报调度失败 %s，稍后重试',type(exc).__name__)
+
+    users = recipients()
+    while users:
+        await asyncio.gather(*(run(uid) for uid in users))
         await asyncio.sleep(60)

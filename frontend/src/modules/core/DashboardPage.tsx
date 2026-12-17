@@ -1,13 +1,10 @@
+import { Snapshot } from './brief/Snapshot';
 import {Executive} from './brief/Executive';
 import { DataState } from "@/components/ui/Workspace";
 import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle, ReceiptText, Megaphone, Package, TriangleAlert,
-  Bot,
-  ChevronDown,
-  ChevronUp,
-  Clock,
   Send,
   TrendingUp,
 } from "lucide-react";
@@ -180,11 +177,8 @@ export function DashboardPage({
     }
   }
 
-  const usdTotals = profit?.totals_by_currency?.USD;
-  const gbpTotals = profit?.totals_by_currency?.GBP;
   const fbaBalances = balances.filter((b) => String(b.warehouse_code || b.warehouse_id).toLowerCase().includes("fba"));
   const lowStockSkus = fbaBalances.filter(b => b.cover_days != null && b.cover_days < 7);
-  const riskCount = new Set(lowStockSkus.map(b => b.sku_code)).size;
   const coverageCount = fbaBalances.filter(b => b.cover_days != null).length;
   const coverageText = !coverageCount ? "暂无可用销量样本" : lowStockSkus.length
     ? lowStockSkus.map(b => `${b.sku_code} 约 ${b.cover_days} 天`).join(" · ")
@@ -202,7 +196,6 @@ export function DashboardPage({
     lineValue: d.acos_pct !== null && d.acos_pct !== undefined ? Number(d.acos_pct) : null,
   }));
 
-  const usAdSummary = (adsDash?.items || []).find((g: any) => g.currency === "USD");
   const [storeCurrency,filterCurrency]=useState("");
   const [dimensions,setDimensions]=useState(["销售额","按站点原币","近 7 天","按店铺"]);
   const currencies = Array.from(new Set<string>((adsDash?.items ?? []).map((r: {currency:string}) => r.currency)));
@@ -227,7 +220,7 @@ export function DashboardPage({
         </div>
         <div className="bi-actions">
           {biTab==="overview" && canViewCost && profile?.can_view_money &&
-            <button onClick={()=>document.getElementById("executive-brief")?.scrollIntoView()}>经营晨报 ↓</button>}
+            <button onClick={()=>document.getElementById("dashboard-brief")?.scrollIntoView()}>经营晨报 ↓</button>}
           {biTab !== "overview" && profile?.allowed_modules.includes("ai_workbench") &&
             <button onClick={() => onNavigate?.("ai_workbench","agents")}>{profile.role === "approver" ? 5 : 12} Agent 全景</button>}
           {biTab === "overview" && profile?.role === "admin" && <button className="bi-primary" onClick={() => {
@@ -311,16 +304,23 @@ export function DashboardPage({
       {biTab === "overview" && (
         <div className="space-y-4">
 
+          {profile && canViewCost && profile.can_view_money && (
+            <div id="dashboard-brief" className="scroll-mt-28">
+              <Executive key={userVersion} profile={profile} ask={onAskCopilot} go={onNavigate}
+                todos={openTodos} openTodos={onOpenTodos}
+                snapshot={showDelay => <Snapshot balances={fbaBalances} stockDate={stockDate}
+                  profit={profit} ads={adsDash} delay={showDelay && delayedBatch ? delayText : undefined}
+                  supply={() => setBiTab("supply")} watermarks={() => setBiTab("watermarks")} />}/>
+            </div>
+          )}
           {loading && !profit && !adsDash ? <p role="status">正在加载经营快照…</p> :
             <BusinessOverview profit={profit} advertising={adsDash} canViewCost={canViewCost}
               showStats={() => setBiTab("store_stats")}
               showProfit={() => profile?.allowed_modules.includes("finance") ? onNavigate?.("finance") : setBiTab("store_stats")} />}
-          {profile && canViewCost && profile.can_view_money &&
-            <Executive key={userVersion} profile={profile} ask={onAskCopilot} go={onNavigate}/>}
-          <div className="flex flex-wrap gap-3 text-xs">
+          {!(profile && canViewCost && profile.can_view_money) && <div className="flex flex-wrap gap-3 text-xs">
             <Button variant="outline" size="sm" onClick={() => setBiTab("supply")}>FBA 库存预警 · {coverageText}</Button>
             {openTodos != null && <Button variant="outline" size="sm" onClick={onOpenTodos}>待办交接 · {openTodos}</Button>}
-          </div>
+          </div>}
           <details className="bi-detail">
             <summary>查看美国站 SP 广告趋势与 SKU 对比</summary>
             <div className="grid gap-4 lg:grid-cols-2">

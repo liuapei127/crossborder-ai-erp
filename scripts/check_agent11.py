@@ -15,7 +15,11 @@ with sync_playwright() as pw:
         area=p.locator('[aria-label="经营晨报"]')
         def nav(label):
             p.locator('button[title="'+label+'"]').first.evaluate('el=>el.click()')
+            if label == 'AI 工作台':
+                p.get_by_role('button',name='智能助手与跨模块协作',exact=True).click()
         def generate(sid,sku):
+            if not area.get_by_label('晨报店铺').is_visible():
+                area.get_by_role('button',name='筛选与诊断').click()
             area.get_by_label('晨报店铺').fill('store-amz-'+sid)
             area.get_by_label('晨报商品').fill('SKU-'+sku)
             with p.expect_response('**/scenarios/morning_brief',timeout=60000) as r:
@@ -44,8 +48,10 @@ with sync_playwright() as pw:
             expect(area).to_have_count(0)
         nav('AI 工作台')
         area.wait_for()
+        area.get_by_role('button',name='定时与历史').click()
         expect(area.locator('option').filter(has_text='A100').first).to_be_attached()
-        area.get_by_label('历史晨报').select_option(index=1)
+        history=area.get_by_label('历史晨报')
+        history.select_option(value=history.locator('option').filter(has_text='A100').first.get_attribute('value'))
         switch('u-boss')
         generate('us','A100')
         assert not area.get_by_text('确认交办').count()

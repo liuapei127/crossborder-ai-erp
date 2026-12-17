@@ -510,15 +510,24 @@ export interface SupplierHandoffCheckResp {
 }
 
 export interface BriefFact {
+  severity?:number|null; unit?:string; missing?:boolean;
   id:string; store:string; sku:string; source:string; object:string; date:string|null; text:string; currency:string; stale:boolean;
 }
 export interface BriefIssue extends BriefFact {
   risk:string; owner:string; action:string; priority:string; reason:string; review:string; first:string; trend:string; refs:string[];
 }
 export interface ExecutiveBrief {
+  scheduled_for?:string;
   id:string; generated:string; cutoff:string|null; zone:string; status:string; days:number; model:string;
   filters:{store_id?:string; sku_code?:string; as_of?:string}; issues:BriefIssue[]; rows:BriefFact[];
   log:{node:string;status:string;summary:string}[]; review:{store:string;sku:string;risk:string;result:string}[];
+}
+export interface BriefSchedule {
+  enabled:boolean;
+  state:'disabled'|'invalid'|'waiting'|'pending'|'running'|'retry'|'done'|'unavailable';
+  at?:string;
+  next_at?:string;
+  report_id?:string|null;
 }
 export interface AIScenarioResponse {
   product_analysis?: import("@/modules/catalog/ProductReview").ProductReport | null;

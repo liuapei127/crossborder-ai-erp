@@ -1,0 +1,87 @@
+.morning-brief {
+  --brief-ink:#152b48; --brief-muted:#536881; --brief-accent:#155b86; --brief-edge:#dce5ef;
+  scroll-margin-top:112px; color:var(--brief-ink); background:white; border:1px solid #cddbec;
+  border-radius:14px; box-shadow:0 3px 10px #203f7007; font:13px/1.55 "Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  overflow-wrap:anywhere; font-variant-numeric:tabular-nums; margin-bottom:16px; container-type:inline-size;
+}
+.morning-brief :is(button,summary) { cursor:pointer }
+.morning-brief :is(button,summary):focus-visible { outline:2px solid #2374ae; outline-offset:2px }
+.morning-brief :is(button,summary) svg { flex-shrink:0 }
+.morning-brief :is(.mb-head,.mb-title,.mb-tools,.mb-actions,.mb-foot,.mb-line,.mb-controls,.mb-amounts,.mb-ad) {
+  display:flex; flex-wrap:wrap; align-items:center; gap:8px;
+}
+.morning-brief :is(.mb-head,.mb-foot,.mb-line) { justify-content:space-between }
+.morning-brief .mb-head { padding:13px 18px; background:#f6faff; border-radius:14px 14px 0 0 }
+.morning-brief .mb-title>svg { color:#b86213 }
+.morning-brief .mb-title h2 { font-size:18px; font-weight:700; letter-spacing:.035em }
+.mb-title>span,.mb-meta,.mb-line span,.mb-note,.mb-trend,.mb-snapshot small { color:var(--brief-muted); font-size:12px }
+.morning-brief :is(.mb-title,.mb-tools,.mb-snapshot) button,.morning-brief summary {
+  display:inline-flex; align-items:center; gap:5px; transition:background .16s,color .16s;
+}
+.mb-tools button,.mb-schedule { padding:5px 8px; border-radius:6px; font-size:12px; font-weight:550 }
+.mb-schedule { color:#79531e; background:#fff3df }
+.mb-schedule[data-done=true] { color:#086959; background:#e0f4ed }
+.mb-tools button:hover,.mb-tools button[aria-expanded=true]:not(:last-child),.mb-issue>summary:hover { background:#e9f2fd; color:#104f80 }
+.morning-brief summary { list-style:none }
+.morning-brief details[open]>summary>svg:last-child,.mb-tools button[aria-expanded=true]>svg:last-child { transform:rotate(180deg) }
+.morning-brief .mb-controls { padding:12px 18px; border-top:1px solid var(--brief-edge); color:var(--brief-muted) }
+.mb-controls>p { width:100% }
+.mb-controls :is(select,input,label) { max-width:100%; width:auto; min-width:0 }
+.mb-controls label { display:flex; align-items:center; flex-wrap:wrap; gap:5px }
+.mb-layout { display:grid; grid-template-columns:minmax(0,1fr); border-top:1px solid var(--brief-edge) }
+.mb-layout:has(.mb-snapshot) { grid-template-columns:minmax(0,1fr) 38% }
+.mb-main,.mb-snapshot { min-width:0; padding:16px 20px }
+.mb-main h3 { font-size:clamp(17px,1.7cqw,22px); margin:5px 0; font-weight:700; line-height:1.45; text-wrap:balance }
+.mb-meta b { color:#b33821 }
+.mb-meta+details { margin-top:10px }
+.mb-issue { border-top:1px solid var(--brief-edge) }
+.morning-brief .mb-issue>summary {
+  display:grid; grid-template-columns:30px minmax(112px,auto) minmax(0,1fr) auto 16px;
+  gap:10px; padding:9px 2px;
+}
+.mb-priority { text-align:center; background:#fff1dc; color:#98520b; border-radius:5px; font-size:12px; font-weight:700; padding:1px 3px }
+.mb-priority[data-level=P0] { background:#ffe8e5; color:#b02d21 }
+.mb-priority[data-level=P2] { background:#e6effa; color:#275887 }
+.mb-decision>b { color:#a34220; font-weight:600 }
+.mb-decision>span { display:block; color:var(--brief-muted); font-size:12px }
+.mb-evidence { background:#f4f8fd; padding:10px 14px; font-size:12px; line-height:1.8; color:#354c67; border-radius:8px; margin:5px 0 10px }
+.mb-fact { display:grid; grid-template-columns:44px minmax(0,1fr); gap:8px; border-top:1px solid var(--brief-edge); padding:8px 0; line-height:1.6 }
+.mb-fact:first-of-type { margin-top:8px }
+.mb-fact>b { color:var(--brief-accent) }
+.mb-origin { color:var(--brief-muted); font-size:11px; margin-bottom:2px }
+.mb-origin strong { color:#a34220 }
+.mb-origin small { font-size:11px; margin-left:8px; display:inline-block; max-width:100% }
+.mb-issue .mb-origin small { display:none }
+.mb-evidence .mb-actions { margin-top:8px }
+.mb-more>summary,.mb-audit>summary,.mb-link,.mb-controls>button:not(.v-btn) { color:var(--brief-accent); font-weight:600; font-size:12px; padding:5px 0 }
+.mb-snapshot { background:#f9fbfd; border-left:1px solid var(--brief-edge) }
+.mb-line>strong { font-size:15px }
+.mb-metric { margin-top:10px; border-top:1px solid var(--brief-edge); padding-top:10px }
+.mb-metric button { color:var(--brief-accent); font-weight:600; text-align:left }
+.mb-metric button:hover,.mb-link:hover,.mb-more>summary:hover,.mb-audit>summary:hover { text-decoration:underline }
+.mb-bar { display:grid; grid-template-columns:76px 1fr auto; gap:10px; align-items:center; margin-top:5px; font-size:12px }
+.mb-bar div { height:6px; border-radius:4px; background:#dee6f0; overflow:hidden }
+.mb-bar i { display:block; height:100%; background:#ce662f; border-radius:4px }
+.mb-bar b { min-width:50px; text-align:right }
+.morning-brief .mb-amounts { gap:4px 18px; margin:4px 0; font-size:16px }
+.mb-metric .mb-delay { color:#94501c; font-size:12px; font-weight:500 }
+.morning-brief .mb-ad { font-size:12px; justify-content:space-between; gap:2px 7px; margin-top:6px }
+.mb-ad>span:first-child { color:var(--brief-muted) }
+.morning-brief .mb-foot { padding:10px 18px 6px; border-top:1px solid var(--brief-edge) }
+.mb-audit[open] { width:100% }
+.mb-audit[open]+.mb-actions { margin-left:auto }
+.mb-note { padding:0 18px 10px; font-size:11px }
+@container (max-width:940px) {
+  .mb-layout:has(.mb-snapshot) { grid-template-columns:minmax(0,1fr) }
+  .mb-snapshot { border-top:1px solid var(--brief-edge); border-left:none }
+}
+@container (max-width:620px) {
+  .morning-brief :is(.mb-head,.mb-foot,.mb-main,.mb-snapshot,.mb-controls,.mb-note) { padding-inline:12px }
+  .morning-brief .mb-issue>summary { grid-template-columns:30px minmax(0,1fr) auto 16px; gap:4px 8px }
+  .mb-decision { grid-column:2/-1; grid-row:2 }
+  .mb-main h3 { text-wrap:balance; word-break:keep-all }
+  .mb-meta { text-wrap:pretty }
+  .morning-brief .mb-tools { gap:2px }
+  .mb-tools button { padding-inline:5px }
+  .mb-actions .v-btn { max-width:100%; height:auto; min-height:34px; white-space:normal }
+}

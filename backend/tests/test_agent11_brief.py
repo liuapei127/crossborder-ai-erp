@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from dataclasses import replace
 
 import pytest
@@ -68,6 +68,31 @@ def test_timeout_and_forgery(monkeypatch):
     assert facts.batch({})=='批次待核实'
     assert '有发货' in facts.batch({'batch_evidence':dict(allocation_id='test',verified=True)})
     assert post(US,'u-warehouse').status_code==403
+
+
+def test_daily_archive_and_status(monkeypatch):
+    monkeypatch.setattr(archive.settings, 'brief_user', 'u-admin, u-boss, u-admin')
+    monkeypatch.setattr(archive.settings, 'brief_at', '08:30')
+    assert archive.recipients() == ('u-admin', 'u-boss')
+    path = '/api/ai/briefs/schedule'
+    headers = {'X-Demo-User': 'u-admin'}
+    assert client.get(path).status_code == 403
+    assert client.get(path, headers={'X-Demo-User': 'u-warehouse'}).status_code == 403
+    assert client.get(path, headers={'X-Demo-User': 'u-pm'}).json()['state'] == 'disabled'
+    now = datetime.now(facts.ZONE).replace(hour=8, minute=30)
+    assert not archive.tick(now - timedelta(minutes=1), 'u-admin', '08:30')
+    assert archive.tick(now - timedelta(days=1), 'u-admin', '08:30')
+    assert archive.tick(now, 'u-admin', '08:30')
+    status = client.get(path, headers=headers).json()
+    assert status['state'] == 'done' and status['at'] == '08:30'
+    assert status['next_at'][:10] == str((now + timedelta(days=1)).date())
+    editions = client.get('/api/ai/briefs', headers=headers).json()
+    assert len(editions) == 2 and editions[0]['id'] == status['report_id']
+    assert editions[0]['scheduled_for'] != editions[1]['scheduled_for']
+    assert 'scheduled_for' not in post({}).json()['executive_brief']
+    assert not client.get(path, headers={'X-Demo-User': 'u-boss'}).json()['report_id']
+    monkeypatch.setattr(archive.settings, 'brief_at', '25:00')
+    assert client.get(path, headers=headers).json()['state'] == 'invalid'
 
 
 def test_timer_and_confirm():

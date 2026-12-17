@@ -59,6 +59,7 @@ def test_spapi_sync(monkeypatch):
         assert req.headers["x-amz-access-token"] == "lwa"
         if req.method == "POST":
             assert json.loads(req.content)["reportType"] == amazon.REPORT
+            assert json.loads(req.content)["dataEndTime"][:10] == service.decision_day().isoformat()
             return httpx.Response(202, json=dict(reportId="abc"))
         if "/documents/" in req.url.path:
             return httpx.Response(200, json=dict(url="https://files.amazonaws.com/file", compressionAlgorithm="GZIP"))
@@ -72,6 +73,9 @@ def test_spapi_sync(monkeypatch):
     assert calls.count("/file") == 1
     with SessionLocal() as db:
         assert db.scalar(select(SalesOrder).where(SalesOrder.platform_order_no == "report-1"))
+        state = json.loads(db.scalar(select(AuditLog.detail).where(AuditLog.action == amazon.JOB)))
+        assert state["state"] == "done"
+        assert state["summary"]["coverage_end"] == "2026-12-15"
         assert all("private" not in log.detail for log in db.scalars(select(AuditLog).where(AuditLog.action == amazon.JOB)))
 
 

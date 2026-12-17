@@ -59,7 +59,11 @@ def _validate_window(target_cover_days, sales_window_days, transit_days=0):
 
 
 def decision_day():
-    """Server clock, independent of the latest imported sale."""
+    """Use the inventory snapshot clock only for the fixed demo dataset."""
+    from app.core.config import settings
+    if settings.local_demo and (settings.database_target == 'demo' or settings.app_env == 'test'):
+        from app.domains.inventory.operations import DEMO_DATE
+        return DEMO_DATE
     return date.today()
 
 

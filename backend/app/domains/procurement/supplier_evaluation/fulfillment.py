@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.security import UserContext
 from app.models.entities import (
     PurchaseOrder,
@@ -722,9 +723,16 @@ def evaluate_suppliers_from_records(
 
     concentration = _compute_concentration(db, suppliers, po_rows, sku)
     trends = _compute_trends(po_rows, as_of, period_days)
+    # New returns keep their real UTC timestamps even in a frozen procurement
+    # demo. Only the unfiltered, all-history trace may include these later events.
+    trace_end = as_of
+    if settings.local_demo and req.as_of is None and period_days is None:
+        trace_end = max(as_of, datetime.now(timezone.utc).date())
     quality_trace = _collect_agent09_quality_trace(
-        db, user, sku, as_of, authorized_wh_ids, store_id=scope_ctx["effective_store_id"],
+        db, user, sku, trace_end, authorized_wh_ids, store_id=scope_ctx["effective_store_id"],
         supplier_id=target_supplier, period_start=period_start)
+    if trace_end != as_of and quality_trace["status"] != "restricted":
+        quality_trace["reason"] = f"退件追溯截至 {trace_end}，采购统计截至 {as_of}。" + quality_trace["reason"]
 
     all_sufficient = all(c["observed"]["sample_sufficiency"] == "sufficient" for c in supplier_cards)
     return {

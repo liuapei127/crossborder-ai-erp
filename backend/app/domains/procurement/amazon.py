@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from sqlalchemy import select
+from . import service
 from .guards import PlanConflict
 
 from app.core.audit import write_audit_log
@@ -102,8 +103,11 @@ def run_sync(db, user, store, now, manual=False):
             return state
     attempts = state.get("attempts", 0) if same_slot else 0
     try:
+        # The fixed demo validates complete sales days against the procurement
+        # clock. Keep leases, retry deadlines and audit timestamps on real UTC.
+        report_time = datetime.combine(service.decision_day(), now.timetz()) if settings.local_demo else now
         with httpx.Client(timeout=12, follow_redirects=False) as client:
-            info, text = request(client, store.marketplace, state.get("report"), now)
+            info, text = request(client, store.marketplace, state.get("report"), report_time)
         if info is None:
             info = dict(state, state="pending", attempts=0, error=None)
         if text is not None:

@@ -23,7 +23,9 @@ def scopes(db, user, params):
         raise PermissionError('需要金额与成本权限')
     days = params.get('sales_window_days', 7)
     end = params.get('as_of')
-    today = datetime.now(ZONE).date()
+    from app.core.config import settings
+    from app.domains.procurement import service as procurement
+    today = procurement.decision_day() if settings.local_demo else datetime.now(ZONE).date()
     if days not in (7, 14, 30) or (end is not None and (not isinstance(end, str) or len(end) != 10 or not date(2001,1,1) <= date.fromisoformat(end) <= today)):
         raise ValueError('支持 7/14/30 天及非未来日期 YYYY-MM-DD')
     query = select(Store.id, SKU.sku_code).select_from(Listing).join(Store, Listing.store_id == Store.id).join(SKU, Listing.sku_id == SKU.id).where(Listing.listing_status == 'active', Store.status == 'active')

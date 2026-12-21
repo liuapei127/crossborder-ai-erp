@@ -5,6 +5,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 from playwright.sync_api import expect, sync_playwright
+from agent_response import agent_result
 
 
 def check(base, output):
@@ -22,7 +23,7 @@ def check(base, output):
         if response.status >= 400:
             errors.append((response.status, response.url))
         if response.url.endswith("/api/ai/replenishment/v2") and response.status == 200:
-            data = response.json()
+            data = agent_result(response)
             if data["requires_approval"] or data["draft_ref"]:
                 errors.append("诊断不应拟单")
             decisions.append(data["decision"])
@@ -38,11 +39,26 @@ def check(base, output):
             page.goto(base)
             nav = page.locator('nav[aria-label="主模块导航"]')
             nav.get_by_role("button", name="AI 工作台", exact=True).click()
-            page.get_by_label("分析目标 SKU").fill("SKU-A100")
-            page.locator("#scenario-smart_replenishment").get_by_role("button", name="运行智能补货与采购决策").click()
-            expect(page.locator("#agent-result")).to_contain_text("拟单基准", timeout=30000)
+            page.get_by_label("分析目标 SKU").fill("SKU-A200")
+            card = page.locator("#scenario-smart_replenishment")
+            picker = card.get_by_role("combobox", name="补货商品 SKU", exact=True)
+            expect(card.get_by_role("button", name="补货商品 SKU列表")).to_be_visible()
+            picker.fill("A100")
+            picker.press("Enter")
+            expect(page.get_by_label("分析目标 SKU")).to_have_value("SKU-A200")
+            card.get_by_role("button", name="运行智能补货与采购决策").click()
+            report = page.locator("#agent-result")
+            tabs = report.get_by_role("group", name="报告视图", exact=True)
+            expect(tabs.get_by_role("button")).to_have_text(
+                ["诊断概览", "补货方案", "改善建议", "证据追溯", "执行过程"], timeout=30000)
+            expect(tabs.get_by_role("button", name="诊断概览")).to_have_attribute("aria-pressed", "true")
+            expect(report.get_by_text("分析置信度", exact=True)).to_have_count(0)
+            tabs.get_by_role("button", name="补货方案").click()
+            expect(report).to_contain_text("拟单基准")
+            expect(report).to_contain_text("SKU-A100")
             for action in ("确认拟单", "采用成本优选", "采用当前方案", "保存报价并重新比价"):
                 expect(page.locator("#agent-result").get_by_role("button", name=action)).to_have_count(0)
+            page.keyboard.press("Escape")
             nav.get_by_role("button", name="采购供应链", exact=True).click()
             page.get_by_role("button", name="风险中心", exact=True).click()
             risk = page.get_by_role("region", name="采购风险中心")
@@ -61,11 +77,29 @@ def check(base, output):
             allocation = budget.value.json()
             assert allocation["currency"] == "USD" and allocation["remaining"] >= 0
             assert round(allocation["spent"] + allocation["remaining"], 2) == 2000
-            page.locator(".replenishment-queue button", has_text="A100").click()
+            page.locator(".replenishment-queue button", has_text="A400").click()
             page.get_by_role("button", name="Agent 12 补货诊断").click()
-            area = page.locator("#procurement-ai")
+            dialog = page.get_by_role("dialog", name="Agent 12 · 智能补货")
+            area = dialog.locator("#procurement-ai")
+            overview = area.get_by_role("region", name="全部商品补货诊断")
+            expect(overview).to_have_count(0)
+            dialog.get_by_role("button", name="开始诊断").click()
+            expect(overview.locator("[data-sku]")).to_have_count(5)
+            expect(page.locator("#replenishment-workbench")).to_be_attached()
+            assert len(decisions) == 1, "总览不应启动单品模型或创建草稿"
+            expect(overview.locator(".portfolio-fund")).to_have_count(2)
+            overview.get_by_label("筛选补货优先级").select_option("P0")
+            dialog.get_by_role("button", name="最小化").click()
+            expect(dialog).to_have_count(0)
+            page.locator(".agent-restore").click()
+            expect(overview.get_by_label("筛选补货优先级")).to_have_value("P0")
+            expect(overview.locator('[data-sku="SKU-A100"]')).to_be_visible()
+            overview.get_by_role("button", name="SKU-A100 单品深度诊断").click()
+            area.locator(".diagnosis-tabs").get_by_text("补货方案",exact=True).click(timeout=30000)
             today = area.get_by_role("button", name="按销售截至日推演")
             expect(today).to_be_visible(timeout=30000)
+            expect(dialog).to_be_visible()
+            expect(area.get_by_role("heading", name="SKU-A100 · 补货诊断")).to_be_in_viewport()
             decision = decisions[-1]
             assert not decision["historical"]
             if decision["decision_date"] == "2026-12-16":
@@ -88,6 +122,7 @@ def check(base, output):
                 expect(area.get_by_role("region", name="待确认采购方案")).to_contain_text("现货 7 件")
             today.click()
             expect(area.get_by_role("button", name="回到今日决策")).to_be_visible(timeout=30000)
+            expect(area.locator(".rp-decision")).to_have_count(1)
             expect(area.get_by_role("button", name="确认拟单")).to_have_count(0)
             strategy = area.get_by_role("region", name="销量预测与采购成本")
             expect(strategy).to_contain_text("预测需求 321 件")
@@ -106,6 +141,7 @@ def check(base, output):
             area.get_by_placeholder("改成 10 天头程还会断货吗？").fill("改成 10 天头程还会断货吗？")
             area.get_by_role("button", name="只读追问").click()
             expect(checks).to_contain_text("新增采购第 24 天可售")
+            expect(area.locator(".rp-decision")).to_have_count(1)
             expect(strategy).to_contain_text("预测需求 340 件")
             strategy.get_by_text("预测依据与分仓明细", exact=False).click()
             strategy.get_by_text("查看成本明细", exact=False).click()
@@ -115,20 +151,19 @@ def check(base, output):
             checks.get_by_text("采购 SOP", exact=False).click()
             expect(checks).to_contain_text("内置演示手册")
             expect(area.get_by_role("button", name="确认拟单")).to_have_count(0)
-            area.get_by_role("button", name="按日缺口试算").click()
+            area.get_by_label("库存推演方案").select_option(label="按日缺口试算")
             expect(area.get_by_text("新采购 150 件", exact=False)).to_be_visible()
             area.get_by_text("到货明细与抵扣依据", exact=False).click()
             expect(area).to_contain_text("PO-20261201-001")
             for width in (1440, 390):
                 page.set_viewport_size({"width": width, "height": 1150})
-                card = area.locator(".v-card").first
+                card = area.locator(".rp-decision")
                 expect(card).to_be_visible()
-                # Wait for the shell sidebar width transition triggered by viewport resize.
-                page.evaluate("""async () => {
+                # The portal is independent of the sidebar and its off-screen transitions.
+                dialog.evaluate("""async dialog => {
                     await document.fonts.ready;
                     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-                    const transitions = document.getAnimations().filter(a => a instanceof CSSTransition);
-                    await Promise.allSettled(transitions.map(a => a.finished));
+                    dialog.getAnimations({subtree:true}).filter(a => a instanceof CSSTransition).forEach(a => a.finish());
                 }""")
                 assert card.evaluate("""e => [e, ...e.querySelectorAll('button,span,select')].every(
                     child => !child.clientWidth || child.scrollWidth <= child.clientWidth + 1
@@ -137,6 +172,11 @@ def check(base, output):
                     output.mkdir(parents=True, exist_ok=True)
                     card.screenshot(path=output / f"agent12-{width}.png", animations="disabled",
                                     style=".ae-top {visibility:hidden}")
+            area.get_by_role("button", name="返回全部商品诊断").click()
+            expect(overview.get_by_label("筛选补货优先级")).to_have_value("P0")
+            dialog.get_by_role("button", name="关闭弹窗", exact=True).click()
+            expect(area).to_have_count(0)
+            expect(page.get_by_role("button", name="补货工作台", exact=True)).to_be_visible()
         finally:
             browser.close()
     assert not errors, errors

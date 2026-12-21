@@ -297,7 +297,7 @@ class RunMeta(BaseModel):
     model_calls: int = 0
     tools_called: list[str] = Field(default_factory=list)
     snapshot_changed: bool = False
-    prompt_version: str = "ad-opt-v2"
+    prompt_version: str = "ad-opt-v3"
 
 
 class AdOptimizationPayload(BaseModel):

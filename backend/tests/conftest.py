@@ -12,6 +12,13 @@ os.environ["DATABASE_URL"] = DatabaseConfig().test_database_url
 os.environ["DEMO_DATABASE_URL"] = ""
 os.environ["DATABASE_TARGET"] = "configured"
 os.environ["APP_ENV"] = "test"
+# Do not inherit demo providers or share Redis windows from the developer's .env.
+# Tests that exercise a specific transport set it explicitly.
+os.environ.setdefault("MODEL_CHANNEL", "off")
+os.environ.setdefault("DASHSCOPE_API_KEY", "")
+# Keep the local demo's optional intent router out of baseline tests.
+os.environ.setdefault("COPILOT_DEMO_ROUTER", "false")
+os.environ["REDIS_URL"] = ""
 # Keep configured live providers outside isolated test runs.
 for key in ("AMAZON_STORE", "AMAZON_CLIENT_SECRET", "AMAZON_REFRESH_TOKEN", "EASYPOST_KEY", "FREIGHT_URL", "FREIGHT_TOKEN"):
     os.environ["AGENT12_" + key] = ""
@@ -55,6 +62,16 @@ def test_schema():
                 guard.execute(text("SELECT RELEASE_LOCK(:name)"), params)
 
 
+@pytest.fixture(autouse=True)
+def isolated_ai_memory():
+    """Keep rate limits and conversation history active within each test only."""
+    from app.ai.memory import reset_memory_cache
+
+    reset_memory_cache()
+    yield
+    reset_memory_cache()
+
+
 @pytest.fixture
 def fresh_demo_db(test_schema):
     from app.seed import seed_demo_data
@@ -68,3 +85,21 @@ def fresh_demo_db(test_schema):
 
     reset()
     return reset
+
+
+@pytest.fixture
+def finance_without_sales(fresh_demo_db):
+    """Exercise the restricted finance role independently of the local demo's menu grants."""
+    from app.models.entities import RolePermission
+
+    with SessionLocal() as db:
+        role = db.get(RolePermission, "finance")
+        before = role.allowed_modules
+        role.allowed_modules = ",".join(m for m in before.split(",") if m.strip() != "sales")
+        db.commit()
+    try:
+        yield
+    finally:
+        with SessionLocal() as db:
+            db.get(RolePermission, "finance").allowed_modules = before
+            db.commit()

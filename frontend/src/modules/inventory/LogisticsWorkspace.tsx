@@ -1,3 +1,4 @@
+import { useAgentStream } from "@/components/ai/AgentStream";
 import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { FreightDialog, ShipmentPlanDialog } from "./LogisticsDialogs";
 import { Tracking } from "./Tracking";
@@ -9,7 +10,6 @@ import type { LogisticsRerunParams } from "./LogisticsRiskPanel";
 import {
   apiFetch,
   fmtMoney,
-  runAIScenario,
   type AIScenarioResponse,
   type DeepLinkTarget,
   type UserProfile,
@@ -25,6 +25,7 @@ import {
   SubTabs,
 } from "@/components/ui/primitives";
 import { AIPanel } from "@/components/ai/AIPanel";
+import { AgentDialog, DiagnosisStart } from "@/components/ai/AgentDialog";
 
 export function LogisticsWorkspace({
   userVersion,
@@ -42,7 +43,9 @@ export function LogisticsWorkspace({
   const [overview, setOverview] = useState<any | null>(null);
   const [bills, setBills] = useState<any[]>([]);
   const [aiResult, setAiResult] = useState<AIScenarioResponse | null>(null);
+  const stream = useAgentStream();
   const [loadingAi, setLoadingAi] = useState(false);
+  const [etaOpen, setEtaOpen] = useState(false);
   const [ready, setReady] = useState(false);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
@@ -50,6 +53,7 @@ export function LogisticsWorkspace({
   const aiSeqRef = useRef(0);
 
   const clearAiState = useCallback(() => {
+    setEtaOpen(false);
     aiSeqRef.current += 1;
     setAiResult(null);
     setLoadingAi(false);
@@ -83,6 +87,7 @@ export function LogisticsWorkspace({
   }, [clearAiState, loadAll, userVersion]);
 
   async function runEtaAgent(override?: LogisticsRerunParams) {
+    setEtaOpen(true);
     const seq = ++aiSeqRef.current;
     setLoadingAi(true);
     setErr(null);
@@ -96,7 +101,6 @@ export function LogisticsWorkspace({
         if (override.extra && Object.keys(override.extra).length > 0) payload.extra = override.extra;
       } else {
         const extra: Record<string, unknown> = {};
-        const focusRow = tab === "tracking" && shipmentId ? shipments.find((s) => s.id === shipmentId && s.shipment_type === "fba_inbound") : null;
         if (focusRow) {
           payload.sku_code = focusRow.sku_code;
           payload.warehouse_id = focusRow.warehouse_id;
@@ -108,7 +112,7 @@ export function LogisticsWorkspace({
         }
         if (Object.keys(extra).length > 0) payload.extra = extra;
       }
-      const res = await runAIScenario("logistics_eta_risk", payload);
+      const res = await stream.run("logistics_eta_risk", payload);
       if (seq !== aiSeqRef.current) return;
       setAiResult(res);
     } catch (e) {
@@ -147,12 +151,17 @@ export function LogisticsWorkspace({
   const [planOpen,showPlan]=useState(false);
   const canDraft=profile?.allowed_modules.includes("inventory")&&(canStock||profile.allowed_actions.includes("purchase"));
   const [shipmentId,pickShipment]=useState("");
+  const focusRow = tab === "tracking" && shipmentId ? shipments.find(s => s.id === shipmentId && s.shipment_type === "fba_inbound") : null;
   const [rateSku,pickRateSku]=useState("");
   const rateCodes=Array.from(new Set(bills.map(b=>b.sku_code)));
   const rateRows=bills.filter(b=>b.sku_code===(rateSku||rateCodes[0]));
   useEffect(()=>{
     if(deepLink?.refId?.startsWith("SKU-")){setSku(deepLink.refId);clearAiState();}
-    if(deepLink?.tab==="tracking"){setTab("tracking");if(deepLink.refId)pickShipment(deepLink.refId);}
+    if(deepLink?.tab==="overview") setTab("overview");
+    if(deepLink?.tab==="tracking"){
+      setQuery("");setSku("");setCarrier("");setWarehouseId("");
+      setTab("tracking");if(deepLink.refId)pickShipment(deepLink.refId);
+    }
     if((deepLink?.tab==="bills" || deepLink?.refId?.startsWith("FRT-")) && canViewMoney)setTab("bills");
   },[deepLink,canViewMoney,clearAiState]);
   const warehouses = Array.from(new Map(shipments.map(s=>[s.warehouse_id, s.warehouse_code])).entries());
@@ -162,6 +171,10 @@ export function LogisticsWorkspace({
   const worst=[...chart].sort((a,b)=>(b.stockout_gap_days??-1)-(a.stockout_gap_days??-1))[0];
   const transit=filtered.filter(s=>s.shipment_type==="fba_inbound"&&!["received","delivered"].includes(s.status));
   const late=transit.filter(s=>s.delay_days>0 || s.eta_pending || (s.nodes?.[0] && s.nodes[0].exception!=="无异常"));
+  // 缺少 ETA 的在途头程仍参与异常计数，趋势图只绘制已知天数。
+  const delayDays = transit.map(s => s.delay_days).filter(Number.isFinite);
+  const firstLate = late[0];
+  const delayLabel = Number.isFinite(firstLate?.delay_days) ? `${firstLate.delay_days}天` : "待确认";
   const carriers=Array.from(new Set(shipments.map(s=>s.carrier).filter(Boolean)));
   const tabs=[{key:"overview",label:"头程与履约总览"},{key:"plans",label:"发货计划与路线"},{key:"tracking",label:"轨迹跟踪与异常"},
     ...(canViewMoney?[{key:"rates",label:"运费试算与渠道"},{key:"carriers",label:"承运商与时效"},{key:"bills",label:"物流费用与对账"}]:[])];
@@ -195,31 +208,37 @@ export function LogisticsWorkspace({
             刷新
           </Button>
         </>}>
-        <button onClick={()=>setTab(canViewMoney?"rates":"plans")}>{canViewMoney?"运费试算与渠道":"发货计划与路线"}</button>
-        <button className="bi-primary" onClick={()=>void runEtaAgent()} disabled={loadingAi}>✦ Agent 07 ETA 诊断</button>
+        <button onClick={()=>{clearAiState();setTab(canViewMoney?"rates":"plans");}}>{canViewMoney?"运费试算与渠道":"发货计划与路线"}</button>
+        <button className="bi-primary" onClick={()=>setEtaOpen(true)} disabled={loadingAi}>✦ Agent 07 ETA 诊断</button>
       </Head>
       <Metrics plain items={[
         {label:"在途头程票数",value:transit.length+" 票",sub:"在途 "+transit.reduce((n,x)=>n+x.qty-(x.received_qty??0),0)+" 件 · 不含采购工厂待收",data:transit.map(x=>x.qty)},
-        {label:"延误 / 异常票数",value:late.length+" 票",sub:late[0]?late[0].shipment_no+" ("+(late[0].eta_pending?"待确认":late[0].delay_days+"天")+")":"暂无延误",data:filtered.map(x=>x.delay_days)},
+        {label:"延误 / 异常票数",value:late.length+" 票",sub:firstLate ? `${firstLate.shipment_no} (${delayLabel})` : "暂无延误",data:delayDays},
         {label:"最大断货空窗",value:worst?.stockout_gap_days==null?"待确认":worst.stockout_gap_days.toFixed(1)+" 天",sub:worst?worst.sku_code+" · "+worst.shipment_no+"（可售覆盖 "+(worst.cover_days??"—")+" 天）":"当前无可计算样本"},
         canViewMoney?{label:"待核物流账单数",value:bills.filter(b=>!b.booked_at).length+" 票",sub:"已登记总账单 "+bills.length+" 票",data:bills.map(b=>b.total_amount)}:
           {label:"待收包裹",value:pendingParcels.length+" 票",sub:"仅授权仓库"}
       ]}/>
-      <SubTabs active={tab} onChange={setTab} tabs={tabs} ariaLabel="物流履约子页签"/>
-      {(aiResult || loadingAi) && (
-        <AIPanel
-          title="Agent 07 · 头程物流延误与断货空窗风控"
+      <SubTabs active={tab} onChange={(next)=>{clearAiState();setTab(next);}} tabs={tabs} ariaLabel="物流履约子页签"/>
+      {etaOpen && <AgentDialog title="Agent 07 · 物流到货风险" scenario="logistics_eta_risk" busy={loadingAi} onClose={clearAiState}>
+        <div className="v214 logistics">
+        {err && <p role="alert">{err}</p>}
+        {!aiResult && !loadingAi ? <DiagnosisStart goal="核对预计到货时间、运输延误及断货空窗"
+          scope={focusRow ? `${focusRow.shipment_no} · ${focusRow.sku_code}` : [sku, warehouseId, carrier].filter(Boolean).join(" · ") || "全部授权头程物流"}
+          onStart={()=>void runEtaAgent()}/> : loadingAi && stream.preview ? stream.preview : <AIPanel
+          businessReport title="Agent 07 · 头程物流延误与断货空窗风控"
           result={aiResult}
           loading={loadingAi}
           error={null}
           logisticsBusy={loadingAi}
           onRerunLogistics={(params) => void runEtaAgent(params)}
           onOpenShipment={(id) => {
+            clearAiState();
             pickShipment(id);
             setTab("tracking");
           }}
-        />
-      )}
+        />}
+        </div>
+      </AgentDialog>}
 
       {err && <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">{err}</div>}
       {notice && (

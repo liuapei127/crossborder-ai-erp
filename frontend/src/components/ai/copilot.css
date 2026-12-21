@@ -76,6 +76,16 @@
   transition: border-color .15s, background-color .15s;
 }
 .cp-examples button:hover { border-color: #a6a9eb; background: #fcfcff; }
+.cp-examples [data-mode]::before {
+  content: attr(data-mode);
+  display: block;
+  margin-bottom: 4px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--chat-accent);
+}
+.cp-reply .cp-byline { flex-wrap: wrap; }
+.cp-mode { color: var(--chat-accent); font-size: 13px; font-weight: 550; }
 .cp-examples svg { flex-shrink: 0; color: var(--chat-accent); }
 .cp-examples svg:last-child { margin-left: auto; color: var(--chat-muted); }
 
@@ -131,6 +141,139 @@
   pointer-events: none;
 }
 .cp-bubble > div { font-size: 14px; color: #283857; line-height: 1.75; }
+.cp-bubble:has(.cp-records) { width: min(710px, 100%); }
+.cp-part + .cp-part { margin-top: 12px; }
+.cp-part-title { font-size: 13px; font-weight: 600; margin: 14px 0 5px; color: #394975; }
+.cp-plan {
+  width: min(710px, 100%);
+  margin-bottom: 12px;
+  padding: 10px 15px;
+  border: 1px solid var(--chat-border);
+  border-radius: 5px 14px 14px;
+  background: white;
+  color: #293956;
+  font-size: 13px;
+}
+.cp-plan header { display: flex; align-items: center; gap: 10px; margin-bottom: 5px; }
+.cp-plan header span, .cp-plan small, .cp-plan p { font-size: 12px; color: #586b8a; }
+.cp-plan li {
+  display: grid;
+  align-items: baseline;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  gap: 8px;
+  padding: 6px 0;
+  border-top: 1px solid #edf0f6;
+}
+.cp-plan li > b {
+  border-radius: 50%; text-align: center; background: #eef1fa;
+  font-size: 12px; line-height: 20px; color: #48598a;
+}
+.cp-plan small { display: inline-block; margin-left: 10px; }
+.cp-plan p { margin-top: 3px; line-height: 1.6; overflow-wrap: anywhere; }
+.cp-plan li > span { font-size: 12px; color: #995406; }
+.cp-plan li[data-state=answered] > span { color: #08725c; }
+.cp-plan li[data-state=skipped] > span { color: #586b8a; }
+.cp-condition {
+  margin: 7px 0 3px;
+  padding: 10px 12px;
+  background: #f5f7fc;
+  border-radius: 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.cp-condition p { margin-bottom: 7px; }
+.cp-condition > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) auto;
+  gap: 4px 8px;
+  padding: 5px 0;
+  border-block-start: 1px solid #dfe6f1;
+}
+.cp-condition b { color: #735111; }
+.cp-condition [data-match=true] b { color: #08725c; }
+.cp-condition footer { font-weight: 600; color: #394975; margin-top: 5px; }
+@media (max-width: 560px) {
+  .cp-plan li:has(.cp-condition) > div { grid-column: 2 / -1; grid-row: 1; }
+  .cp-plan li:has(.cp-condition) > span { grid-row: 1; grid-column: 3; }
+  .cp-condition { margin-left: -28px; }
+  .cp-condition > div { grid-template-columns: 1fr auto; }
+  .cp-condition > div > span:nth-child(2) { grid-row: 2; color: #586b8a; }
+}
+.cp-highlights {
+  margin: 0 0 12px;
+  padding: 2px 14px;
+  border-left: 3px solid var(--chat-accent);
+  color: #273858;
+  line-height: 1.75;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.cp-highlights strong { color: var(--chat-accent); font-size: 13px; }
+.cp-execution {
+  width: min(100%, 800px);
+  margin-top: 6px;
+  color: #536587;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.cp-execution summary, .cp-model-step {
+  display: flex;
+  align-items: center;
+  gap: 4px 10px;
+  flex-wrap: wrap;
+}
+.cp-execution summary { width: fit-content; cursor: pointer; padding: 5px 0; }
+.cp-execution summary:hover, .cp-execution[open] summary { color: var(--chat-accent); }
+.cp-execution[open] summary svg { transform: rotate(180deg); }
+.cp-execution summary span { padding-left: 10px; border-left: 1px solid #c6d0e5; }
+.cp-execution-body {
+  padding: 10px 15px;
+  margin-top: 3px;
+  line-height: 1.85;
+  background: white;
+  border: 1px solid var(--chat-border);
+  border-radius: 10px;
+}
+.cp-execution ol { list-style: decimal; padding-left: 18px; }
+.cp-execution b { color: #293956; margin-right: 8px; font-weight: 600; }
+.cp-execution em { color: #a4520c; font-style: normal; }
+.cp-execution code { margin-left: 8px; }
+.cp-model-step { border-top: 1px solid var(--chat-border); margin-top: 5px; padding-top: 5px; }
+.cp-records { --chat-border:#dce3f2; --chat-accent:#5149cf; --chat-muted:#647492; color:#283857; font-size:14px; line-height:1.75; }
+.cp-record-heading, .cp-record-link { display: flex; align-items: center; gap: 8px; }
+.cp-record-heading { flex-wrap: wrap; margin-bottom: 10px; white-space: pre-line; }
+.cp-bubble > div + .cp-records { margin-top: 16px; }
+.cp-record-heading strong { overflow-wrap:anywhere; }
+.cp-records li { border-top: 1px solid var(--chat-border); list-style: none; }
+.cp-records li button {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 6px 10px;
+  padding: 13px 6px;
+  border-radius: 8px;
+  text-align: left;
+  transition: background-color 150ms;
+}
+.cp-records button:enabled { cursor: pointer; }
+.cp-records button:enabled:hover { background: #f5f7ff; }
+.cp-records button:focus-visible { outline: 2px solid var(--chat-accent); outline-offset: -2px; }
+.cp-record-index { border-radius: 50%; text-align: center; background: #eef1fa; color: #47567d; font-size: 12px; line-height: 24px; font-weight: 600; }
+.cp-record-copy { overflow-wrap: anywhere; }
+.cp-record-detail { display: block; margin-top: 3px; color: #51617e; font-size: 13px; }
+.cp-read { white-space: nowrap; margin-left: 8px; font-size: 12px; color: var(--chat-muted); }
+.cp-read[data-unread=true] { font-weight: 600; color: #a64c00; }
+.cp-record-link { color: var(--chat-accent); font-size: 13px; font-weight: 600; gap: 4px; line-height: 24px; }
+.cp-records button:disabled .cp-record-link { color: var(--chat-muted); }
+.cp-records p { color: #51617e; font-size: 13px; margin-top: 6px; }
+.cp-records p[role=alert] { color: #a12d42; }
+@media (max-width: 650px) {
+  .cp-records li button { grid-template-columns: 24px minmax(0, 1fr); padding: 12px 0; }
+  .cp-record-link { grid-column: 2; }
+}
 .cp-pending, .cp-failed { display: flex; align-items: center; gap: 10px; color: var(--chat-muted); }
 .cp-failed { flex-wrap: wrap; color: #a12d42; border-color: #f5c9d0; }
 .cp-failed button { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }

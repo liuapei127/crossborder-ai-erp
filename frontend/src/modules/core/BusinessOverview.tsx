@@ -1,4 +1,4 @@
-import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
+import { ChevronDown } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { fmtMoney, fmtNum, fmtPct } from "@/lib/api";
 import type { ProfitResp } from "./DashboardPage";
@@ -184,19 +184,56 @@ export function BusinessOverview({profit, advertising, canViewCost, showStats, s
         </div>
       </section>
     </div>
-    <details className="bi-detail">
-      <summary>核对每日经营数据及收入结构 · {currency}</summary>
-      <div className="overflow-x-auto"><ResponsiveTable>
-        <thead><tr><th>日期</th>{metrics.map(m => <th key={m.name}>{m.name}</th>)}</tr></thead>
-        <tbody>{dates.map((d,i) => <tr key={d}><td>{d}</td>{metrics.map(m => <td key={m.name}>{fmtNum(m.days[i],2)}</td>)}</tr>)}</tbody>
-      </ResponsiveTable></div>
-      <div className="mt-3 overflow-x-auto"><ResponsiveTable>
-        <thead><tr><th>构成</th><th>金额 · {currency}</th><th>占销售收入</th></tr></thead>
-        <tbody>{slices.map(s => <tr key={s.name}>
-          <td>{s.name}</td><td>{fmtNum(s.value,2)}</td><td>{sales && sales > 0 ? fmtPct(s.angle / 3.6,2) : "—"}</td>
-        </tr>)}</tbody>
-      </ResponsiveTable></div>
-      <p>分日数据按周额模拟分摊，环比采用上一周同币种合计。基期缺失或非正时不显示百分比。</p>
+    <details className="bi-detail bi-review">
+      <summary>
+        经营数据核对
+        <span>{dates[0]} – {dates[6]} · {currency}</span>
+        <ChevronDown size={17} aria-hidden="true"/>
+      </summary>
+      <div className="bi-review-grid">
+        <section>
+          <h4>每日经营数据 <span>按周额模拟分摊</span></h4>
+          <div className="overflow-x-auto">
+            <table aria-label={`每日经营数据（${currency}）`}>
+              <thead><tr>
+                <th scope="col">日期</th>
+                {metrics.map(m => <th scope="col" key={m.name}>{m.name}</th>)}
+              </tr></thead>
+              <tbody>{dates.map((date,i) => <tr key={date}>
+                <th scope="row">{date}</th>
+                {metrics.map(m => <td key={m.name}>{fmtNum(m.days[i],2)}</td>)}
+              </tr>)}</tbody>
+              <tfoot><tr>
+                <th scope="row">合计</th>
+                {metrics.map(m => <td key={m.name}>{fmtNum(m.amount,2)}</td>)}
+              </tr></tfoot>
+            </table>
+          </div>
+        </section>
+        <section className={totals ? undefined : "self-start"}>
+          <h4>收入结构</h4>
+          <div className="overflow-x-auto">
+            <table aria-label={`收入结构（${currency}）`}>
+              <thead><tr><th scope="col">项目</th><th scope="col">金额</th><th scope="col">占销售收入</th></tr></thead>
+              <tbody>{slices.map(s => <tr key={s.name}>
+                <th scope="row">{s.name}</th>
+                <td>{fmtNum(s.value,2)}</td>
+                <td>
+                  <div className="bi-share">
+                    {canDraw && <span aria-hidden="true"><i style={{width: s.angle/3.6 + "%", background:s.color}}/></span>}
+                    <span>{sales != null && sales > 0 ? fmtPct(s.angle/3.6,2) : "—"}</span>
+                  </div>
+                </td>
+              </tr>)}</tbody>
+              <tfoot><tr>
+                <th scope="row">销售收入</th><td>{fmtNum(sales,2)}</td>
+                <td>{sales != null && sales > 0 ? fmtPct(100,2) : "—"}</td>
+              </tr></tfoot>
+            </table>
+          </div>
+        </section>
+      </div>
+      <p>环比以同币种上周合计为基准，基准缺失或不大于零时不显示。</p>
     </details>
   </div>;
 }

@@ -1,7 +1,9 @@
+import { useAgentStream } from "@/components/ai/AgentStream";
 import {useEffect, useState} from 'react';
 import {Check, Sparkles, Save, Ruler, Undo2} from 'lucide-react';
-import {apiFetch,runAIScenario,type AIScenarioResponse} from '@/lib/api';
-import {AccessibleModal, Button, erpSelectClass, erpInputClass} from '@/components/ui/primitives';
+import {apiFetch,type AIScenarioResponse} from '@/lib/api';
+import {Button, erpSelectClass, erpInputClass} from '@/components/ui/primitives';
+import {AgentDialog} from '@/components/ai/AgentDialog';
 import {useWorkspace} from '@/components/ui/WorkspaceContext';
 
 export type Row={id:string;sku_code:string;store_id:string;store_code:string;asin:string;msku:string;version_label:string};
@@ -40,25 +42,30 @@ export function Measurements({sku,reload}:{sku:{id:string;sku_code:string;specs?
 
 export function ListingReview({rows,initial,close,reload}:{rows:Row[];initial?:string;close:()=>void;reload:()=>Promise<void>}){
   const [id,setId]=useState(initial || (rows.length===1?rows[0].id:''));
+  const [dirty,setDirty]=useState(false);
+  const [locked,setLocked]=useState(false);
   const row=rows.find(r=>r.id===id);
-  return <AccessibleModal title={'Listing 修订 · '+(rows[0]?.sku_code||'暂无映射')} onClose={close}>
-    <select aria-label="选择 Listing" className={erpSelectClass+' w-full max-w-full'} value={id} onChange={e=>setId(e.target.value)}>
+  return <AgentDialog title={'Agent 03 · Listing 修订 · '+(row?.sku_code||rows[0]?.sku_code||'暂无映射')} scenario="listing_optimization" dirty={dirty} locked={locked} onClose={close}>
+    <select aria-label="选择 Listing" disabled={locked} className={erpSelectClass+' w-full max-w-full'} value={id} onChange={e=>{
+      if(!dirty || window.confirm("切换 Listing 将丢弃未保存的修订，确认切换？")){setDirty(false);setId(e.target.value)}
+    }}>
       <option value="">请选择店铺与 MSKU</option>
       {rows.map(r=><option value={r.id} key={r.id}>{rowLabel(r)}</option>)}
     </select>
-    {row&&<Editor key={row.id+row.version_label} row={row} reload={reload}/>}
-  </AccessibleModal>;
+    {row&&<Editor key={row.id+row.version_label} row={row} reload={reload} setDirty={setDirty} setLocked={setLocked}/>}
+  </AgentDialog>;
 }
 
 function terms(items?:Term[]){return items?.map(r=>`${r.term} ${r.clicks} 点击 / ${r.orders} 单`).join('；')||'无记录'}
 
-function Editor({row,reload}:{row:Row;reload:()=>Promise<void>}){
+function Editor({row,reload,setDirty,setLocked}:{row:Row;reload:()=>Promise<void>;setDirty:(v:boolean)=>void;setLocked:(v:boolean)=>void}){
   const {go,user}=useWorkspace();
   const canEdit=user?.allowed_actions.includes('listing');
   const [history,setHistory]=useState<Revision[]>([]);
   const [refresh,setRefresh]=useState(0);
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
+  const stream = useAgentStream();
   const [question,setQuestion]=useState('买家提到尺寸不符，请核对规格、差评、竞品、广告搜索词与销量，优化标题和五点。');
   const [result,setResult]=useState<AIScenarioResponse>();
   const [selected,setSelected]=useState<string[]>([]);
@@ -71,19 +78,20 @@ function Editor({row,reload}:{row:Row;reload:()=>Promise<void>}){
     return ()=>{active=false};
   },[path,refresh]);
   async function act(task:()=>Promise<void>){
+    if(task!==analyse)setLocked(true);
     setBusy(true);setError('');
-    try{await task()}catch(e){setError(String(e))}finally{setBusy(false)}
+    try{await task()}catch(e){setError(String(e))}finally{setBusy(false);setLocked(false)}
   }
   async function analyse(){
     setResult(undefined);setSelected([]);
-    const next=await runAIScenario('listing_optimization',{...rowParams(row),question});
+    const next=await stream.run('listing_optimization',{...rowParams(row),question});
     if(!next.listing_analysis)throw Error('服务版本不匹配');
     setValues(next.listing_analysis.changes);setResult(next);
   }
   async function save(){
     const changes=Object.fromEntries(selected.map(k=>[k,values[k]]));
     await apiFetch(path,{method:'POST',body:JSON.stringify({trace_id:result?.trace_id,changes})});
-    setSelected([]);setRefresh(x=>x+1);
+    setDirty(false);setSelected([]);setRefresh(x=>x+1);
   }
   async function decide(id:string,action:string){
     if(!window.confirm(action==='confirm'?'确认仅将所列字段写入本地 ERP？不发布到平台。':'确认取消此待审版本？'))return;
@@ -94,6 +102,7 @@ function Editor({row,reload}:{row:Row;reload:()=>Promise<void>}){
     <p>演示数据 · {rowLabel(row)}</p>
     <textarea className={erpInputClass+' w-full min-h-16'} aria-label="调查重点" disabled={busy} value={question} onChange={e=>{setQuestion(e.target.value);setResult(undefined)}}/>
     <Button disabled={busy} onClick={()=>void act(analyse)}><Sparkles size={15}/>{busy?'处理中…':'诊断与改写'}</Button>
+    {stream.preview}
     {result&&report&&<>
       <p className="text-xs text-slate-500">{result.model_used} · {result.trace_id}</p>
       {result.findings.map((f,i)=><div key={i}><b className={f.severity==='high'?'text-amber-800':'text-slate-900'}>{f.severity==='high'?'优先核对 · ':''}{f.title}</b> {f.detail} <small>[{f.evidence_ids?.join(', ')}]</small></div>)}
@@ -107,7 +116,7 @@ function Editor({row,reload}:{row:Row;reload:()=>Promise<void>}){
         {values[k]!==report.changes[k]&&<button className="v-link" onClick={()=>setValues({...values,[k]:report.changes[k]})}><Undo2 size={14}/>恢复建议</button>}
         <div className="grid gap-2 py-2 sm:grid-cols-2">
           <div className="whitespace-pre-line bg-slate-50 p-2">原文 · {report.target.before[k]||'空'}</div>
-          <textarea aria-label={'建议'+names[k]} className="w-full rounded border p-2" rows={k==='bullet_points'?8:3} disabled={!canEdit||busy} value={values[k]} onChange={e=>setValues({...values,[k]:e.target.value})}/>
+          <textarea aria-label={'建议'+names[k]} className="w-full rounded border p-2" rows={k==='bullet_points'?8:3} disabled={!canEdit||busy} value={values[k]} onChange={e=>{setDirty(true);setValues({...values,[k]:e.target.value})}}/>
         </div>
         <details><summary>可用表达 · {k==='title'?'任选一条':k==='keywords'?'空格分词':'每行一句，可调整顺序'}</summary>{report.options[k].map(v=><p key={v}>{v}</p>)}</details>
       </div>)}

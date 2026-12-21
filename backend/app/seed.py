@@ -62,6 +62,13 @@ from app.models.entities import (
 
 US, UK = "store-amz-us", "store-amz-uk"
 SZ, FBA_US, FBA_UK = "wh-sz-cn", "wh-fba-us", "wh-fba-uk"
+DEMO_BARCODES = {
+    "sku-a100": "EAN-6900001001001",
+    "sku-a200": "EAN-6900001002002",
+    "sku-a300": "EAN-6900001003003",
+    "sku-a400": "EAN-6900001004004",
+    "sku-a500": "EAN-6900001005005",
+}
 
 
 def _seed_employees(db: Session):
@@ -72,19 +79,19 @@ def _seed_employees(db: Session):
         ("u-admin", "admin", "陈总控 · 系统管理员", "系统管理员", "admin", "dashboard", "*", "*",
          ",".join(MODULES), ",".join(ACTIONS), "维护岗位授权，复核 AI 操作审计。"),
         ("u-boss", "boss", "周明远 · 老板/审批人", "老板/审批人", "approver", "dashboard", "*", "*",
-         "dashboard,sales,ads,finance,ai_workbench", "final,download", "核查经营异常，终审业务申请，由财务登记付款。"),
+         "dashboard,catalog,procurement,sales,inventory,logistics,ads,finance,rma,ai_workbench", "final,download", "核查全业务经营与库存异常，终审业务申请，由财务登记付款。"),
         ("u-us-ops", "us_ops", "张薇 · 店铺运营(美区)", "店铺运营", "operator", "sales", US, local_us,
-         "dashboard,catalog,sales,ads,rma", "ops,listing,download", "核查异常订单，跟进美国站评论和 Listing。"),
+         "dashboard,catalog,sales,inventory,ads,rma", "ops,listing,download", "核查异常订单与美区库存，跟进美国站评论和 Listing。"),
         ("u-us-ads", "us_ads", "林晓 · 广告专员(美区)", "广告专员", "ads_specialist", "ads", US, local_us,
          "ads,catalog,inventory,dashboard", "ads,download", "结合库存检查 ACOS，提交否词和预算调整草稿。"),
         ("u-cs-amy", "cs_amy", "赵敏 · 销售与客服专员", "销售与客服", "sales_cs", "rma", both, all_warehouses,
          "rma,sales", "ops", "核对订单与退货证据，再交接仓库质检。"),
         ("u-buyer", "buyer_li", "李浩 · 采购与供应链", "采购与供应链", "buyer", "procurement", "*", all_warehouses,
-         "catalog,procurement,inventory,logistics", "purchase,download", "检查缺货预警，核价并提交采购单，跟进次品。"),
+         "catalog,procurement,inventory,logistics", "purchase,download", "检查缺货预警与头程在途，核价并提交采购单，跟进次品。"),
         ("u-warehouse", "wh_wang", "王强 · 仓库与质检主管", "仓库与质检", "warehouse", "inventory", "*", SZ,
          "inventory,logistics", "stock,download", "清点深圳仓实收，区分良品、次品和待检品。"),
         ("u-finance", "fin_wu", "吴静 · 财务专员", "财务专员", "finance", "finance", "*", "*",
-         "dashboard,finance,logistics,rma,ads", "refund,download", "分币种核对结算差异，核实退货后审批退款。"),
+         "dashboard,procurement,sales,finance,logistics,rma,ads", "refund,download", "分币种核对销售采购、结算差异，核实退货后审批退款。"),
         ("u-pm", "pm_chen", "林致远 · 产品经理(PM)", "产品经理(PM)", "pm", "catalog", "*", all_warehouses,
          "dashboard,catalog,sales,ads,inventory,rma,ai_workbench", "listing,coordinate,download",
          "负责单品全生命周期资料、Listing 与利润归因，发起并复核结案跨部门整改联动。"),
@@ -353,6 +360,11 @@ def upgrade_demo(db: Session):
             store_id=US,
             created_at=datetime(2026, 12, 11, 9, 18, tzinfo=timezone.utc),
         ))
+    for sku in db.scalars(select(SKU).where(SKU.id.in_(DEMO_BARCODES.keys()))):
+        attrs = json.loads(sku.attributes_json or "{}")
+        if not attrs.get("barcode"):
+            attrs["barcode"] = DEMO_BARCODES[sku.id]
+            sku.attributes_json = json.dumps(attrs, ensure_ascii=False)
     _seed_workspace(db)
     db.commit()
 
@@ -493,7 +505,11 @@ def seed_demo_data(db: Session | None = None) -> dict[str, int]:
                     safety_stock=safety,
                     moq=moq,
                     default_supplier_id=sup_id,
-                    attributes_json=json.dumps({"material": "演示材质", "weight_g": 420}, ensure_ascii=False),
+                    attributes_json=json.dumps({
+                        "material": "演示材质",
+                        "weight_g": 420,
+                        "barcode": DEMO_BARCODES[skucode.lower()],
+                    }, ensure_ascii=False),
                 )
             )
         session.flush()
@@ -812,8 +828,15 @@ def seed_demo_data(db: Session | None = None) -> dict[str, int]:
         _seed_extensions(session)
         session.flush()
         _seed_workspace(session)
+        # Keep the minimal baseline fixture for isolated tests. A demo reset
+        # restores the operational examples together with the original seed.
+        if (settings.database_target == "demo" and settings.app_env != "test" and settings.local_demo
+                and session.get_bind().url.database == MYSQL_DEMO):
+            from app.seed_operations import supplement
+            session.flush()
+            supplement(session)
         session.commit()
-        return {"skus": 5, "stores": 2, "warehouses": 3, "suppliers": 3, "orders": order_seq - 1, "ad_facts": ad_seq - 1}
+        return {"skus": 5, "stores": 2, "warehouses": 3, "suppliers": 3, "orders": session.query(SalesOrder).count(), "ad_facts": ad_seq - 1}
     finally:
         if own_session:
             session.close()

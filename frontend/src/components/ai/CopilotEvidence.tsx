@@ -162,7 +162,7 @@ export function JointReply({ result, view, edit, requery }: {
         {date && <span>{date}</span>}
         {partial && <span className="cp-caution">部分回答</span>}
       </div>
-      {(Object.keys(groups) as (keyof typeof groups)[]).map(kind => {
+      {(["recommendation", "fact", "reference"] as const).map(kind => {
         const rows = claims.filter(claim => claim.kind === kind);
         if (!rows.length) return null;
         return <section className="cp-claims" key={kind} data-kind={kind}>

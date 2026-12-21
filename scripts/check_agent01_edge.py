@@ -5,6 +5,7 @@ import sqlite3
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
+from agent_response import agent_result
 
 OUT = Path("../agent01-qa")
 URL = "http://127.0.0.1:5201"
@@ -38,7 +39,7 @@ def check(browser, width):
     def run(button, tag):
         with p.expect_response("**/api/ai/scenarios/product_enrichment", timeout=48000) as reply:
             button.click()
-        data = reply.value.json()
+        data = agent_result(reply.value)
         assert reply.value.ok, data
         expect(p.locator("body")).to_contain_text(data["trace_id"])
         traces.append(data["trace_id"])
@@ -69,14 +70,20 @@ def check(browser, width):
         dialog.locator('[data-field="box_cm"]').scroll_into_view_if_needed()
         shot("evidence")
         # Change SKU while a real request is outstanding. The late result must stay unmounted.
-        with p.expect_response("**/api/ai/scenarios/product_enrichment", timeout=48000) as late:
-            with p.expect_request("**/api/ai/scenarios/product_enrichment"):
-                dialog.get_by_text("调查与比对", exact=True).click()
-            p.get_by_label("核对商品").select_option(code)
-        late_id = late.value.json()["trace_id"]
-        traces.append(late_id)
-        print(width, "late", late.value.json()["model_used"], late_id, flush=True)
-        expect(dialog).not_to_contain_text(late_id)
+        with p.expect_request("**/api/ai/scenarios/product_enrichment") as late:
+            dialog.get_by_text("调查与比对", exact=True).click()
+        p.get_by_label("核对商品").select_option(code)
+        response = late.value.response()
+        if response:
+            response.finished()
+        if late.value.failure:
+            assert late.value.failure == "net::ERR_ABORTED", late.value.failure
+        else:
+            data = agent_result(response)
+            traces.append(data["trace_id"])
+            print(width, "late", data["model_used"], data["trace_id"], flush=True)
+            expect(dialog).not_to_contain_text(data["trace_id"])
+        expect(dialog.get_by_text("正在输出回答", exact=False)).to_have_count(0)
         expect(dialog.locator('[data-field="box_cm"]')).to_have_count(0)
         before = direct("/catalog/skus/" + code)
         weight = 310 if before["specs"].get("net_weight_g") != 310 else 320
@@ -121,6 +128,7 @@ def check(browser, width):
         assert r["sku_code"] == "SKU-A300" and set(k for k in r["fields"] if k.startswith("site_")) == {"site_UK"}
         p.locator("#agent-result").scroll_into_view_if_needed()
         shot("workbench")
+        p.keyboard.press("Escape")
         card.get_by_label("资料目标站点").select_option("store-amz-us")
         expect(p.locator("#agent-result")).to_have_count(0)
         card.locator("button.v-link").click()

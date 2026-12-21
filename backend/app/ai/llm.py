@@ -9,9 +9,11 @@ LangChain 统一模型工厂（默认对接阿里云百炼通义千问 Qwen Open
 import logging
 import time
 import httpx
-from app.ai.meter import active, Request
+from app.ai import streaming
+from app.ai.meter import active, phase, Request
 from typing import TypeVar
 
+from langchain_core.language_models.chat_models import generate_from_stream
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from pydantic import BaseModel
@@ -22,17 +24,41 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
 
+def _provider_error(exc):
+    code = getattr(exc, "status_code", None)
+    if code == 400 and (getattr(exc, "code", None) == "Arrearage" or "overdue-payment" in str(exc)):
+        return "account_overdue"
+    if "Timeout" in type(exc).__name__:
+        return "timeout"
+    if "Connection" in type(exc).__name__:
+        return "connection"
+    return "429" if code == 429 else "5xx" if code and code >= 500 else "invalid_response"
+
+
 class MeteredChat(ChatOpenAI):
     attempts: int = 1
 
+    def _answer_chunks(self, messages, stream, **kwargs):
+        for chunk in super()._stream(messages, stream_usage=True, **kwargs):
+            if isinstance(chunk.message.content, str):
+                stream.delta(chunk.message.content)
+            yield chunk
+
     def _generate(self, messages, **kwargs):
         req = active.get() or Request('unattributed')
+        stream = streaming.current.get() if kwargs.pop("public_answer", False) else None
         for retry in range(self.attempts):
             step = req.reserve()
             start = time.monotonic()
             state, usage = 'failed', None
             try:
-                result = super()._generate(messages, **kwargs)
+                stage = phase.get()
+                streaming.progress("正在分析业务数据" if stage == "业务处理" else stage)
+                if stream:
+                    stream.preview("")
+                    result = generate_from_stream(self._answer_chunks(messages, stream, **kwargs))
+                else:
+                    result = super()._generate(messages, **kwargs)
                 msg = result.generations[0].message
                 usage = msg.usage_metadata
                 tools = {t['function']['name'] for t in kwargs.get('tools', []) if 'function' in t}
@@ -47,10 +73,10 @@ class MeteredChat(ChatOpenAI):
                     return result
                 raise ValueError(state)
             except Exception as exc:
-                code = getattr(exc, 'status_code', None)
+                if stream:
+                    stream.preview("")
                 if state == 'failed':
-                    state = ('timeout' if 'Timeout' in type(exc).__name__ else 'connection' if 'Connection' in type(exc).__name__
-                             else '429' if code == 429 else '5xx' if code and code >= 500 else 'invalid_response')
+                    state = _provider_error(exc)
                 if retry+1 == self.attempts or state not in {'timeout','connection','429','5xx'}:
                     raise RuntimeError(state) from None
             finally:
@@ -60,12 +86,14 @@ class MeteredChat(ChatOpenAI):
 
 def get_qwen_chat_model(*, fast: bool = False, temperature: float = 0.2,
                         timeout: float | None = None, max_retries: int = 1) -> ChatOpenAI | None:
-    if settings.channel_status not in {'mock', 'bailian'}:
+    channel = settings.channel_status
+    if channel not in {'mock', 'bailian', 'bailian_demo'}:
         return None
     model_name = settings.llm_fast_model if fast else settings.llm_model
+    key = settings.demo_model_key.strip() if channel == 'bailian_demo' else settings.backend_model_key
     return MeteredChat(
         model=model_name,
-        api_key='local' if settings.model_channel == 'mock' else settings.backend_model_key,
+        api_key='local' if channel == 'mock' else key,
         http_client=httpx.Client(trust_env=False, follow_redirects=False),
         base_url=settings.llm_base_url,
         temperature=temperature,
@@ -94,6 +122,8 @@ def invoke_qwen_text(
     fast: bool = False,
     fallback_text: str,
     timeout: float | None = None,
+    json_object: bool = False,
+    public_answer: bool = False,
 ) -> tuple[str, str]:
     """
     通过 LangChain 调用 Qwen 生成中文业务分析文本。
@@ -104,6 +134,11 @@ def invoke_qwen_text(
     if llm is None:
         return fallback_text, f"deterministic-fallback (规则降级：{settings.channel_status})"
     try:
+        if json_object:
+            llm = llm.bind(response_format={"type": "json_object"})
+        elif public_answer and streaming.current.get() and settings.channel_status != "mock":
+            # Only final free text is eligible. Never forward plans, SQL or unvalidated JSON.
+            llm = llm.bind(public_answer=True)
         resp = llm.invoke([
             SystemMessage(content=system_prompt),
             HumanMessage(content=user_prompt),

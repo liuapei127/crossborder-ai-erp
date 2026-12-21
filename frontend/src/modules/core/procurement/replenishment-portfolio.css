@@ -1,0 +1,99 @@
+.rp-portfolio {
+  container: portfolio / inline-size;
+  color: #1d2b49;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.portfolio-header, .portfolio-tools, .portfolio-switch, .portfolio-filters,
+.portfolio-product, .portfolio-header h2, .portfolio-switch button { display:flex; align-items:center; gap:10px; }
+.portfolio-header, .portfolio-tools { justify-content:space-between; flex-wrap:wrap; margin-bottom:16px; }
+.portfolio-header h2 { font-size:16px; font-weight:650; flex-wrap:wrap; }
+.portfolio-header p, .portfolio-note, .portfolio-row p { font-size:12px; line-height:1.6; color:#596984; margin-top:4px; }
+.portfolio-stats {
+  display:grid;
+  grid-template-columns:repeat(4,minmax(0,1fr)) repeat(2,minmax(0,1.52fr));
+  gap:1px;
+  background:#e1e7f1;
+  border:1px solid #e1e7f1;
+  border-radius:12px;
+  overflow:hidden;
+  margin-bottom:20px;
+}
+.portfolio-stats > div { display:grid; gap:6px; padding:14px; background:#f8fafd; }
+.portfolio-stats[data-currencies="0"] { grid-template-columns:repeat(4,minmax(0,1fr)); }
+.portfolio-stats[data-currencies="1"] { grid-template-columns:repeat(4,minmax(0,1fr)) minmax(0,1.5fr); }
+.portfolio-stats span, .portfolio-stats small { font-size:12px; font-weight:500; color:#546583; }
+.portfolio-stats strong { font-size:clamp(18px,2cqi,24px); line-height:1.35; }
+.portfolio-stats .portfolio-fund { background:#eef0ff; color:#383da4; }
+.portfolio-stats .portfolio-fund strong { font-size:clamp(15px,1.67cqi,21px); align-self:center; }
+.portfolio-switch { padding:4px; background:#f0f3fa; gap:3px; border-radius:10px; }
+.portfolio-switch button {
+  color:#53617a;
+  font-size:13px;
+  font-weight:550;
+  cursor:pointer;
+  border-radius:7px;
+  padding:7px 12px;
+  gap:6px;
+}
+.portfolio-switch button[aria-pressed=true] { color:#413db8; background:white; box-shadow:0 1px 4px #15284817; }
+.portfolio-switch button:hover { color:#413db8; }
+.portfolio-filters { min-width:0; flex-wrap:wrap; }
+.portfolio-filters label { min-width:0; flex:1; position:relative; }
+.portfolio-filters svg { position:absolute; top:50%; left:10px; color:#64748b; transform:translateY(-50%); }
+.v214 .rp-portfolio .portfolio-filters input { padding-left:30px; width:100%; min-width:128px; }
+.portfolio-table { border:1px solid #e0e6f0; border-radius:12px; overflow:hidden; }
+.portfolio-row {
+  display:grid;
+  grid-template-columns:minmax(0,1.65fr) minmax(101px,.75fr) minmax(125px,1fr) minmax(95px,.82fr) minmax(110px,.88fr) 108px;
+  padding:13px 16px;
+  gap:14px;
+  align-items:center;
+}
+.portfolio-table ol { max-height:540px; overflow:auto; margin:0; padding:0; }
+.portfolio-table li { border-top:1px solid #e8ecf3; }
+.portfolio-table li:hover { background:#f9faff; }
+.portfolio-columns { padding-block:10px; color:#576882; background:#f6f8fc; font-size:12px; }
+.portfolio-product, .portfolio-product>div { min-width:0; }
+.portfolio-link { display:block; width:100%; text-align:left; cursor:pointer; }
+.portfolio-link:hover strong { color:#413db8; text-decoration:underline; }
+.portfolio-link span { display:block; font-size:12px; color:#596984; line-height:1.6; margin-top:4px; }
+.portfolio-product>span { min-width:17px; color:#60708b; }
+.portfolio-product img { flex:none; }
+.portfolio-product p, .portfolio-link span { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+.portfolio-level small { display:block; margin-top:3px; color:#994a08; }
+.portfolio-qty strong { font-size:15px; font-weight:650; }
+.portfolio-amount { font-weight:600; }
+.portfolio-days>div, .portfolio-spend { height:6px; margin-top:7px; background:#e7ecf5; border-radius:4px; overflow:hidden; }
+.portfolio-days i, .portfolio-spend span { height:100%; display:block; border-radius:inherit; background:#5356c7; }
+.portfolio-note { margin-top:12px; }
+.rp-portfolio button:focus-visible { outline:2px solid #5459d7; outline-offset:1px; }
+@container portfolio (max-width: 920px) {
+  .portfolio-stats[data-currencies] { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .portfolio-row { grid-template-columns:minmax(0,1.5fr) 95px minmax(105px,1fr) 86px 100px 102px; gap:9px; padding-inline:10px; }
+  .portfolio-product img { display:none !important; }
+}
+@container portfolio (max-width: 750px) {
+  .portfolio-table ol { max-height:none; }
+  .portfolio-columns { display:none; }
+  .portfolio-row { grid-template-columns:minmax(0,1fr) auto; gap:10px; padding:16px; }
+  .portfolio-product img { display:inline-block !important; }
+  .portfolio-qty { grid-column:1; grid-row:2; }
+  .portfolio-qty::before { content:"建议补货 "; color:#53617a; font-size:12px; }
+  .portfolio-days { grid-column:2; grid-row:2; font-size:12px; }
+  .portfolio-days::before { content:"可售 / 提前期"; display:block; color:#64748b; }
+  .portfolio-level { justify-self:end; }
+  .portfolio-filters { width:100%; }
+}
+@container portfolio (max-width: 510px) {
+  .portfolio-stats[data-currencies] { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .portfolio-stats > div { padding:10px; }
+  .portfolio-row { padding:12px 9px; gap:8px; }
+  .portfolio-product { gap:5px; }
+  .portfolio-product img { display:none !important; }
+  .portfolio-product p, .portfolio-link span { white-space:normal; }
+  .portfolio-switch button { padding:7px; font-size:12px; }
+  .portfolio-header { gap:6px; }
+  .portfolio-header h2 { font-size:15px; }
+}

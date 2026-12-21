@@ -24,6 +24,18 @@ def result(prefix):
         for i, text in enumerate(['先核对凭证。', '良品分类。', '破损品不得上架。', '退款前须审批。'], 1)])
 
 
+@pytest.mark.parametrize('question', [
+    '广告预算调整需要谁审批？', '海外仓库存不足如何补货？', '仅退款需要哪些凭证？',
+    '调预算由哪个部门负责审核？', '退货要准备什么材料？', '库存不足怎么申请补货？',
+])
+def test_implicit_procedure_uses_docs(ask, monkeypatch, question):
+    lookup = Mock(return_value=result('kb_a'))
+    monkeypatch.setattr(graph, 'search_library', lookup)
+    answer = ask(question)
+    assert lookup.call_count == 1 and question in lookup.call_args.args[0]
+    assert answer.evidence and all(e.source_type == 'rag_document' for e in answer.evidence)
+
+
 def test_local_turns_retrieve_again_and_recheck_version(ask, monkeypatch):
     lookup = Mock(side_effect=[result('kb_a')] * 3 + [result('kb_b')])
     monkeypatch.setattr(graph, 'search_library', lookup)

@@ -16,6 +16,9 @@ type Group = {
   links?: {module:"ads"|"rma"|"sales"; label:string; evidence_id:string}[];
 };
 export type ProfitAnalysis = {
+  synthesis?: string;
+  stop_reason?: string;
+  citations?: string[];
   groups: Group[]; run_mode: "rules"|"model"|"partial"; model_calls: number; rounds:number;
   details: {target_id:string; id:string; title:string; note:string; refs:string[]; gaps:string[]}[];
 };

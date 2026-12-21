@@ -12,7 +12,7 @@ from app.ai.schemas import AIScenarioResponse, EvidenceItem, FindingItem, GraphS
 from app.core.security import UserContext
 from app.domains.inventory import operations as ops
 from app.domains.procurement.markets import serves
-from app.models.entities import SKU, InventoryBalance, ReturnOrder, Store, Warehouse
+from app.models.entities import SKU, InventoryBalance, Listing, ReturnOrder, Store, Warehouse
 
 
 @tool_registry.register(
@@ -21,7 +21,7 @@ from app.models.entities import SKU, InventoryBalance, ReturnOrder, Store, Wareh
 )
 def get_sku_inventory(
     db: Session, user: UserContext, sku_code: str | None = None, warehouse_id: str | None = None,
-    *, store_id=None, sales_window_days=7, decision_date=None,
+    *, store_id=None, sales_window_days=7, decision_date=None, sku_codes: tuple[str, ...] | None = None,
 ) -> dict:
     if user.role != "admin" and not user.allowed_warehouse_ids:
         raise PermissionError("当前账号没有授权仓库")
@@ -29,13 +29,32 @@ def get_sku_inventory(
         user.require_store_access(store_id)
     if sales_window_days not in (7, 14, 30):
         raise ValueError("销量窗口仅支持 7、14、30 天")
+    filters = {}
+    if sku_codes is not None:
+        user.require_module_access("inventory")
+        if sku_code or not 1 <= len(sku_codes) <= 50:
+            raise ValueError("请使用一组明确的商品，最多 50 款。")
+        # Recheck every member before reading any quantities. A stale selection must
+        # never turn into a smaller list, an unfiltered query or a zero balance.
+        visible = select(SKU.sku_code).where(SKU.sku_code.in_(sku_codes))
+        if store_id or (user.role != "admin" and "*" not in user.allowed_store_ids):
+            stores = [store_id] if store_id else user.allowed_store_ids
+            visible = visible.where(SKU.id.in_(select(Listing.sku_id).where(Listing.store_id.in_(stores))))
+        if set(db.scalars(visible)) != set(sku_codes):
+            raise PermissionError("上轮部分商品已不可见或不在所选店铺，请重新查询商品清单。")
+        filters["sku_codes"] = sku_codes
     as_of, rows = ops.balances(db, user, sku_code, warehouse_id, today=decision_date,
-                               store_id=store_id, window=sales_window_days)
-    returns = ops.pending_returns(db, user, sku_code, warehouse_id)
+                               store_id=store_id, window=sales_window_days, **filters)
+    returns = ops.pending_returns(db, user, sku_code, warehouse_id, **filters)
     if sku_code and not warehouse_id and not rows and not returns:
         exists = db.scalar(select(InventoryBalance.id).join(SKU).where(SKU.sku_code == sku_code).limit(1))
         if exists:
             raise PermissionError("该 SKU 的库存不在授权仓库范围")
+    if sku_codes is not None and not warehouse_id:
+        missing = set(sku_codes) - {r["sku_code"] for r in rows}
+        if missing and db.scalar(select(InventoryBalance.id).join(SKU)
+                                 .where(SKU.sku_code.in_(missing)).limit(1)):
+            raise PermissionError("上轮部分商品的库存不在授权仓库范围。")
     if store_id:
         store = db.get(Store, store_id)
         if not store:

@@ -169,7 +169,7 @@ def test_disabled_supplier_not_selectable_or_usable_for_new_business():
     req(PAY, dict(purpose="advance", supplier_id="sup-sz-home", amount=1, note="样品"), "fin_wu", 400)
 
 
-def test_finance_receives_real_historical_order_values():
+def test_finance_receives_real_historical_order_values(finance_without_sales):
     assert "sales" not in req("/api/system/me", user="fin_wu")["allowed_modules"]
     rows = req(F + "returns", user="fin_wu")
     orders = {o["id"]: o for o in rows["orders"]}

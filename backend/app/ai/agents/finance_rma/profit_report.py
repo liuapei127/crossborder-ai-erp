@@ -3,11 +3,18 @@ from decimal import Decimal
 import re
 
 from app.ai.schemas import AIScenarioResponse
+from app.ai.agents.finance_rma.profit_advice import ledger_plan, synthesis
 from app.domains.finance_rma.profit import LABELS, describe, profit_of
 from app.domains.finance_rma.profit_evidence import FACTORS, MODULES, AD, REFUND, ORDER
 from app.core.config import settings
 
 ACTIONS = {
+    "verify_volume_growth": ("确认新增销量能否持续", "对照下一等长周期的订单件数、成交均价和可售库存，确认增长不依赖短期折扣。", "sales"),
+    "monitor_unit_margin": ("复查单件收益", "按订单逐期比较成交均价、单位成本和平台费率，定位单件收益的变化。", "sales"),
+    "test_conversion": ("小范围验证转化机会", "选一组同类商品作对照，每次只调整一项展示内容，同时跟踪销量、退款和单件贡献。", "sales"),
+    "review_refund_lag": ("排查退款入账滞后", "将已确认的退款关联回原订单，检查跨期入账，避免把时间差当成长期收益。", "rma"),
+    "track_refund_recurrence": ("跟踪同类退款是否复发", "按订单批次对照退款原因与件数，等退货窗口结束再复查。", "rma"),
+    "verify_ad_savings": ("核实广告节省是否伴随销量流失", "比较相同归因窗口的花费和归因销售额，再决定是否延续当前投放。", "ads"),
     "review_campaign_conversion": ("核查广告活动转化与搜索词", "匹配活动的 ACOS 上升", "ads"),
     "reconcile_ad_spend": ("核对广告报表与入账凭证", "来源存在差异，先确认范围和期间", "ads"),
     "verify_listing_dimensions": ("核对实物尺寸与商品详情页", "尺寸不符退款增加，页面是否标错仍需核实", "rma"),
@@ -81,7 +88,7 @@ def render(report, scope, question, state, user):
     for key, fact in state["results"].items():
         index, tool = key if isinstance(key, tuple) else (0, key)
         target = groups[index]
-        prefix = target["sku_code"] + " · " if len(groups)>1 else ""
+        prefix = f"{target['store_name']} · {target['sku_code']} · {target['currency']} · " if len(groups)>1 else ""
         eid = fact["id"]
         details.append(dict(tool=tool, target_id=target["target_id"], title=TITLES[tool], **fact))
         if fact["gaps"]:
@@ -93,30 +100,60 @@ def render(report, scope, question, state, user):
                              metric=prefix + TITLES[tool], value=fact["note"], time_range=target["recent_range"],
                              calculation_note="关联凭证 " + "、".join(fact["refs"][:5])))
         lines.append(f"**{prefix}{TITLES[tool]} [{eid}]**　{fact['note']}")
-        if len(groups) == 1:
-            for code in fact["actions"]:
-                candidates[code] = eid
+        choices = fact.get("chosen_actions", fact["actions"])
+        if len(groups) == 1 and reason == "complete":
+            choices = [code for code in state["actions"] if eid in refs and code in fact["actions"]]
+        for code in choices:
+            if code in ACTIONS and code in fact["actions"]:
+                candidates.setdefault(index, {})[code] = fact
     for b in report["batches"]:
         score = min(score, 0.75)
         warning = f"{b['batch']} 结算单迟到 {b['delay_hours']}h，店铺快照暂估，覆盖期 {b['period']} 待核"
         gaps.append(warning)
         evidence.append(dict(evidence_id=f"b{len(evidence)+1}", source_type="erp_table", source_id=b["batch"],
                              metric="delay_hours", value=b["delay_hours"], unit="h", calculation_note=warning))
-    selected = state["actions"] if reason == "complete" else list(candidates)
-    for code in selected:
-        if code not in candidates or code not in ACTIONS or (refs and candidates[code] not in refs):
+    selected = []
+    for i, group in enumerate(groups):
+        if not group["comparable"] or reason == "changed":
             continue
-        action, why, module = ACTIONS[code]
-        recs.append(dict(action=action, priority="P0" if not recs else "P1", rationale=why,
-                         evidence_ids=[candidates[code]]))
-        groups[0].setdefault("links", []).append(dict(module=module, label=action, evidence_id=candidates[code]))
+        plan = ledger_plan(group)
+        label = f"{group['store_name']} · {group['sku_code']} · {group['currency']} · {group['trend']}"
+        sources = candidates.get(i, {})
+        codes = state["actions"] if len(groups) == 1 and reason == "complete" else list(sources)
+        followups = []
+        for code in codes:
+            if code not in sources:
+                continue
+            fact = sources[code]
+            eid = fact["id"]
+            action, why, module = ACTIONS[code]
+            selected.append(code)
+            group.setdefault("links", []).append(dict(module=module, label=action, evidence_id=eid))
+            if Decimal(group["delta"]) >= 0:
+                if eid not in plan["evidence_ids"]:
+                    plan["evidence_ids"].append(eid)
+                    if fact.get("splits"):
+                        before, after = fact["groups"]["previous"], fact["groups"]["current"]
+                        plan["rationale"] += f" 订单销量 {before['qty']} → {after['qty']} 件。"
+                plan["rationale"] += " " + why
+            else:
+                followups.append(dict(action=f"{label} · {action}", priority="P0" if not followups else "P1",
+                                      rationale=why, evidence_ids=[eid]))
+        plan["action"] = f"{label} · {plan['action']}"
+        if any(b["store_id"] == group["store_id"] and b["currency"] == group["currency"] for b in report["batches"]):
+            plan["rationale"] += " 结算仍待核对，以上为暂估，待对账后复查。"
+        recs.extend(followups)
+        recs.append(plan)
+    overview = synthesis(groups)
+    if overview:
+        lines.append("**综合建议**　" + overview)
     if recs:
-        lines.append("**建议顺序**　" + " → ".join(r["action"] for r in recs))
+        lines.append("**改善建议**\n" + "\n".join(f"- {r['action']}。{r['rationale']}" for r in recs))
     if reason in ("budget", "model_error", "timeout", "tool_error", "changed"):
         gaps.append("数据有变化，已重算账面金额，请重新取证" if reason == "changed"
                     else "自主分析未完成，已降级，仅展示核验通过的内容")
-    if reason == "scan" and details:
-        lines.append("按同币种同期间降幅，最多核查三组首要变动。单行分析可进一步取证。")
+    if len(groups) > 1 and reason != "quick" and len(details) < sum(g["comparable"] for g in groups):
+        gaps.append(f"本轮核查了 {len(details)} 组明细，最多三组。其他可比组仅依据账面五项变化，选定商品和店铺可进一步核查。")
     if reason == "rules":
         gaps.append("当前使用规则分析，未调用模型")
     gaps = list(dict.fromkeys(gaps))
@@ -135,4 +172,4 @@ def render(report, scope, question, state, user):
                      "评分反映数据质量，不代表统计概率", *gaps],
         profit_analysis=dict(scope=scope, groups=groups, details=details, quality=gaps,
                              run_mode=mode, stop_reason=reason, model_calls=state["calls"], rounds=state["rounds"],
-                             citations=refs, actions=selected, policy="profit-v2"))
+                             citations=refs, actions=selected, synthesis=overview, policy="profit-v3"))

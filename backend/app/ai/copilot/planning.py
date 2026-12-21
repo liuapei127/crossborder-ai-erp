@@ -6,19 +6,28 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
+# Imminent depletion is a risk query. "卖完前能否到仓" remains an ETA question.
+SELLING_OUT = re.compile(
+    r"(?:(?:(?<!尽)快要?|即将|马上要?|就要)(?:卖完|卖光|售罄|没货|没库存)(?!前)|"
+    r"库存快要?没(?:有)?了)"
+)
 STOCK = re.compile(
-    r"库存|在途|在路上|到货|到仓|断货|缺货|可售|库龄|滞销|补货|覆盖天数|"
-    r"(?:卖|撑|维持|够用|覆盖)(?:几天|多久|多少天)|能否赶上|来得及|够卖|卖完前|还有多少货|还剩多少货"
+    r"库存|在途|在路上|到货|到仓|断货|缺货|可售|库龄|滞销|积压|补货|覆盖天数|现货覆盖|有现货|已售罄|"
+    r"(?:卖|撑|维持|够用|覆盖)(?:几天|多久|多少天)|能否赶上|来得及|够卖|卖完前|还有多少货|还剩多少货|"
+    + SELLING_OUT.pattern
 )
 GUIDANCE = re.compile(
     r"手册|知识库|指南|SOP|流程|口径|公式|怎么算|如何计算|怎么计算|规范|规定|制度|政策|"
     r"该查什么|该核对|下一步|怎么办|怎么处理|如何处理|操作步骤|安全库存天数|应该怎么做|该怎么做", re.I
 )
 TIMING = re.compile(r"赶[上在得]|来得及|售罄前|卖完前|断货前|延误|物流风险|缺货空窗|能否.*到")
+LOW_COVER = re.compile(r"(?:库存|覆盖|可售)(?:覆盖)?(?:天数)?\s*(?:不足|低于|不到|少于|小于|<)\s*[7七]\s*天")
+STOCK_RISK = re.compile(rf"断货|卖没|滞销|卖不动|堆仓|{LOW_COVER.pattern}|{SELLING_OUT.pattern}")
+STOCK_AGE = re.compile(r"(?:库存[和与、及](?:平均)?库龄|平均库龄)")
 OTHER_DOMAIN = re.compile(r"广告|利润|毛利|退款|退货|售后|ACOS|ROAS", re.I)
 _CODE = re.compile(r"(?<![A-Z0-9_-])(?:SKU-[A-Z0-9]+(?:-[A-Z0-9]+)*|A\d{3})(?![A-Z0-9_-])")
 _WAREHOUSES = {
-    "wh-sz-cn": r"深圳仓|深圳国内|国内(?:中转)?仓|SZ-CN",
+    "wh-sz-cn": r"深圳(?:中转)?仓|深圳国内|国内(?:中转)?仓|SZ-CN",
     "wh-fba-us": r"美西仓|美国仓|美(?:国)?站\s*FBA|FBA[- ]?(?:US|美国|美西)|ONT8",
     "wh-fba-uk": r"英国仓|英(?:国)?站\s*FBA|FBA[- ]?(?:UK|英国)|BHX4",
 }

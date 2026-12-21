@@ -3,6 +3,7 @@ import argparse
 from uuid import uuid4
 
 from playwright.sync_api import expect, sync_playwright
+from agent_response import agent_result
 
 import check_agent09_lots as fixture
 from check_agent09 import snapshot
@@ -101,7 +102,7 @@ def check(browser, width, output):
     page.set_viewport_size({"width":1366, "height":940})
     main.get_by_role("button",name="Agent 09 售后洞察").click()
     page.set_viewport_size({"width":width,"height":940})
-    panel = main.locator(".ri09")
+    panel = page.get_by_role("dialog").locator(".ri09")
     panel.get_by_label("内部 SKU").fill("SKU-A100")
     panel.get_by_label("反馈来源").select_option("return")
     panel.get_by_label("每期天数").fill("1")
@@ -110,9 +111,10 @@ def check(browser, width, output):
     before = snapshot(fixture.DB)
     with page.expect_response(WEB+SCENE, timeout=90000) as response:
         panel.get_by_role("button",name="分析客诉").click()
-    report = response.value.json()
+    report = agent_result(response.value)
     assert serial not in str(report) and key+"1" not in str(report)
     assert width<600 or "qwen:" in report["model_used"]
+    panel.get_by_text("证据追溯", exact=True).click()
     cards = panel.locator("article").filter(has_text=batch)
     expect(cards).to_have_count(2)
     recent = cards.filter(has_text=next_ret["return_no"])

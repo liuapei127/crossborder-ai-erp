@@ -6,8 +6,8 @@ import re
 
 from playwright.sync_api import expect, sync_playwright
 
-ROLES = {"u-admin": 11, "u-boss": 5, "u-us-ops": 5, "u-us-ads": 4,
-         "u-cs-amy": 2, "u-buyer": 3, "u-warehouse": 2, "u-finance": 5, "u-pm": 7}
+ROLES = {"u-admin": 11, "u-boss": 10, "u-us-ops": 6, "u-us-ads": 4,
+         "u-cs-amy": 2, "u-buyer": 4, "u-warehouse": 2, "u-finance": 7, "u-pm": 7}
 PAGES = [
     ("商品中心", 7, ".sku-table tbody tr"),
     ("采购供应链", 4, ".replenishment-queue button"),

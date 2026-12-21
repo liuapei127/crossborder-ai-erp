@@ -31,6 +31,33 @@ def get_sku_sales_metrics(db: Session, user: UserContext, sku_code: str | None =
 
 
 @tool_registry.register(
+    name="get_store_order_totals", owner="sales_ads", domain="sales_ads", mode="calc",
+    description="按下单日、授权店铺和原币汇总有效订单数、订购件数和订单销售额",
+)
+def get_store_order_totals(db: Session, user: UserContext, *, start, end, store_id=None) -> list[dict]:
+    from sqlalchemy import func, select
+    from app.models.entities import SalesOrder as Order, SalesOrderItem as Line
+
+    user.require_module_access("sales")
+    if not user.can_view_money:
+        raise PermissionError("当前岗位无金额查看权")
+    if not 0 <= (end - start).days < 30:
+        raise ValueError("请指定 1 至 30 天的统计周期。")
+    stmt = (select(Order.store_id, Order.currency, func.count(Order.id.distinct()).label("orders"),
+                   func.sum(Line.ordered_qty).label("units"),
+                   func.sum(Line.ordered_qty * Line.unit_price).label("sales"))
+            .join(Line, Line.order_id == Order.id)
+            .where(Order.order_date.between(start, end), Order.status.in_(svc.SOLD))
+            .group_by(Order.store_id, Order.currency))
+    if store_id:
+        user.require_store_access(store_id)
+        stmt = stmt.where(Order.store_id == store_id)
+    elif user.role != "admin" and "*" not in user.allowed_store_ids:
+        stmt = stmt.where(Order.store_id.in_(user.allowed_store_ids))
+    return [dict(row) for row in db.execute(stmt).mappings()]
+
+
+@tool_registry.register(
     name="get_ad_metrics",
     owner="sales_ads",
     domain="sales_ads",

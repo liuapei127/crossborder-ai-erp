@@ -1,3 +1,4 @@
+import { useAgentStream } from "@/components/ai/AgentStream";
 import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { useWorkspace } from "@/components/ui/WorkspaceContext";
 import { DataState, Head, ChartCard, Metrics, Plot, Ring, Switch, Delta } from "@/components/ui/Workspace";
@@ -14,7 +15,6 @@ import {
 import {
   apiFetch,
   fmtMoney,
-  runAIScenario,
   type AIScenarioResponse,
   type DeepLinkTarget,
   type UserProfile,
@@ -33,6 +33,9 @@ import {
   erpSelectClass,
 } from "@/components/ui/primitives";
 import { AIPanel } from "@/components/ai/AIPanel";
+import { AgentDialog, DiagnosisStart } from "@/components/ai/AgentDialog";
+
+import { useLinkedRecord } from "@/lib/useLinkedRecord";
 
 type FinTab = "profit" | "orders" | "settlements" | "payments" | "ledger" | "invoices" | "fx";
 const emptyRequest = { purpose: "purchase", po_id: "", supplier_id: "", amount: "", note: "" };
@@ -71,7 +74,9 @@ export function FinanceWorkspace({
   const loadingRequest=useRef(0);
   const [optionsOpen, showOptions]=useState(false);
   const [aiResult, setAiResult] = useState<AIScenarioResponse | null>(null);
+  const stream = useAgentStream();
   const [loadingAi, setLoadingAi] = useState(false);
+  const [profitTarget, setProfitTarget] = useState<{sku_code?: string; store_id?: string; as_of?: string} | null>(null);
   const [ready, setReady] = useState(false);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
@@ -103,6 +108,7 @@ export function FinanceWorkspace({
 
   const loadAll = useCallback(async () => {
     const seq=++loadingRequest.current;
+    setProfitTarget(null);
     request.current++;
     setLoadingAi(false);
     setAiResult(null);
@@ -164,29 +170,42 @@ export function FinanceWorkspace({
 
   useEffect(() => {
     if (!deepLink || deepLink.module !== "finance") return;
-    if (deepLink.refId?.startsWith("SKU-")) {
-      setTab("profit"); selectSku(deepLink.refId);
-      const target=profit?.items.find((r:any)=>r.sku_code===deepLink.refId);
-      if(target) choose(target.currency);
+    if (deepLink.tab === "orders") {
+      setTab("orders");
+      setOrderQuery(deepLink.refId || "");
+      setOrderCurrency(deepLink.scope?.currency || "");
+    } else if (deepLink.tab === "invoices") {
+      setTab("invoices");
+      setInvoicePane(1);
+    } else if (deepLink.tab === "fx" || deepLink.tab === "ledger") {
+      setTab(deepLink.tab);
+      if (deepLink.tab === "ledger") setMode("资金收支");
+    } else if (deepLink.tab === "profit" || deepLink.refId?.startsWith("SKU-")) {
+      setTab("profit"); selectSku(deepLink.refId || "");
+      const store = deepLink.scope?.store_id || "";
+      setFilters(old => old.store === store ? old : {...old, store});
+      const target=profit?.items.find((r:any)=>r.sku_code===deepLink.refId && (!store || store===r.store_id));
+      if(deepLink.scope?.currency || target) choose(deepLink.scope?.currency || target.currency);
     } else if (deepLink.refId?.startsWith("SET-") || deepLink.refId?.startsWith("AD-SET-")) {
       setTab("settlements");
-    } else if (deepLink.refId?.startsWith("REQ-") || deepLink.refId?.startsWith("AP-")) {
+    } else if (deepLink.tab === "payments" || deepLink.refId?.startsWith("REQ-") || deepLink.refId?.startsWith("AP-")) {
+      setPayPane(2);
       setTab("payments");
     }
   }, [deepLink,profit]);
+  useLinkedRecord(deepLink, ready && !loading);
 
   function invalidate() {
+    setProfitTarget(null);
     request.current++; setAiResult(null); setLoadingAi(false); setErr(null);
   }
   async function runProfitAgent(row?:any) {
     const seq=++request.current;
-    if(row) selectSku(row.sku_code);
     setLoadingAi(true); setAiResult(null); setErr(null);
-    requestAnimationFrame(()=>document.getElementById("profit-result")?.scrollIntoView({block:"start"}));
     try {
       const payload=profitPayload({...filters,currency:site,store:row?.store_id||filters.store,
         date:row?.as_of||filters.date||(rows.length===1?rows[0].as_of:"")});
-      const result=await runAIScenario("profit_attribution", {...payload,...(row&&{sku_code:row.sku_code})});
+      const result=await stream.run("profit_attribution", {...payload,...(row&&{sku_code:row.sku_code})});
       if(!result.profit_analysis) throw new Error("当前服务尚未加载 Agent 08 自主分析，未展示旧版归因。");
       if(seq===request.current) setAiResult(result);
     } catch (e) {
@@ -396,11 +415,21 @@ export function FinanceWorkspace({
           </Button>
       </>}>
         {profile?.allowed_modules.includes("catalog")&&<button onClick={()=>go("catalog","pricing")}>商品中心 · 定价与贡献利润测算</button>}
-        <button className="bi-primary" onClick={()=>void runProfitAgent()} disabled={loadingAi||loading||!rows.length}>✦ Agent 08 分析当前范围</button>
+        <button className="bi-primary" onClick={()=>setProfitTarget({})} disabled={loadingAi||loading||!rows.length}>✦ Agent 08 分析当前范围</button>
       </Head>
-      {(aiResult || loadingAi) && (
-        <div id="profit-result"><AIPanel title="Agent 08 · SKU 贡献利润分析" result={aiResult} loading={loadingAi} error={null} /></div>
-      )}
+      {profitTarget && <AgentDialog title="Agent 08 · 贡献利润归因" scenario="profit_attribution" busy={loadingAi} onClose={invalidate}>
+        <div id="profit-result" className="v214 finance">
+          {err && <p role="alert">{err}</p>}
+          {!aiResult && !loadingAi ? <DiagnosisStart goal="对比两期贡献利润，核对收入、成本、广告费和退款变化"
+            scope={[profitTarget.store_id || filters.store || "授权店铺", site, profitTarget.sku_code || "全部商品", `${filters.days} 天`, profitTarget.as_of || filters.date].filter(Boolean).join(" · ")}
+            onStart={()=>void runProfitAgent(profitTarget.sku_code ? profitTarget : undefined)}/> : loadingAi && stream.preview ? stream.preview : <AIPanel
+            businessReport title="Agent 08 · SKU 贡献利润分析"
+            result={aiResult}
+            loading={loadingAi}
+            error={null}
+          />}
+        </div>
+      </AgentDialog>}
 
       {tab!=="profit"&&<div className="d-grid f-metrics">
         <button onClick={()=>setTab("profit")}>历史快照贡献利润（{filters.days}d）<strong>{Object.keys(profit?.totals_by_currency??{}).map(c=>fmtMoney(profit.totals_by_currency[c].contribution_profit,c)).join(" / ")||"—"}</strong><small>各币种独立快照，按交易原币核算</small></button>
@@ -410,7 +439,10 @@ export function FinanceWorkspace({
       </div>}
       <SubTabs
         active={tab}
-        onChange={setTab}
+        onChange={(next) => {
+          invalidate();
+          setTab(next);
+        }}
         ariaLabel="财务中心 7 页签"
         tabs={[
           { key: "profit", label: "利润与业绩看板" },
@@ -450,16 +482,16 @@ export function FinanceWorkspace({
             })}/>
             <div className="vzPair">
               <ChartCard title={(focus?.sku_code||"SKU")+" · 贡献利润桥"} sub={site+" · "+filters.days+" 天对比上期"}
-                actions={<button className="v-link" disabled={loadingAi||loading} onClick={()=>void runProfitAgent(focus)}>分析此 SKU</button>}>
+                actions={<button className="v-link" disabled={loadingAi||loading} onClick={()=>setProfitTarget(focus)}>分析此 SKU</button>}>
                 {focus&&<ProfitBridge group={{...focus,previous:focus.prev_contribution_profit,current:focus.contribution_profit}}/>}
               </ChartCard>
               <ChartCard title="资金流水" sub={site+" · 全部授权店铺 · 已入账 · 出账以负数展示"}
                 actions={<Switch options={["资金收支","费用结构"]} value={mode} onChange={setMode}/>}>
-                {mode==="资金收支"?<Plot kind="cash" labels={["回款入账","付款出账","净流量"]} palette={[1,3,0]}
-                  rows={cash?["回款入账","付款出账","净流量"].map((name,i)=>{
+                {mode==="资金收支"?(cash?<Plot kind="cash" labels={["回款入账","付款出账","净流量"]} palette={[1,3,0]}
+                  rows={["回款入账","付款出账","净流量"].map((name,i)=>{
                     const n=[inflow,-outflow,net][i];
                     return {name,v:[n],color:[1,3,0][i],hint:name+" · "+fmtMoney(n,site)};
-                  }):[]}/>:<Ring center={site} caption="费用结构" items={["采购成本","平台费用","广告支出","退款"].map((label,i)=>({label,value:totals[["cogs","platform_fee","ad_spend","refund"][i]]}))}/>}
+                  })}/>:<div className="vzEmpty">本轮暂无已入账资金收支，确认平台回款或登记付款后自动更新</div>):<Ring center={site} caption="费用结构" items={["采购成本","平台费用","广告支出","退款"].map((label,i)=>({label,value:totals[["cogs","platform_fee","ad_spend","refund"][i]]}))}/>}
               </ChartCard>
             </div>
             <details className="vzDetail"><summary>核对{site} 收支与费用构成 · {focus?.sku_code} 利润桥</summary>
@@ -495,7 +527,7 @@ export function FinanceWorkspace({
                       <td className="px-4 py-3">
                         <CopyCode text={x.sku_code} />
                         <div className="mt-0.5 text-[11px] text-[#64748B]">{x.store_name} · {x.sku_title}</div>
-                        <button className="v-link" disabled={loadingAi||loading} onClick={()=>void runProfitAgent(x)}>分析本行</button>
+                        <button className="v-link" disabled={loadingAi||loading} onClick={()=>setProfitTarget(x)}>分析本行</button>
                       </td>
                       <td className="px-4 py-3 font-mono">{x.currency}</td>
                       <td className="px-4 py-3 text-right tabular-nums">{x.revenue.toFixed(2)}</td>
@@ -598,7 +630,7 @@ export function FinanceWorkspace({
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {settlements.map((s) => (
-                  <tr key={s.id} className="hover:bg-slate-50/70">
+                  <tr key={s.id} data-erp-ref={s.batch_no} className="hover:bg-slate-50/70">
                     <td className="px-4 py-3">
                       <CopyCode text={s.batch_no} />
                       <div className="mt-0.5 text-[11px] text-[#64748B]">{s.batch_type === "ad_billing" ? "广告扣费" : "平台回款"}</div>
@@ -667,7 +699,7 @@ export function FinanceWorkspace({
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {payments.filter(p=>payPane!==1||!["paid","rejected"].includes(p.status)).map((p) => (
-                  <tr key={p.id} className="hover:bg-slate-50/70">
+                  <tr key={p.id} data-erp-ref={p.req_no} className="hover:bg-slate-50/70">
                     <td className="px-4 py-3">
                       <CopyCode text={p.req_no} />
                       {p.po_no && <div className="mt-0.5 font-mono text-[11px] text-[#64748B]">{p.po_no}</div>}
@@ -752,7 +784,7 @@ export function FinanceWorkspace({
               <ResponsiveTable>
                 <thead><tr><th>入账日</th><th>流水号</th><th>类别</th><th>关联单据</th>
                   <th>对方</th><th>银行回执</th><th>收支金额</th></tr></thead>
-                <tbody>{cashLedger.items.map((tx: any) => <tr key={tx.id}>
+                <tbody>{cashLedger.items.map((tx: any) => <tr key={tx.id} data-erp-ref={tx.entry_no}>
                   <td>{tx.entry_date}</td><td><CopyCode text={tx.entry_no} /></td>
                   <td>{cashLabels[tx.category] ?? tx.category}</td><td>{tx.ref_id}</td>
                   <td>{tx.counterparty || "—"}</td><td>{tx.payment_ref || "—"}</td>
@@ -806,7 +838,7 @@ export function FinanceWorkspace({
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {invoices.items.map((inv) => (
-                  <tr key={inv.id}>
+                  <tr key={inv.id} data-erp-ref={inv.invoice_no}>
                     <td className="px-4 py-2.5">
                       <CopyCode text={inv.invoice_no} />
                     </td>
@@ -870,7 +902,7 @@ export function FinanceWorkspace({
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {fxRates.map((fx) => (
-                  <tr key={fx.id}>
+                  <tr key={fx.id} data-erp-ref={fx.version_no}>
                     <td className="px-4 py-2.5 font-mono font-semibold">{fx.version_no}</td>
                     <td className="px-4 py-2.5 font-mono">
                       {fx.base_currency} → {fx.quote_currency}

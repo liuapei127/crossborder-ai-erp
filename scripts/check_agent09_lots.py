@@ -5,6 +5,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from playwright.sync_api import expect, sync_playwright
+from agent_response import agent_result
 
 ROOT = Path(__file__).resolve().parents[1]
 DB = ROOT / "backend/data/agent09-outbound.db"
@@ -170,7 +171,7 @@ def check(browser, width, units=False):
         before = snapshot(DB)
     main.get_by_role("button", name="Agent 09 售后洞察").click()
     page.set_viewport_size({"width":width, "height":940})
-    panel = main.locator(".ri09")
+    panel = page.get_by_role("dialog").locator(".ri09")
     panel.get_by_label("内部 SKU").fill("SKU-A100")
     panel.get_by_label("反馈来源").select_option("return")
     panel.get_by_label("每期天数").fill("1")
@@ -178,7 +179,7 @@ def check(browser, width, units=False):
         panel.get_by_label("分析方式").select_option("rules")
     with page.expect_response(WEB+SCENE,timeout=90000) as response:
         panel.get_by_role("button", name="分析客诉").click()
-    data = response.value.json()
+    data = agent_result(response.value)
     print(width, data["trace_id"], data["model_used"], sent["shipment_no"],sent["inventory_txn_no"],flush=True)
     if width>=600:
         assert "qwen:" in data["model_used"], data["limitations"]
@@ -186,6 +187,7 @@ def check(browser, width, units=False):
         assert serial not in str(data) and tracking not in str(data)
         assert all(txn in str(data) for txn in qc_txns)
         assert before==snapshot(DB)
+    panel.get_by_text("证据追溯", exact=True).click()
     for n, receipt in enumerate(receipts,1):
         card = panel.locator("article").filter(has_text=receipt["batch_no"])
         expect(card).to_contain_text(f"发货批次 {receipt['batch_no']} · {n} 件")

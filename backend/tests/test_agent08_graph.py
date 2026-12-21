@@ -108,16 +108,84 @@ def test_concurrent_change(ctx,monkeypatch):
     assert out.profit_analysis["stop_reason"]=="changed" and "356.37" in out.summary and not out.recommendations
 
 
-def test_ranked_groups_do_not_share_evidence(ctx):
+def test_ranked_groups_do_not_share_evidence(ctx, monkeypatch):
+    monkeypatch.setattr(settings, "agent08_mode", "rules")
     out = graph.analyze_profit(*ctx, {"currency":"USD","store_id":"store-amz-us"})
     info = out.profit_analysis
-    assert info["model_calls"]==0 and len(info["details"])==2
+    assert info["model_calls"]==0 and len(info["details"])==3
     by_id = {g["target_id"]:g for g in info["groups"]}
     assert [(by_id[d["target_id"]]["sku_code"],d["tool"]) for d in info["details"]] == [
-        ("SKU-A100",graph.AD),("SKU-A200",graph.REFUND)]
+        ("SKU-A100",graph.AD),("SKU-A200",graph.REFUND),("SKU-A300",graph.ORDER)]
     assert len({e.evidence_id for e in out.evidence})==len(out.evidence)
     mixed=graph.analyze_profit(*ctx,{})
-    assert not mixed.profit_analysis["details"] and {g["currency"] for g in mixed.profit_analysis["groups"]}=={"GBP","USD"}
+    assert {g["currency"] for g in mixed.profit_analysis["groups"]}=={"GBP","USD"}
+    assert len(mixed.profit_analysis["details"]) <= 3
+    assert mixed.profit_analysis["synthesis"]
+    for group in mixed.profit_analysis["groups"]:
+        allowed = set(group["evidence_ids"]) | {d["id"] for d in mixed.profit_analysis["details"]
+                                                if d["target_id"] == group["target_id"]}
+        if group["comparable"]:
+            recs = [r for r in mixed.recommendations if group["store_name"] in r.action and group["sku_code"] in r.action]
+            assert recs and all(r.evidence_ids and set(r.evidence_ids) <= allowed for r in recs)
+
+
+def test_separate_stores_and_reject_cross_store_citation(ctx, monkeypatch):
+    from copy import deepcopy
+    base = graph._baseline
+    def two_sites(db, user, scope):
+        report = base(db, user, {})
+        # The unit fixture has one SKU per site. Simulate a shared product at the reporting boundary.
+        report["items"] = [deepcopy(r) for r in report["items"] if r["sku_code"] in {"SKU-A100", "SKU-A400"}]
+        for row in report["items"]:
+            row["sku_code"] = "SKU-SHARED"
+        return report
+
+    monkeypatch.setattr(graph, "_baseline", two_sites)
+    seen = []
+    def choose(payload, timeout):
+        assert not payload["available"] and len(payload["evidence"]) == 1
+        eid, evidence = next(iter(payload["evidence"].items()))
+        seen.append((payload["currency"], eid))
+        return Decision(decision="finish", evidence_ids=[seen[0][1]], actions=evidence["actions"][:1])
+
+    monkeypatch.setattr(graph, "decide", choose)
+    result = analyze(ctx)
+    info = result.profit_analysis
+    assert len(seen) == 2 and {x[0] for x in seen} == {"USD", "GBP"}
+    assert info["run_mode"] == "partial" and info["citations"] == [seen[0][1]]
+    assert info["stop_reason"] == "model_error"
+    for g in info["groups"]:
+        assert all(any(d["target_id"] == g["target_id"] and d["id"] == link["evidence_id"]
+                       for d in info["details"]) for link in g["links"])
+
+
+@pytest.mark.parametrize("code,days,trend,tool", [
+    ("SKU-A100", 3, "上升", graph.REFUND), ("SKU-A400", 7, "持平", graph.ORDER),
+])
+def test_growth_and_stable_use_verified_actions(ctx,monkeypatch,code,days,trend,tool):
+    def script(payload, timeout):
+        if not payload["evidence"]:
+            assert tool in payload["available"]
+            return Decision(decision="investigate", checks=[tool])
+        return Decision(decision="finish", evidence_ids=["e6"], actions=payload["evidence"]["e6"]["actions"][:1])
+    monkeypatch.setattr(graph, "decide", script)
+    result = analyze(ctx, sku_code=code, sales_window_days=days)
+    assert result.profit_analysis["run_mode"] == "model"
+    assert trend in result.recommendations[0].action and "e6" in result.recommendations[0].evidence_ids
+    assert not result.requires_approval and not result.draft_ref
+    fast = analyze(ctx, sku_code=code, sales_window_days=days, analysis_mode="quick")
+    assert fast.recommendations and not fast.profit_analysis["model_calls"]
+
+
+def test_flat_offsets_are_not_treated_as_unchanged(ctx):
+    db, _ = ctx
+    for kind in ("revenue", "cogs"):
+        db.scalar(select(Tx).where(Tx.txn_type==kind, Tx.sku_id=="sku-a400", Tx.txn_date==date(2026,12,10))).amount += 1
+    db.commit()
+    out = analyze(ctx, sku_code="SKU-A400", analysis_mode="quick")
+    rec = out.recommendations[0]
+    assert "抵消" in rec.action and "持平" in rec.action
+    assert "+1.00" in rec.rationale and "-1.00" in rec.rationale and len(rec.evidence_ids)==2
 
 
 def test_one_execution_and_repair(ctx,monkeypatch):

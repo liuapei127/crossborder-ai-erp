@@ -1,3 +1,5 @@
+import {ProductThumb} from '@/modules/catalog/ProductThumb';
+import { AgentDialog } from "@/components/ai/AgentDialog";
 import { DataState, Head } from "@/components/ui/Workspace";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { OutboundLots, useOutboundLots } from "./OutboundLots";
@@ -60,9 +62,10 @@ export function SalesWorkspace({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState("");
   const [reviewFilter, setReviewFilter] = useState("");
-  const [storeFilter, setStoreFilter] = useState("");
+  const [storeFilter, setStoreFilter] = useState(deepLink?.scope?.store_id ?? "");
 
   const [investigating, setInvestigating] = useState(false);
+  const [investigationStore, setInvestigationStore] = useState("");
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -367,14 +370,20 @@ export function SalesWorkspace({
         <p>每次检索最多返回 100 单。导出包含当前筛选结果的所有分页。</p>
       </>}>
         {loading && <span role="status">正在更新订单…</span>}
-        <button className="bi-ai" aria-expanded={investigating} onClick={()=>setInvestigating(v=>!v)}>✦ 销售异常诊断</button>
+        <button className="bi-ai" aria-expanded={investigating} onClick={()=>{setInvestigationStore(storeFilter); setInvestigating(true);}}>✦ 销售异常诊断</button>
         {canOps && <><button onClick={()=>beginImport(true)}>手工建单</button>
           <button className="bi-primary" onClick={()=>beginImport(false)}>模拟同步平台订单</button></>}
       </Head>
-      {investigating && <SalesInvestigation key={`${userVersion}:${query}`} store={storeFilter}
+      {investigating && <AgentDialog title="Agent 04 · 销售异常诊断" scenario="sales_anomaly" onClose={()=>setInvestigating(false)}>
+        <div className="v214 sales"><SalesInvestigation key={`${userVersion}:${investigationStore}`} store={investigationStore}
+        canReadCatalog={profile?.allowed_modules.includes("catalog") ?? false}
+        stores={stores} onStoreChange={setInvestigationStore}
+        skuCodes={changing ? [] : [...new Set(orders
+          .filter(o => !investigationStore || o.store_code === stores.find(s => s.id === investigationStore)?.store_code)
+          .flatMap(o => o.items.map(item => item.sku_code)).filter(Boolean))]}
         onOrder={(value, store)=>{
           clearFilters(); setStoreFilter(store); setQ(value); setSearch(value); setInvestigating(false);
-        }}/>}
+        }}/></div></AgentDialog>}
       {err && <div className="data-error" role="alert">{err}</div>}
       {notice && <div className="flex items-center gap-2 rounded-lg bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800" role="status">
         <CheckCircle2 className="h-4 w-4 shrink-0"/>{notice}
@@ -476,7 +485,8 @@ export function SalesWorkspace({
                       <div>{o.store_code}</div><div className="text-xs text-slate-500">{o.order_date}</div>
                     </td>
                     <td className="order-lines">
-                      {o.items.length ? o.items.map(i => <div key={i.id}>
+                      {o.items.length ? o.items.map(i => <div key={i.id} style={{display:'flow-root'}}>
+                        <span style={{float:'left'}}><ProductThumb code={i.sku_code} size={36}/></span>
                         <strong>{i.sku_code}</strong> × {i.ordered_qty} 件
                         <div className="text-xs text-slate-500">已发 {i.shipped_qty} · 待发 {i.remaining_qty}</div>
                       </div>) : <span className="text-rose-700">待配对 MSKU · {o.msku_raw}</span>}

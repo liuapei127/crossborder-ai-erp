@@ -1,67 +1,30 @@
+import { useAgentStream } from "@/components/ai/AgentStream";
 import { useState } from "react";
+import { DiagnosisReport } from "@/components/ai/DiagnosisReport";
+import { X } from "lucide-react";
+import { ProductThumb } from "@/modules/catalog/ProductThumb";
+import { ReplenishmentOverview } from "./ReplenishmentCharts";
 import { Button, Card, CardContent, CardHeader } from "@/components/ui/primitives";
 import { apiFetch, runAIScenario, type AIScenarioResponse, type ProcurementMeta, type StrategyOptions, type ReplenishmentDecision as Decision } from "@/lib/api";
 import { SupplierChoices } from "./SupplierChoices";
 import { StrategyPanel } from "./StrategyPanel";
 import { errorText, inputClass } from "./ui";
 
-function Projection({ projection }: { projection: NonNullable<Decision["projection"]> }) {
-  const [index, select] = useState(0);
-  const scenario = projection.scenarios[index];
-  const peak = Math.max(1, ...scenario.daily.map(d => d.available));
-  const n = scenario.daily.length;
-  const point = (day: number, qty: number) => `${(day - 0.5) * 720 / n},${104 - 96 * qty / peak}`;
-  return <section aria-label="按日库存推演" className="space-y-3">
-    <div className="flex flex-wrap items-baseline justify-between gap-1">
-      <h3 className="text-sm font-semibold">{projection.warehouse} · 基准日均销量推演 · 未来 {projection.days} 天</h3>
-      <span className="text-xs text-slate-500">推演至 {projection.end_date} · 每日先到货再销售</span>
-    </div>
-    {projection.pre_arrival_lost > 0 && <p className="border-l-2 border-amber-500 pl-3 text-xs leading-5 text-amber-900">
-      即使国内现货与后续到货均转运，新采购预计第 {projection.purchase_day} 天可售，此前仍可能少卖 {projection.pre_arrival_lost} 件。
-      若不追补已错失的销量，保留 {projection.safety_stock} 件安全库存，按日试算需购 {projection.shadow_qty} 件。如有匹配报价，可在供应商比价中选择该数量。
-    </p>}
-    <div className="grid grid-cols-[minmax(0,1fr)_54px_54px_56px] gap-1 px-2 text-right text-xs text-slate-500 sm:grid-cols-[minmax(0,1fr)_88px_88px_88px]">
-      <span className="text-left">选择方案查看走势</span><span>缺货天</span><span>少卖件</span><span>期末件</span>
-    </div>
-    <div className="divide-y divide-slate-100">
-      {projection.scenarios.map((s, i) => <button key={s.name} type="button" aria-pressed={index === i}
-        className="grid w-full cursor-pointer grid-cols-[minmax(0,1fr)_54px_54px_56px] items-center gap-1 rounded-md p-2 text-right text-xs tabular-nums transition-colors hover:bg-slate-50 aria-pressed:bg-indigo-50 aria-pressed:font-semibold aria-pressed:text-indigo-900 sm:grid-cols-[minmax(0,1fr)_88px_88px_88px]"
-        onClick={() => select(i)}><span className="text-left leading-5">{s.name}</span>
-        <span>{s.gap_days}</span><span className={s.lost_qty ? "text-rose-700" : ""}>{s.lost_qty}</span><span>{s.ending}</span>
-      </button>)}
-    </div>
-    <div className="rounded-lg bg-slate-50 p-3">
-      <div className="flex flex-wrap justify-between gap-2 text-xs">
-        <span className="font-medium text-indigo-800">日末可售 · 最高刻度 {peak} 件</span>
-        <span className={scenario.first_gap ? "text-rose-700" : "text-emerald-700"}>
-          {scenario.first_gap ? `第 ${scenario.first_gap} 天首次缺货 · 浅红为缺货日` : "预计覆盖整个窗口"}
-        </span>
-      </div>
-      <svg viewBox="0 0 720 112" preserveAspectRatio="none" className="my-1 h-28 w-full" role="img"
-        aria-label={`${scenario.name}，预计有 ${scenario.gap_days} 天缺货，期末余 ${scenario.ending} 件`}>
-        {[8,56,104].map(y => <path key={y} d={`M0 ${y} H720`} stroke="#cbd5e1" strokeDasharray="3 4" />)}
-        {scenario.daily.map(d => <rect key={d.day} x={(d.day - 1) * 720 / n} width={720 / n} y={8} height={96}
-          fill={d.lost ? "#fecdd3" : "transparent"}>
-          <title>{`第 ${d.day} 天 · 到货 ${d.incoming} · 需求 ${d.demand} · 余 ${d.available} · 缺 ${d.lost}`}</title>
-        </rect>)}
-        <polyline fill="none" stroke="#4338ca" strokeWidth={2} vectorEffect="non-scaling-stroke" pointerEvents="none"
-          points={scenario.daily.map(d => point(d.day, d.available)).join(" ")} />
-      </svg>
-      <div className="flex justify-between text-xs text-slate-500"><span>第 1 天</span><span>第 {n} 天</span></div>
-      <div aria-live="polite" className="mt-2 text-xs leading-5 text-slate-700">{scenario.name} · 现货调拨 {scenario.transfer_qty} 件 · 新采购 {scenario.purchase_qty} 件。按日均销量累计取整，缺货按丢失销量估算。转运需另行安排，未计运费和质检时间。</div>
-    </div>
-  </section>;
-}
-
 type Investigation = NonNullable<Decision["investigation"]>;
 
 function Checks({ report, evidence }: { report: Investigation; evidence: AIScenarioResponse["evidence"] }) {
   const citations = evidence.filter(e => e.source_type === "rag_document");
+  const latest = report.steps[report.steps.length - 1];
   return <section aria-label="补货核查" className="min-w-0 space-y-3 text-xs leading-5">
     <div className="flex flex-wrap items-baseline justify-between gap-1">
       <h3 className="text-sm font-semibold text-slate-900">补货核查 · 按原销量窗口和拟单量</h3>
       <span className="text-slate-500">{report.rounds} 轮 · {report.steps.length} 项 · {report.reason}</span>
     </div>
+    {latest && <p className="border-l-2 border-indigo-400 pl-3 text-slate-700">
+      <strong className="mr-2 text-slate-900">{latest.title}</strong>{latest.summary}
+    </p>}
+    <details className="rp-more">
+    <summary>查看逐轮核查与缺货时段</summary>
     <ol className="space-y-2">
       {report.steps.map((s,i) => <li key={i} className="border-l-2 border-indigo-200 pl-3">
         <span className="mr-2 font-medium text-indigo-800">第 {s.round} 轮 · {s.source === "model" ? "模型选查" : s.source === "rules" ? "规则核查" : "方案对比"} · {s.title}</span>{s.summary}
@@ -77,6 +40,7 @@ function Checks({ report, evidence }: { report: Investigation; evidence: AIScena
         </details>}
       </li>)}
     </ol>
+    </details>
     <details className="rounded-lg bg-slate-50 px-3 py-2">
       <summary className="cursor-pointer font-medium text-slate-800">采购 SOP · {citations.length ? `${citations.length} 条流程参考` : "暂无可引用条款"}</summary>
       <p className="mt-2 text-amber-900">{report.references.note}</p>
@@ -89,16 +53,34 @@ function Checks({ report, evidence }: { report: Investigation; evidence: AIScena
   </section>;
 }
 
-export function ReplenishmentDecision({ decision: d, asOf, meta, onCreated, onReview, busy, evidence, onChecked, onManual }: {
+type DecisionProps = {
+  onSubmitting?: (saving: boolean) => void;
   evidence: AIScenarioResponse["evidence"]; onChecked: (result: AIScenarioResponse) => void;
   decision: Decision; asOf: string; meta?: ProcurementMeta; busy?: boolean;
-  onCreated?: (result: AIScenarioResponse) => void; onReview?: () => void; onManual?: () => void;
-}) {
+  onCreated?: (result: AIScenarioResponse) => void; onReview?: () => void; onManual?: () => void; onClose?: () => void;
+};
+
+export function ReplenishmentReport({result, decision, ...controls}:
+  Omit<DecisionProps, "asOf" | "evidence"> & {result: AIScenarioResponse}) {
+  return <DiagnosisReport result={result} detailLabel="补货方案"
+    overview={()=><div className="diagnosis-stats">
+      <div>内部 SKU<b>{decision.inputs.sku_code}</b></div>
+      <div>建议采购（件）<b>{decision.recommended_qty}</b></div>
+      <div>头程（天）<b>{decision.inputs.transit_days ?? "—"}</b></div>
+      <div>决策日<b>{decision.decision_date}</b></div>
+    </div>}>
+    <ReplenishmentDecision key={result.trace_id} decision={decision} asOf={result.data_as_of}
+      evidence={result.evidence} {...controls}/>
+  </DiagnosisReport>;
+}
+
+export function ReplenishmentDecision({ decision: d, asOf, meta, onCreated, onReview, busy, evidence, onChecked, onManual, onClose, onSubmitting }: DecisionProps) {
   const [warehouse, setWarehouse] = useState(d.inputs.warehouse_id ?? "");
   const [key, setKey] = useState(() => crypto.randomUUID());
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [question, setQuestion] = useState("");
+  const stream = useAgentStream();
   const [checking, setChecking] = useState(false);
   const [choice, setChoice] = useState("");
   const [transfer, setTransfer] = useState(false);
@@ -124,7 +106,7 @@ export function ReplenishmentDecision({ decision: d, asOf, meta, onCreated, onRe
     setChecking(true);
     setError("");
     try {
-      const result = await runAIScenario("smart_replenishment", {
+      const result = await stream.run("smart_replenishment", {
         ...d.inputs, recommendation_id: d.recommendation_id, mode: "diagnose",
         question: options ? undefined : question.trim(), strategy: options ?? d.strategy?.options, historical,
       });
@@ -145,6 +127,7 @@ export function ReplenishmentDecision({ decision: d, asOf, meta, onCreated, onRe
   async function submit() {
     if (!warehouse || disabled || !onCreated || d.historical || needsReview || (selected?.buffer_gap && !accepted)) return;
     setSubmitting(true);
+    onSubmitting?.(true);
     setError("");
     try {
       const response = await runAIScenario("smart_replenishment", {
@@ -156,44 +139,39 @@ export function ReplenishmentDecision({ decision: d, asOf, meta, onCreated, onRe
       });
       onCreated(response);
     } catch (e) { setError(errorText(e)); }
-    finally { setSubmitting(false); }
+    finally { setSubmitting(false); onSubmitting?.(false); }
   }
-  return <Card className="mb-4 min-w-0">
-    <CardHeader className="flex flex-wrap items-baseline justify-between gap-2">
-      <h2 className="text-sm font-semibold">{d.inputs.sku_code} · 补货诊断</h2>
-      <span className="text-xs text-slate-500">演示数据 · 销售截至 {asOf} · {d.historical ? "历史推演" : "决策日"} {d.decision_date}</span>
-    </CardHeader>
-    <CardContent className="space-y-4">
-      <div className="flex flex-wrap justify-between gap-3 border-b border-slate-100 pb-4">
-        <div className="text-xs leading-6 text-slate-600">
-          <div className="font-medium text-slate-900">{d.supplier_name} · {d.inputs.warehouse_id || "匹配授权仓"} · {meta?.stores?.find(s => s.id === d.inputs.store_id)?.name ?? d.inputs.store_id ?? "全部授权店铺"}</div>
-          近 {d.inputs.sales_window_days} 天日均 {d.daily_sales} 件 · 目标 {d.inputs.target_cover_days} 天 · 头程 {d.inputs.transit_days} 天 · 总提前期 {d.total_lead_time_days} 天
-          {d.supplier && <div>供应商准时率 {(d.supplier.on_time_rate * 100).toFixed(0)}% · 质检合格率 {(d.supplier.qc_pass_rate * 100).toFixed(0)}%
-            {d.supplier.risk_flag === "watch" && " · 请复核交期"}</div>}
-          {d.freshness?.expires && <div>销量有效至 {d.freshness.expires} · 到期后需更新销量再拟单</div>}
-          {Object.entries(d.freshness?.gaps ?? {}).map(([sid,days])=><div key={sid} className="text-amber-800">{sid} 销量缺失 {days.join("、")}</div>)}
-          {d.shared_supply && <div>共享库存按近 30 天销量分配，指定店铺采购单单独归属。</div>}
-          {!!d.pending_review_qty && <div className="text-amber-800">销量含 {d.pending_review_qty} 件待核订单</div>}
-        </div>
-        <div className="tabular-nums"><span className="text-xs text-slate-500">拟单基准 </span>
-          <b className="text-xl">{d.recommended_qty} 件</b>
-          {d.packing && <div className="mt-1 text-xs">{d.packing.source} · {d.packing.multiple === 1 ? "允许散采" : d.packing.multiple + " 件起整"}
-            {d.boxes.cartons != null && <div>预计 {d.boxes.cartons} 箱 · 毛重 {d.boxes.gross_kg ?? "待补"} kg · 体积 {d.boxes.cubic_m ?? "待补"} m³</div>}
-          </div>}
-          <div className="mt-1 text-xs">{d.currency} {d.unit_cost.toFixed(2)} / 件 · 合计 {d.currency} {d.estimated_amount.toFixed(2)}</div>
+  const product = meta?.skus.find(item => item.sku_code === d.inputs.sku_code);
+  return <Card className="rp-decision mb-4 min-w-0">
+    <CardHeader className="flex items-center justify-between gap-3">
+      <div className="flex min-w-0 flex-1 items-center gap-3">
+        <ProductThumb code={d.inputs.sku_code} size={44}/>
+        <div className="min-w-0">
+          <h2 className="text-sm font-semibold">{onClose && "Agent 12 · "}{d.inputs.sku_code} · 补货诊断</h2>
+          {product && <div className="text-xs font-medium text-slate-700">{product.title}</div>}
+          <div className="text-xs text-slate-500">演示数据 · 销售截至 {asOf} · {d.historical ? "历史推演" : "决策日"} {d.decision_date}</div>
         </div>
       </div>
+      {onClose && <Button size="sm" variant="ghost" aria-label="关闭诊断" title="关闭诊断" disabled={submitting} onClick={onClose}>
+        <X className="h-4 w-4" />
+      </Button>}
+    </CardHeader>
+    <CardContent className="space-y-4">
+      <ReplenishmentOverview d={d} meta={meta}/>
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs leading-5 text-slate-600">
-        <span>{d.historical ? "历史推演使用当前库存和销售截至日，不能拟单。" : "供给按决策日核对，逾期未收的数量不计入抵扣。"}</span>
+        <span>{d.historical ? "历史推演使用当前库存和销售截至日，不能拟单。" : "逾期未收不抵扣。"}
+          {d.freshness?.expires && <> 销量有效至 {d.freshness.expires}，到期后需更新销量再拟单。</>}
+        </span>
         <Button size="sm" variant="outline" disabled={disabled} onClick={() => ask(d.strategy?.options ?? {promo_pct:0,promo_days:7,annual_pct:20}, !d.historical)}>
           {d.historical ? "回到今日决策" : "按销售截至日推演"}</Button>
       </div>
       {d.overdue_qty > 0 && <section aria-label="逾期供给试算" className="space-y-2 rounded-lg bg-amber-50 p-3 text-xs leading-5 text-amber-950">
         <strong>逾期未收 {d.overdue_qty} 件 · 已从供给中排除</strong>
         {d.supply_events.filter(e => e.reason === "已逾期").map(e => <p key={e.ref}>{e.ref} · 原定 {e.eta} · {e.qty} 件</p>)}
-        <div className="grid grid-cols-3 gap-2">
+        <div className="rp-overdue">
           {d.overdue_scenarios.map(s => <div className="min-w-0 rounded bg-white/80 p-2" key={s.name}>
             <div>{s.name}</div><strong className="text-sm">购 {s.qty} 件</strong>
+            <div className="rp-cost-track"><i style={{width:s.qty / Math.max(1,...d.overdue_scenarios.map(item => item.qty)) * 100 + "%"}}/></div>
             {s.lost_before_purchase != null && <p>到新货前少卖 {s.lost_before_purchase} 件</p>}
           </div>)}
         </div>
@@ -219,13 +197,8 @@ export function ReplenishmentDecision({ decision: d, asOf, meta, onCreated, onRe
           {checking ? "核查中…" : "只读追问"}
         </Button>
       </form>}
-      <details className="text-xs">
-        <summary className="cursor-pointer font-medium text-indigo-700">对比 7、14、30 天销量</summary>
-        {Object.entries(d.sales_windows).map(([days, value]) => <div key={days} className="mt-2">
-          {days} 天窗口 · {value.days ? `样本 ${value.days} 天 · ${value.qty} 件 · 日均 ${(value.qty/value.days).toFixed(2)} 件` : "暂无样本"}
-        </div>)}
-      </details>
-      {d.projection ? <Projection projection={d.projection} /> : <p className="text-xs text-slate-500">仅在有销量且可匹配单一海外仓时展示按日推演。</p>}
+      {stream.preview}
+
       <details className="text-xs">
         <summary className="cursor-pointer font-medium text-indigo-700">到货明细与抵扣依据 · {d.supply_events.length} 笔</summary>
         {d.supply_events.map((e, i) => <div key={i} className="flex flex-wrap justify-between gap-2 border-b border-slate-100 py-2">
@@ -233,7 +206,7 @@ export function ReplenishmentDecision({ decision: d, asOf, meta, onCreated, onRe
           <span>{e.eta || "待确认"} · {e.qty} 件 · {e.included ? "计入采购抵扣" : e.reason + "，未抵扣"}</span>
         </div>)}
       </details>
-      {!!d.blocks.length && <p className="text-xs leading-5 text-amber-800">{d.blocks.join("。")}</p>}
+
       {selected && vendor && <section id="purchase-confirmation" aria-label="待确认采购方案" className="space-y-2 rounded-lg bg-indigo-50 p-3 text-xs leading-5 text-indigo-950">
         <h3 className="text-sm font-semibold">{vendor.name} · V{vendor.version} · 采购 {selected.qty} 件 · {d.currency} {selected.purchase_amount.toFixed(2)}</h3>
         <p>计划 {selected.order_date} 起算 · 工厂 {vendor.lead_time_days} 天 · {selected.route}头程 {selected.transit} 天。

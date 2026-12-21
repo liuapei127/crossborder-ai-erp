@@ -6,12 +6,15 @@ from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy import select
 
 from app.ai.agents.sales_ads.sales_diagnosis.evidence import MODULES, allowed, investigate
 from app.ai.agents.sales_ads.sales_diagnosis.metrics import Report
 from app.ai.llm import get_qwen_chat_model
 from app.ai.schemas import AIScenarioResponse, EvidenceItem, FindingItem, GraphStepTrace, RecommendationItem
 from app.core.config import settings
+from app.domains.catalog.service import CatalogScope
+from app.models.entities import SKU
 
 
 class Decision(BaseModel):
@@ -141,11 +144,28 @@ def describe(row):
         f'，首个同向偏离日 {row.onset}' if row.onset and row.signal != '平稳' else '')
 
 
+def review_status(row):
+    """Use the same comparable population for the monitor and investigation."""
+    if row.previous is None or row.current is None or row.previous < 10:
+        return 'insufficient'
+    if row.signal in ('明显下降', '记录归零', '明显增长'):
+        return 'alert'
+    return 'normal'
+
+
 def diagnose(db, user, params, metrics):
     if params.get('warehouse_id'):
         user.require_warehouse_access(params['warehouse_id'])
         raise ValueError('销售订单无仓库维度，请按店铺查询')
     reports = [Report.model_validate(r) for r in metrics['reports']]
+    # Only enrich rows already in the authorized sales report. Neither titles
+    # nor display metadata are passed to the model or shared metrics reader.
+    codes = {row.sku_code for report in reports for row in report.ranking if row.sku_code}
+    titles = {}
+    if codes and user.can_access_module('catalog'):
+        catalog = CatalogScope(db, user)
+        titles = dict(db.execute(select(SKU.sku_code, SKU.title).where(
+            SKU.sku_code.in_(codes), catalog.sku_filter())).all())
     first = reports[0]
     response = AIScenarioResponse(scenario='sales_anomaly', agent_id='Agent 04', owner='sales_ads',
         summary='【演示数据】', data_as_of=metrics['date_range'], model_used='deterministic',
@@ -161,7 +181,11 @@ def diagnose(db, user, params, metrics):
     if params.get('sku_code'):
         response.limitations.append('未配对订单不归入 SKU，请清空 SKU 后查看。')
     claim = re.search(r'(?:下降|下滑|跌了?)\s*(\d+(?:\.\d+)?)\s*[%％]', params.get('question') or '')
-    candidates = []
+    candidates = [(report, row, f'S{i}') for i, report in enumerate(reports, 1) for row in report.ranking
+                  if review_status(row) == 'alert']
+    focus = None
+    if candidates and not (claim and len(reports) > 1):
+        focus = min(candidates, key=lambda c: (c[1].delta >= 0, -abs(c[1].delta)))
     for i, report in enumerate(reports):
         ref = f'S{i+1}'
         total = report.total
@@ -172,8 +196,12 @@ def diagnose(db, user, params, metrics):
             elif total.pct != -float(claim[1]):
                 text += f'，与所述下降 {claim[1]}% 不符'
         response.summary += text + '。'
+        display = report.model_dump(mode='json')
+        for item, row in zip(display['ranking'], report.ranking, strict=True):
+            item.update(sku_title=titles.get(row.sku_code), review_status=review_status(row),
+                        priority_review=bool(focus and report is focus[0] and row is focus[1]))
         response.evidence.append(EvidenceItem(source_type='domain_tool', source_id='get_sku_sales_metrics',
-            evidence_id=ref, scope=report.store_id, metric='销量调查', value=report.model_dump(mode='json'),
+            evidence_id=ref, scope=report.store_id, metric='销量调查', value=display,
             time_range=f'{report.first} ~ {report.end}'))
         if report.missing:
             response.answer_status = 'partial'
@@ -183,8 +211,6 @@ def diagnose(db, user, params, metrics):
             if row.delta:
                 response.findings.append(FindingItem(title=f'{report.store_id} · {row.sku_code}',
                     detail=describe(row), sku_code=row.sku_code, evidence_ids=[ref]))
-            if row.signal in ('明显下降', '记录归零', '明显增长') and row.previous >= 10:
-                candidates.append((report, row, ref))
     for i, item in enumerate(metrics['anomalies']):
         label = ('MSKU 未配对' if item['status'] == 'mapping_exception' else
                  '订单冻结' if item['review_status'] == 'frozen' else '待核实订单')
@@ -199,8 +225,8 @@ def diagnose(db, user, params, metrics):
     if claim and len(reports) > 1:
         response.answer_status = 'clarify'
         response.summary += '请指定要核对降幅的店铺。'
-    elif candidates:
-        report, row, ref = min(candidates, key=lambda c: (c[1].delta >= 0, -abs(c[1].delta)))
+    elif focus:
+        report, row, ref = focus
         response.summary += f'优先核查 {report.store_id} · {row.sku_code}（{row.delta:+d} 件）；其余 SKU 未深入取证。'
         run_checks(db, user, report, row, ref, response)
     else:

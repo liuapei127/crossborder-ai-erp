@@ -30,6 +30,10 @@ from app.models.entities import (
 # Match PurchaseOrderItem.unit_cost (NUMERIC(12, 2)) at both HTTP and service boundaries.
 PurchaseUnitCost = Annotated[Decimal, Field(gt=0, max_digits=12, decimal_places=2, allow_inf_nan=False)]
 _unit_cost = TypeAdapter(PurchaseUnitCost)
+SUPPLY_COMPONENTS = (
+    "先从周期需求中扣除可用库存、有效在途、已锁定待发调拨量和开放采购单未收量，"
+    "再对净缺口核对起订量和整箱规格。各项按同一范围去重，在途不等于当前可售。"
+)
 
 
 def validate_unit_cost(value) -> Decimal:
@@ -58,10 +62,14 @@ def _validate_window(target_cover_days, sales_window_days, transit_days=0):
         raise ValueError("头程物流天数必须是 0..90 之间的整数")
 
 
-def decision_day():
-    """Use the inventory snapshot clock only for the fixed demo dataset."""
+def uses_fixed_inventory_date() -> bool:
+    """Only the fixed demo and its test fixtures replay a frozen stock snapshot."""
     from app.core.config import settings
-    if settings.local_demo and (settings.database_target == 'demo' or settings.app_env == 'test'):
+    return settings.local_demo and (settings.database_target == 'demo' or settings.app_env == 'test')
+
+
+def decision_day():
+    if uses_fixed_inventory_date():
         from app.domains.inventory.operations import DEMO_DATE
         return DEMO_DATE
     return date.today()
@@ -296,6 +304,7 @@ def compute_replenishment_plan(db: Session, sku_code: str, target_cover_days: in
                 expected_date=po.expected_date.isoformat() if po.expected_date else None))
     open_qty = sum(p["remaining_qty"] for p in open_details)
     demand = ((sales_qty * horizon + sample_days - 1) // sample_days if sample_days else 0) + safety
+    # Keep SUPPLY_COMPONENTS in sync with the authorized calculation.
     supply = available + effective_inbound + locked_transfer_qty + open_qty
     shortage = max(0, demand - supply) if not issues else 0
     pack = packing.describe(sku, sku.default_supplier_id)

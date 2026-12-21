@@ -307,6 +307,7 @@ export function AccessibleModal({
   dismissible = true,
   maxWidth = "max-w-2xl",
   dialogClassName = "",
+  minimized = false,
 }: {
   title: string;
   subtitle?: string;
@@ -319,6 +320,7 @@ export function AccessibleModal({
   dismissible?: boolean;
   maxWidth?: string;
   dialogClassName?: string;
+  minimized?: boolean;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
@@ -326,6 +328,7 @@ export function AccessibleModal({
   const headingId = useId();
 
   useEffect(() => {
+    if (minimized) return;
     const previousFocus = document.activeElement as HTMLElement | null;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
@@ -379,12 +382,13 @@ export function AccessibleModal({
       cancelAnimationFrame(frame);
       previousFocus?.focus({preventScroll:true});
     };
-  }, [dismissible]);
+  }, [dismissible, minimized]);
 
   return createPortal(
     <div className={cn("v-overlay", drawer && "is-drawer", !dismissible && "is-login")}
+      style={minimized ? { display: "none" } : undefined}
       onMouseDown={e => { if (dismissible && e.target === e.currentTarget) onClose() }}>
-      <div ref={panelRef} role="dialog" aria-modal="true" aria-labelledby={headingId} tabIndex={-1}
+      <div ref={panelRef} role="dialog" aria-modal={!minimized} aria-labelledby={headingId} tabIndex={-1}
         className={cn("v-dialog",!dismissible && maxWidth,dialogClassName)} data-size={size}>
         <header>
           <div><h2 id={headingId}>{title}</h2>{subtitle && <p>{subtitle}</p>}</div>

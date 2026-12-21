@@ -1,3 +1,5 @@
+import {ProductThumb} from '@/modules/catalog/ProductThumb';
+import { AgentDialog } from "@/components/ai/AgentDialog";
 import { LabelRegistration } from "../inventory/ReturnLabels";
 import { ReturnInspection } from "../inventory/ReturnInspection";
 import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
@@ -154,19 +156,23 @@ export function RmaWorkspace({
 
   useEffect(() => {
     if (!deepLink || deepLink.module !== "rma") return;
-    if (deepLink.refId?.startsWith("TKT-")) setTab("tickets");
-    else if (deepLink.refId?.startsWith("RF-") || deepLink.refId?.startsWith("rf-")) setTab("refunds");
-    else if (deepLink.refId?.startsWith("RMA-")) setTab("returns");
+    if (deepLink.refId?.startsWith("TKT-")) {
+      setQueue("");
+      setTab("tickets");
+    }
+    else if (deepLink.tab === "reviews") setTab("reviews");
+    else if (deepLink.tab === "refunds" || deepLink.refId?.startsWith("RF-") || deepLink.refId?.startsWith("rf-")) setTab("refunds");
+    else if (deepLink.tab === "returns" || deepLink.refId?.startsWith("RMA-")) setTab("returns");
   }, [deepLink]);
 
   useEffect(()=>{
-    if(deepLink?.module!=="rma" || !deepLink.refId || !/^(RF-|RMA-)/.test(deepLink.refId))return;
+    if(deepLink?.module!=="rma" || !deepLink.refId || !/^(RF-|RMA-|REV-)/.test(deepLink.refId))return;
     const target=document.getElementById("rma-ref-"+deepLink.refId);
     if(!target)return;
     target.scrollIntoView({block:"center"});
     const highlight=target.animate([{backgroundColor:"#d1fae5"},{backgroundColor:"transparent"}],{duration:2800});
     return ()=>highlight.cancel();
-  },[deepLink,refunds,returns,tab]);
+  },[deepLink,refunds,returns,reviews,tab]);
 
   function availableSkus(items: any[]) {
     const bySku = new Map<string, {sku_id: string; sku_code: string; returnable_qty: number}>();
@@ -433,7 +439,10 @@ export function RmaWorkspace({
   const active=ticketsShown.find(t=>t.id===selected)||ticketsShown[0];
   useEffect(()=>{setDraft(active?.ai_reply_draft||"")},[active?.id,active?.ai_reply_draft]);
   useEffect(()=>{
-    if(deepLink?.refId)select(tickets.find(t=>t.ticket_no===deepLink.refId)?.id||"");
+    if (deepLink?.refId?.startsWith("TKT-")) {
+      select(tickets.find(t => t.ticket_no === deepLink.refId)?.id || "");
+      document.getElementById("rma-ref-" + deepLink.refId)?.scrollIntoView({block:"center"});
+    }
   },[tickets,deepLink]);
   const reasons=Object.entries(reasonCounts).sort((a,b)=>b[1]-a[1]);
   const reasonTotal=reasons.reduce((n,[,v])=>n+v,0);
@@ -521,10 +530,12 @@ export function RmaWorkspace({
           {err&&<p role="alert">{err}</p>}
         </div>
       </AccessibleModal>}
-      {analysisOpen && !loading && <ReturnInsights key={userVersion}
+      {analysisOpen && !loading && <AgentDialog title="Agent 09 · 售后与退货洞察" scenario="return_insights" onClose={()=>setAnalysisOpen(false)}>
+        <div className="v214 rma"><ReturnInsights key={userVersion}
         stores={[...new Set([...stores.map(s=>s.id), ...[...returns,...reviews,...tickets].map(r=>r.store_id)].filter(Boolean))]}
         skus={[...new Set([...returns,...reviews,...tickets].map(r=>r.sku_code).filter(Boolean))]}
         openSource={(source,number)=>{
+          setAnalysisOpen(false);
           setQueue("");
           setTab(source==="ticket"?"tickets":source==="review"?"reviews":"returns");
           if(source==="ticket") select(tickets.find(t=>t.ticket_no===number)?.id || "");
@@ -533,7 +544,7 @@ export function RmaWorkspace({
             target?.scrollIntoView({block:"center"});
             target?.animate([{backgroundColor:"#d1fae5"},{backgroundColor:"transparent"}],{duration:2200});
           });
-        }}/>}
+        }}/></div></AgentDialog>}
       <SubTabs active={tab==="refunds"?"returns":tab} onChange={key=>{setQueue("");setTab(key)}} ariaLabel="售后与客服中心子页签"
         tabs={[{key:"tickets",label:"客服工单与邮件"},{key:"messages",label:"多语言消息中心"},{key:"returns",label:"RMA退货与仅退款"},{key:"reviews",label:"商品评论分析"},{key:"feedback",label:"Feedback管理"},{key:"templates",label:"邮件模板与统计"}]}/>
       {(tab==="tickets"||tab==="reviews")&&<Overview title="退货、客诉与工单统计">
@@ -604,6 +615,7 @@ export function RmaWorkspace({
                       <span id={"rma-ref-"+r.return_no}><CopyCode text={r.return_no} /></span>
                     </td>
                     <td className="px-4 py-3 font-mono">
+                      <ProductThumb code={r.sku_code}/>
                       {r.sku_code} <span className="text-[#64748B]">@ {r.warehouse_id || "wh-sz-cn"}</span>
                     </td>
                     <td className="px-4 py-3 text-right tabular-nums">

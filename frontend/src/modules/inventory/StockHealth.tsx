@@ -1,5 +1,7 @@
-import { runAIScenario, type AIScenarioResponse, type UserProfile } from '@/lib/api';
+import { useAgentStream } from "@/components/ai/AgentStream";
+import { type AIScenarioResponse, type UserProfile } from '@/lib/api';
 import { useState } from 'react';
+import { DiagnosisReport } from '@/components/ai/DiagnosisReport';
 import { ArrowRight, ClipboardCheck, Truck, PackageSearch } from 'lucide-react';
 
 type Move = {source:string; code:string; qty:number; eta:string; late:boolean; bridge:number; residual:number};
@@ -14,16 +16,17 @@ type Row = {
   events:{ref:string; qty:number; eta:string|null; reason:string}[]; moves:Move[];
   options:[string,number,number|null,string][]; capital?:Record<string,string>; priced?:number; unpriced?:number;
 };
-export type StockResult = {stock_health?:{rows:Row[]}};
+export type StockResult = {stock_health?:{rows:Row[]; window:number}};
 
 function CrossCheck({row,profile,windowDays,asOf}:{row:Row;profile?:UserProfile|null;windowDays:number;asOf:string}) {
+  const stream = useAgentStream();
   const [busy,setBusy] = useState(false);
   const [text,setText] = useState('');
   async function check(scenario:'logistics_eta_risk'|'smart_replenishment') {
     setBusy(true);
     setText('');
     try {
-      const response = await runAIScenario(scenario, {sku_code:row.sku_code,warehouse_id:row.warehouse_id,
+      const response = await stream.run(scenario, {sku_code:row.sku_code,warehouse_id:row.warehouse_id,
         sales_window_days:windowDays,
         ...(scenario==='smart_replenishment' ? {mode:'diagnose'} : {extra:{as_of:asOf}})});
       setText(`${response.summary} · ${response.trace_id}`);
@@ -35,7 +38,7 @@ function CrossCheck({row,profile,windowDays,asOf}:{row:Row;profile?:UserProfile|
     {profile?.allowed_modules.includes('logistics') && <button disabled={busy} onClick={()=>check('logistics_eta_risk')}><Truck className="inline" size={15}/> 07 物流复核</button>}
     {profile?.can_view_cost && profile.can_view_money && profile.allowed_modules.includes('procurement') &&
       <button disabled={busy} onClick={()=>check('smart_replenishment')}><PackageSearch className="inline" size={15}/> 12 补货诊断</button>}
-    <span role="status">{busy?'正在联查…':text}</span>
+    {busy && stream.preview ? stream.preview : <span role="status">{busy?'正在联查…':text}</span>}
   </div>;
 }
 
@@ -44,9 +47,17 @@ export function StockHealth({result, qc, plan, profile, windowDays}:{result:AISc
   qc?:(r:Row)=>void; plan?:(r:Row,m:Move)=>void}) {
   const [sku,setSku] = useState('');
   const rows = result.stock_health?.rows ?? [];
-  return <section aria-label="分仓风险排行" className="min-w-0 bg-white p-4 text-sm leading-6 [overflow-wrap:anywhere]">
+  return <DiagnosisReport result={result} detailLabel="分仓风险排行" overview={()=> <>
+    <div className="diagnosis-stats">
+      <div>商品种类<b>{new Set(rows.map(r=>r.sku_code)).size}</b></div>
+      <div>商品仓位组合<b>{rows.length}</b></div>
+      <div>存在缺口<b>{rows.filter(r=>r.gap!=null && r.gap>0).length}</b></div>
+      <div>缺口待核<b>{rows.filter(r=>r.gap==null).length}</b></div>
+    </div>
+    {rows.slice(0,3).map(r=><p key={r.id}>{r.priority} · {r.sku_code} / {r.warehouse_code}　{r.reason} · 可售 {r.available} 件</p>)}
+  </>}>
+  <section aria-label="分仓风险排行" className="min-w-0 bg-white p-4 text-sm leading-6 [overflow-wrap:anywhere]">
     <h3 className="font-semibold">分仓风险排行 · {result.data_as_of}</h3>
-    <p>{result.summary}</p>
     <label>同款对比 <select aria-label="同款对比" value={sku} onChange={e=>setSku(e.target.value)}>
       <option value="">全部 SKU</option>{[...new Set(rows.map(r=>r.sku_code))].map(s=><option key={s}>{s}</option>)}
     </select></label>
@@ -71,6 +82,5 @@ export function StockHealth({result, qc, plan, profile, windowDays}:{result:AISc
         <CrossCheck row={r} profile={profile} windowDays={windowDays} asOf={result.data_as_of}/>
       </div>
     </details>)}
-    <p className="text-xs text-gray-600 mt-2">{result.limitations.join(' ')}</p>
-  </section>;
+  </section></DiagnosisReport>;
 }

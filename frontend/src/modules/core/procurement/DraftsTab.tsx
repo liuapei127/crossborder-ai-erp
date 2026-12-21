@@ -1,22 +1,26 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Sparkles, Truck } from "lucide-react";
 import { type AIActionDraft, type PurchaseSelection, type ProcurementMeta, type PurchaseOrder } from "@/lib/api";
 import { Badge, Button, Card, CardContent, CardHeader } from "@/components/ui/primitives";
 import { PurchaseDraftApproval } from "@/components/ai/AIPanel";
 import { draftLabels, Empty, inputClass, timestamp } from "./ui";
 
-export function DraftsTab({ drafts, meta, orders, canApprove, aiBusy, onExecuted, onOpenPO, onSupplier }: {
+export function DraftsTab({ drafts, highlightRef, meta, orders, canApprove, aiBusy, onExecuted, onOpenPO, onSupplier }: {
+  highlightRef?: string | null;
   drafts: AIActionDraft[]; meta: ProcurementMeta; orders: PurchaseOrder[]; canApprove: boolean; aiBusy: boolean;
   onExecuted: (id?: string) => void; onOpenPO: (id: string) => void; onSupplier: () => void;
 }) {
   const [status, setStatus] = useState("");
+  useEffect(() => {
+    if (highlightRef) document.getElementById("purchase-draft-" + highlightRef)?.scrollIntoView({block: "center"});
+  }, [drafts, highlightRef]);
   const rows = drafts.filter(d => !status || d.status === status);
   return <div className="space-y-5">
     <Card><CardHeader className="flex flex-wrap items-center justify-between gap-2"><div><h2 className="text-sm font-semibold">采购草稿与历史版本</h2><p className="mt-1 text-xs text-slate-400">同一 SKU 仅保留一份待审方案。可驳回后按新条件重提，历史快照保留。</p></div><select aria-label="AI 草稿状态" className={`${inputClass} max-w-36`} value={status} onChange={e => setStatus(e.target.value)}><option value="">全部状态</option>{Object.entries(draftLabels).map(([s, l]) => <option key={s} value={s}>{l}</option>)}</select></CardHeader>
       <CardContent className="space-y-3">{rows.map(draft => {
         const selection = draft.payload.selection as PurchaseSelection | undefined;
         const po = orders.find(p => p.po_no === draft.executed_ref_id);
-        return <article key={draft.id} className="rounded-xl border border-slate-200 p-4"><div className="mb-3 flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><div className="text-sm font-semibold">{draft.title.replace(/\bPO\b/g, "采购单")}</div><p className="mt-1 break-all text-[11px] text-slate-400">{draft.id} · {timestamp(draft.created_at)} · {draft.created_by}</p></div><Badge tone={draft.status === "pending_approval" ? "amber" : draft.status === "executed" ? "emerald" : "slate"}>{draftLabels[draft.status] || draft.status}</Badge></div>
+        return <article key={draft.id} id={"purchase-draft-" + draft.id} className={"rounded-xl border border-slate-200 p-4 " + (highlightRef === draft.id ? "ring-2 ring-indigo-500" : "")}><div className="mb-3 flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><div className="text-sm font-semibold">{draft.title.replace(/\bPO\b/g, "采购单")}</div><p className="mt-1 break-all text-[11px] text-slate-400">{draft.id} · {timestamp(draft.created_at)} · {draft.created_by}</p></div><Badge tone={draft.status === "pending_approval" ? "amber" : draft.status === "executed" ? "emerald" : "slate"}>{draftLabels[draft.status] || draft.status}</Badge></div>
           {draft.status === "pending_approval" && draft.action_type === "create_purchase_order" ? <PurchaseDraftApproval
             draft={{ draft_id: draft.id, action_type: draft.action_type, status: draft.status, title: draft.title, request_key: draft.request_key, graph_thread_id: draft.graph_thread_id, payload: draft.payload }}
             procurementMeta={meta} canApprove={canApprove} onExecuted={onExecuted} onOpenPO={onOpenPO} /> : <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500"><span>{draft.executed_ref_id ? `已生成采购单 ${draft.executed_ref_id}` : draft.status === "expired" ? "草稿已过期，请重新运行补货分析。" : draft.status === "rejected" ? "人工已驳回，关联建议可重新处理。" : "历史草稿记录"}</span>{po && <Button variant="outline" size="sm" onClick={() => onOpenPO(po.id)}>查看采购单详情 →</Button>}</div>}

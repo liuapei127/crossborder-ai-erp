@@ -28,7 +28,9 @@ from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import func, select
 
+from app.ai.agents.sales_ads.ad_optimization import profit_stock
 from app.ai.agents.sales_ads.ad_optimization.contracts import PlannerDecision
+from app.ai.agents.sales_ads.ad_optimization.render import _decision_summary
 from app.ai.graphs import ad_optimization_graph as graph_mod
 from app.core.config import settings
 from app.core.database import SessionLocal
@@ -102,6 +104,12 @@ def test_demo_question_520_over_1132_acos_and_a100_stockout_readonly():
 
     camps = {c["campaign_id"]: c for c in analysis["campaigns"]}
     a100 = camps["cmp-a100"]
+    assert len(res["summary"]) <= 80 and "\n" not in res["summary"]
+    assert "SKU-A100" in res["summary"] and "下调" in res["summary"]
+    assert "45.94" not in res["summary"] and "1132" not in res["summary"]
+    assert analysis["run_meta"]["prompt_version"] == "ad-opt-v3"
+    assert _decision_summary(analysis["campaigns"], "花费 9999 USD，ACOS 99%") == res["summary"].removeprefix("【演示数据】")
+    assert "补齐" in _decision_summary([], "")
     assert a100["waste_rank"] == 1
     assert a100["spend"] == 392.0 and a100["attributed_sales"] == 616.0 and a100["acos_pct"] == 63.64
     assert a100["inventory"]["current_stock_risk"] == "critical"
@@ -388,6 +396,46 @@ def test_cross_currency_and_cross_window_separation():
     assert "多个币种" in notes and "多个归因窗口" in notes
 
 
+def test_fixed_demo_inventory_clock_and_low_stock_block():
+    # The MySQL demo was installed on Dec 14 but replays the Dec 11 inventory day.
+    updated = datetime(2026, 12, 14, 4, 13, 53)
+    with SessionLocal() as db:
+        db.get(InventoryBalance, "inv-a100-fba").updated_at = updated
+        db.commit()
+    with patch.object(profit_stock, "datetime", wraps=datetime) as clock:
+        clock.now.return_value = datetime(2027, 1, 10, tzinfo=timezone.utc)
+        response = post_ai("ad_diagnosis", ADMIN, {
+            "store_id": US, "sku_code": "SKU-A100", "extra": {"analysis_mode": "quick"},
+        })
+    assert response["answer_status"] == "answered"
+    assert response["ad_analysis"]["campaigns"]
+    for campaign in response["ad_analysis"]["campaigns"]:
+        stock = campaign["inventory"]
+        assert stock["is_stale"] is False and stock["stale_reason"] is None
+        assert stock["updated_at"].startswith(updated.isoformat())
+        assert stock["current_stock_risk"] == "critical"
+        assert stock["allow_scale_up"] is False
+
+
+def test_inventory_clock_boundaries(monkeypatch):
+    day = date(2026, 12, 11)
+    stale = profit_stock._is_inventory_stale
+    assert stale(None, day)[0]
+    assert not stale(datetime(2026, 12, 9), day)[0]
+    assert stale(datetime(2026, 12, 8), day)[0]
+
+    now = datetime(2026, 12, 17, 12, tzinfo=timezone.utc)
+    with patch.object(profit_stock, "datetime", wraps=datetime) as clock:
+        clock.now.return_value = now
+        monkeypatch.setattr(profit_stock.procurement, "uses_fixed_inventory_date", lambda: False)
+        assert not stale(now - timedelta(hours=72), day)[0]
+        assert stale(now - timedelta(hours=72, seconds=1), day)[0]
+
+        monkeypatch.setattr(settings, "demo_mode", False)
+        assert not stale(now - timedelta(hours=48), day)[0]
+        assert stale(now - timedelta(hours=48, seconds=1), day)[0]
+
+
 def test_stale_inventory_and_historical_stockout_distinction():
     """Stale inventory blocks scale-up; historical zero-sale streak is separated from current healthy stock."""
     with SessionLocal() as db:
@@ -415,6 +463,7 @@ def test_stale_inventory_and_historical_stockout_distinction():
     camps = {c["campaign_id"]: c for c in res["ad_analysis"]["campaigns"]}
     a300 = camps["cmp-a300"]
     assert a300["inventory"]["is_stale"] is True
+    assert "过期" in res["summary"]
     assert a300["inventory"]["allow_scale_up"] is False
     assert next(a for a in a300["alternatives"] if a["action_type"] == "scale_up")["feasibility"] == "blocked"
 
@@ -560,7 +609,7 @@ def test_langgraph_autonomous_tool_selection_and_fallbacks():
                 decision="finish",
                 evidence_ids=eids,
                 selected_action_codes=payload["available_action_codes"][:2],
-                focus_note="优先针对 A100 低库存控流并否掉零转化搜索词。",
+                focus_note="优先复核 SKU-A100 的零转化搜索词，加投前先更新库存。",
             ),
             "qwen:mock-model",
         )
@@ -572,6 +621,7 @@ def test_langgraph_autonomous_tool_selection_and_fallbacks():
     meta = res["ad_analysis"]["run_meta"]
     assert meta["run_mode"] == "model"
     assert meta["model_used"] == "qwen:mock-model"
+    assert res["summary"] == "【演示数据】优先复核 SKU-A100 的零转化搜索词，加投前先更新库存。"
     assert meta["rounds"] == 1
     assert meta["model_calls"] == 2
     assert meta["tools_called"] == ["inspect_ad_keywords", "inspect_ad_inventory_eta"]

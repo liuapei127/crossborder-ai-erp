@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.ai import memory
+from app.ai.copilot import facts
 from app.core.config import settings
 from app.core.database import SessionLocal
 from app.main import app
@@ -66,6 +67,21 @@ def test_copilot_history_lists_and_restores_sessions(client):
     cleared = client.delete("/api/ai/chat/session/history-a", headers=ADMIN)
     assert cleared.status_code == 200
     assert client.get("/api/ai/chat/sessions/history-a", headers=ADMIN).status_code == 200
+
+
+def test_chat_audits_long_fallback_reason(client, monkeypatch):
+    # Exercise the model fallback, even when a stock-only query has a local renderer.
+    monkeypatch.setattr(facts, "bounded_summary", lambda *_: None)
+    # A demo-only channel cannot run in the test environment.
+    monkeypatch.setattr(settings, "model_channel", "bailian_demo")
+    monkeypatch.setattr(settings, "llm_base_url", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+    chat(client, ADMIN, "为什么 SKU-A100 近期利润下降？", "fallback-history")
+    result = chat(client, ADMIN, "那它的库存够卖几天？", "fallback-history")
+    assert settings.channel_status in result["model_used"]
+    with SessionLocal() as db:
+        row = db.scalar(select(AIAnalysis).where(AIAnalysis.trace_id == result["trace_id"]))
+        assert row.model_name == "deterministic-fallback"
+        assert json.loads(row.response_json)["model_used"] == result["model_used"]
 
 
 def test_copilot_history_filters_role_and_ignores_malformed_rows(client):

@@ -1,15 +1,15 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { DiagnosisReport } from "@/components/ai/DiagnosisReport";
+import { AdDecisionBrief, campaignAdvice, campaignKey } from "./AdDecisionBrief";
 import {
   AlertTriangle,
-  ArrowRight,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  GitBranch,
+  Info,
   Lock,
   ShieldAlert,
   Sparkles,
-  Table2,
   X,
 } from "lucide-react";
 import {
@@ -17,7 +17,7 @@ import {
   fmtPct,
   type AIScenarioResponse,
 } from "@/lib/api";
-import { Badge, Button, Card, CardContent, CardHeader, erpInputClass, erpSelectClass } from "@/components/ui/primitives";
+import { Badge, Button, Card, CardContent, CardHeader, erpSelectClass } from "@/components/ui/primitives";
 import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 
 export interface AdTypeSubtotal {
@@ -292,10 +292,23 @@ export interface AdOptimizationPayload {
   };
 }
 
-const PRESET_QUESTIONS = [
-  "美国站哪些活动浪费预算？如果 A100 快断货还该加投吗？",
-  "哪些活动 ACOS 高于盈亏平衡线，哪些可以维持或放量？",
-  "哪些买家搜索词满足否词条件，小样本词是否已保护？",
+export const defaultAdQuestion = "请分析所选范围的广告表现，找出浪费预算和可能断货的商品，并按优先级给出投放建议。";
+const PRESET_QUESTIONS: { label: string; question: string }[] = [
+  { label: "综合投放诊断", question: defaultAdQuestion },
+  {
+    label: "预算浪费排查",
+    question: "哪些广告或搜索词花费高、转化低？请列出浪费预算的依据和调整建议。",
+  },
+  { label: "库存与断货风险", question: "结合可售库存和在途到货时间，哪些商品有断货风险？是否适合继续加投？" },
+  {
+    label: "盈亏平衡对比",
+    question: "哪些活动 ACOS 高于盈亏平衡线，哪些可以维持或放量？",
+  },
+  {
+    label: "否词与小样本",
+    question: "哪些买家搜索词满足否词条件，小样本词是否已保护？",
+  },
+  { label: "自定义问题", question: "" },
 ];
 
 const FEASIBILITY_META: Record<
@@ -304,17 +317,18 @@ const FEASIBILITY_META: Record<
 > = {
   recommended: { label: "优先推荐", tone: "indigo" },
   viable: { label: "备选可行", tone: "emerald" },
-  not_meaningful: { label: "控耗/放量意义有限", tone: "amber" },
+  not_meaningful: { label: "意义有限", tone: "amber" },
   blocked: { label: "已拦截", tone: "rose" },
 };
 
 const RUN_MODE_LABEL: Record<"model" | "rules" | "partial", { label: string; tone: "emerald" | "indigo" | "amber" }> = {
   model: { label: "Qwen 自主取证", tone: "emerald" },
-  rules: { label: "确定性规则核算", tone: "indigo" },
+  rules: { label: "规则核算", tone: "indigo" },
   partial: { label: "部分降级", tone: "amber" },
 };
 
 interface AdDecisionPanelProps {
+  preview?: React.ReactNode;
   result: AIScenarioResponse | null;
   loading: boolean;
   error: string | null;
@@ -324,7 +338,7 @@ interface AdDecisionPanelProps {
   onModeChange: (m: "auto" | "quick") => void;
   scopeLabel: string;
   canWriteAds: boolean;
-  onRun: (override?: { campaignId?: string; skuCode?: string; question?: string }) => void;
+  onRun: () => void;
   onClose?: () => void;
   onPrefillBudget: (prefill: BudgetDraftPrefill, traceId: string) => void;
   onSubmitNegative: (payload: {
@@ -335,11 +349,13 @@ interface AdDecisionPanelProps {
   }) => Promise<void>;
 }
 
-function campaignKey(c: CampaignDecision) {
-  return JSON.stringify([c.store_id, c.campaign_id, c.currency, c.attribution_window]);
+function conciseLine(text: string, max = 56): string {
+  const first = text.split(/[；。\n]/)[0]?.trim() || text.trim();
+  return first.length > max ? `${first.slice(0, max)}…` : first;
 }
 
 export function AdDecisionPanel({
+  preview,
   result,
   loading,
   error,
@@ -355,18 +371,154 @@ export function AdDecisionPanel({
   onSubmitNegative,
 }: AdDecisionPanelProps) {
   const analysis = result?.ad_analysis || null;
-  const campaigns = analysis?.campaigns || [];
+  const [editing, setEditing] = useState(false);
+  useEffect(() => { setEditing(false); }, [result?.trace_id]);
+
+  return (
+    <Card className="border-slate-200/90 bg-white shadow-[0_2px_12px_rgba(15,23,42,0.05)]">
+      {/* 1. Clean Header */}
+      <CardHeader className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-white px-5 py-3.5">
+        <div className="flex items-center gap-3">
+          <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600">
+            <Sparkles className="h-4 w-4" />
+          </span>
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold tracking-tight text-slate-900">
+                {analysis ? "本次诊断" : "确认投放范围与问题"}
+              </span>
+              {analysis && (
+                <Badge tone={RUN_MODE_LABEL[analysis.run_meta.run_mode].tone}>
+                  {RUN_MODE_LABEL[analysis.run_meta.run_mode].label}
+                </Badge>
+              )}
+            </div>
+            <div className="mt-0.5 text-xs text-slate-500">
+              诊断范围：{scopeLabel}
+              {result?.data_as_of ? ` · 统计窗口 ${result.data_as_of}` : ""}
+            </div>
+          </div>
+        </div>
+        {onClose && (
+          <Button size="sm" variant="ghost" aria-label="收起决策台" onClick={onClose}>
+            <X className="h-4 w-4" />
+          </Button>
+        )}
+      </CardHeader>
+
+      <CardContent className="space-y-6 p-5">
+        {result && <div className="flex flex-wrap items-center gap-3 text-sm">
+          <span className="min-w-0 flex-1">{question}</span>
+          <Button size="sm" variant="outline" onClick={()=>setEditing(!editing)}>{editing ? "收起条件" : "修改条件"}</Button>
+          {!editing && <Button size="sm" disabled={loading} onClick={onRun}>重新诊断</Button>}
+        </div>}
+        <fieldset hidden={!!result && !editing} disabled={loading} className="min-w-0 space-y-3">
+          <legend className="text-sm font-semibold text-slate-900">诊断目标</legend>
+          <div className="flex flex-wrap gap-2">
+            {PRESET_QUESTIONS.map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                aria-pressed={item.question ? question === item.question : !PRESET_QUESTIONS.some((p) => p.question && p.question === question)}
+                className="rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-700 hover:border-indigo-300 aria-pressed:border-indigo-500 aria-pressed:bg-indigo-50 aria-pressed:font-semibold aria-pressed:text-indigo-800"
+                onClick={() => {
+                  onQuestionChange(item.question);
+                  document.getElementById("ad-diagnosis-question")?.focus();
+                }}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+          <label htmlFor="ad-diagnosis-question" className="block text-sm font-medium text-slate-800">
+            本次诊断问题（可编辑）
+          </label>
+          <textarea
+              id="ad-diagnosis-question"
+              aria-label="广告诊断问题"
+              value={question}
+              maxLength={600}
+              rows={3}
+              onChange={(e) => onQuestionChange(e.target.value)}
+              placeholder="例如：哪些搜索词有点击却没有带来订单？"
+              className="block w-full resize-y rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm leading-6 text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
+            />
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="mr-auto text-xs text-slate-600">
+              {analysisMode === "quick" ? "快速模式按固定规则核算，不使用 AI 自主取证。" : "选择目标只会填入问题。"}
+              诊断不会修改广告预算。
+            </span>
+            <select
+              aria-label="广告诊断模式"
+              value={analysisMode}
+              onChange={(e) => onModeChange(e.target.value as "auto" | "quick")}
+              className={`${erpSelectClass} w-36`}
+            >
+              <option value="auto">自主取证 (Qwen)</option>
+              <option value="quick">快速规则核算</option>
+            </select>
+            <Button size="sm" disabled={loading || !question.trim()} onClick={() => onRun()}>
+              <Sparkles className="h-3.5 w-3.5" />
+              {loading ? "诊断中…" : result ? "重新诊断" : "开始诊断"}
+            </Button>
+          </div>
+        </fieldset>
+
+        {loading && (preview ??
+          <div className="flex items-center gap-2.5 rounded-xl border border-indigo-200/80 bg-indigo-50/40 px-4 py-3 text-xs text-indigo-900">
+            <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-600" />
+            <span role="status">正在{analysisMode === "quick" ? "按规则核算" : "分析"}所选范围内的广告数据，请稍候…</span>
+          </div>
+        )}
+
+        {error && (
+          <div role="alert" className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        {result && analysis && (
+          <AdDecisionReport key={result.trace_id} result={result} analysis={analysis}
+            actions={canWriteAds ? {onPrefillBudget, onSubmitNegative} : undefined}/>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+export function AdDecisionReport({result, analysis, actions}: {
+  result: AIScenarioResponse;
+  analysis: AdOptimizationPayload;
+  actions?: Pick<AdDecisionPanelProps, "onPrefillBudget" | "onSubmitNegative">;
+}) {
+  const campaigns = analysis.campaigns;
   const [activeCampId, setActiveCampId] = useState<string>("");
   const [selectedNegIds, setSelectedNegIds] = useState<string[]>([]);
   const [submittingNeg, setSubmittingNeg] = useState(false);
-  const [showEvidence, setShowEvidence] = useState(false);
+  const [showAllAlts, setShowAllAlts] = useState(false);
+  const [showCaliber, setShowCaliber] = useState(false);
+  const decision = useRef<HTMLElement>(null);
+  const keywords = useRef<HTMLDivElement>(null);
+  const calculation = useRef<HTMLDetailsElement>(null);
+
+  function review(campaign: CampaignDecision, target: "decision" | "keywords" | "calculation") {
+    setActiveCampId(campaignKey(campaign));
+    requestAnimationFrame(() => {
+      if (target === "calculation" && calculation.current) calculation.current.open = true;
+      const section = { decision, keywords, calculation }[target].current;
+      section?.focus({ preventScroll: true });
+      section?.scrollIntoView({ block: "start" });
+    });
+  }
 
   useEffect(() => {
     const first = campaigns[0] ? campaignKey(campaigns[0]) : "";
     setActiveCampId((prev) => (campaigns.some((c) => campaignKey(c) === prev) ? prev : first));
     setSelectedNegIds([]);
-    setShowEvidence(false);
-  }, [result?.trace_id]);
+    setShowAllAlts(false);
+    setShowCaliber(false);
+  }, [result.trace_id]);
 
   const activeCamp = campaigns.find((c) => campaignKey(c) === activeCampId) || campaigns[0] || null;
 
@@ -376,15 +528,16 @@ export function AdDecisionPanel({
       return;
     }
     setSelectedNegIds(activeCamp.negative_candidates.map((k) => k.keyword_id));
-  }, [activeCamp, result?.trace_id]);
+    setShowAllAlts(false);
+  }, [activeCamp, result.trace_id]);
 
   async function handleConfirmNegative() {
-    if (!activeCamp || !selectedNegIds.length || !result) return;
+    if (!activeCamp || !selectedNegIds.length || !actions) return;
     setSubmittingNeg(true);
     try {
       const sortedIds = [...selectedNegIds].sort();
       const key = `neg-${result.trace_id}-${activeCamp.campaign_id}-${sortedIds.join("_")}`.slice(0, 80);
-      await onSubmitNegative({
+      await actions.onSubmitNegative({
         campaignId: activeCamp.campaign_id,
         keywordIds: sortedIds,
         reason:
@@ -397,349 +550,363 @@ export function AdDecisionPanel({
     }
   }
 
+  const caliberNotes = [
+    ...analysis.data_freshness_notes,
+    ...analysis.currency_groups.map((g) => g.attribution_maturity_note).filter(Boolean),
+    ...analysis.currency_groups.flatMap((g) => g.zero_denominator_notes),
+  ];
+
   return (
-    <Card className="border-indigo-200/90 bg-white shadow-[0_2px_10px_rgba(30,41,59,0.05)]">
-      <CardHeader className="flex flex-wrap items-center justify-between gap-2 bg-slate-50/80">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-indigo-200 bg-white text-indigo-600">
-            <Sparkles className="h-4 w-4" />
-          </span>
-          <div>
-            <div className="flex flex-wrap items-center gap-1.5 text-sm font-semibold text-slate-900">
-              <span>Agent 05 · AI 广告投手决策台</span>
-              <Badge tone="amber">演示数据</Badge>
-              <Badge tone="slate">分析默认只读</Badge>
-              {analysis && (
-                <Badge tone={RUN_MODE_LABEL[analysis.run_meta.run_mode].tone}>
-                  {RUN_MODE_LABEL[analysis.run_meta.run_mode].label}
-                </Badge>
-              )}
-            </div>
-            <div className="text-[11px] text-slate-500">当前范围：{scopeLabel}</div>
-          </div>
+    <DiagnosisReport result={result} detailLabel="活动与优化"
+      lead={open=><AdDecisionBrief summary={result.summary} campaigns={campaigns}
+        onReview={(campaign,target)=>{open();review(campaign,target)}}/>}
+      notices={<>
+      {/* Critical banners only (degradation / restricted permission) */}
+      {analysis.run_meta.fallback_reason && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs text-amber-900">
+          <span className="font-semibold">已切换规则核算：</span>
+          {analysis.run_meta.fallback_reason}
         </div>
-        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
-          {result && (
-            <>
-              <span className="rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-slate-700">
-                {result.model_used}
-              </span>
-              <span className="rounded border border-slate-200 bg-white px-2 py-0.5 tabular-nums">
-                截至 {result.data_as_of}
-              </span>
-              <span className="rounded border border-slate-200 bg-white px-2 py-0.5 font-mono">
-                {result.trace_id}
-              </span>
-            </>
-          )}
-          {onClose && (
-            <Button size="sm" variant="ghost" aria-label="收起决策台" onClick={onClose}>
-              <X className="h-3.5 w-3.5" />
-            </Button>
-          )}
-        </div>
-      </CardHeader>
+      )}
 
-      <CardContent className="space-y-4">
-        {/* Controls & Question Bar */}
-        <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
-          <div className="flex flex-wrap items-end gap-2">
-            <label className="min-w-[220px] flex-1 space-y-1 text-xs">
-              <span className="font-medium text-slate-700">投放诊断问题（仅作业务提问，不突破岗位权限）</span>
-              <input
-                aria-label="广告诊断问题"
-                value={question}
-                maxLength={600}
-                onChange={(e) => onQuestionChange(e.target.value)}
-                placeholder="例如：美国站哪些活动浪费预算？如果 A100 快断货还该加投吗？"
-                className={erpInputClass}
-              />
-            </label>
-            <label className="w-36 space-y-1 text-xs">
-              <span className="font-medium text-slate-700">运行模式</span>
-              <select
-                aria-label="广告诊断模式"
-                value={analysisMode}
-                onChange={(e) => onModeChange(e.target.value as "auto" | "quick")}
-                className={`${erpSelectClass} w-full`}
+      {analysis.profit_visibility === "restricted" && (
+        <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-600">
+          <Lock className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+          <span>当前岗位隐藏成本与盈亏平衡数值，仅展示广告效率与授权库存。</span>
+        </div>
+      )}
+
+      </>}
+      overview={()=> <div className="mt-4">
+      {analysis.currency_groups.length > 0 && (
+        <section className="space-y-2.5">
+          <div
+            className={`grid gap-4 ${
+              analysis.currency_groups.length === 1 ? "grid-cols-1" : "grid-cols-1 lg:grid-cols-2"
+            }`}
+          >
+            {analysis.currency_groups.map((g) => (
+              <div
+                key={g.group_key}
+                className="rounded-xl border border-slate-200/90 bg-slate-50/60 px-5 py-4"
               >
-                <option value="auto">自主取证 (Qwen)</option>
-                <option value="quick">快速规则核算</option>
-              </select>
-            </label>
-            <Button size="sm" disabled={loading} onClick={() => onRun()}>
-              <Sparkles className="h-3.5 w-3.5" />
-              {loading ? "诊断中…" : "开始诊断"}
-            </Button>
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            {PRESET_QUESTIONS.map((q) => (
-              <button
-                key={q}
-                type="button"
-                className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-600 transition hover:border-indigo-300 hover:text-indigo-700"
-                onClick={() => {
-                  onQuestionChange(q);
-                  onRun({ question: q });
-                }}
-              >
-                {q}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {loading && (
-          <div className="flex items-center gap-2.5 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3.5 text-xs text-indigo-900">
-            <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-indigo-600" />
-            <span>正在聚合授权站点广告事实，并按权限联动库存、盈亏平衡与搜索词保护规则…</span>
-          </div>
-        )}
-
-        {error && (
-          <div role="alert" className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
-            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-            <span>{error}</span>
-          </div>
-        )}
-
-        {result && analysis && (
-          <>
-            {/* Degradation / Permission / Freshness Banners */}
-            {analysis.run_meta.fallback_reason && (
-              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
-                <div className="font-semibold">模型降级提示：{analysis.run_meta.fallback_reason}</div>
-                {analysis.run_meta.unfinished_items.length > 0 && (
-                  <div className="mt-1 text-[11px]">
-                    未完成项：{analysis.run_meta.unfinished_items.join("；")}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold text-slate-900">{g.store_name}</span>
+                    <Badge tone="indigo">{g.currency}</Badge>
+                    <Badge tone="slate">{g.attribution_window}</Badge>
                   </div>
-                )}
-              </div>
-            )}
-
-            {analysis.profit_visibility === "restricted" && (
-              <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700">
-                <Lock className="h-3.5 w-3.5 shrink-0 text-slate-500" />
-                <span>
-                  当前岗位无成本与贡献利润明细权限，已隐藏盈亏平衡 ACOS 及利润数值，仅基于广告效率和授权库存提供决策参考。
-                </span>
-              </div>
-            )}
-
-            {analysis.data_freshness_notes.length > 0 && (
-              <div className="rounded-lg border border-amber-200/80 bg-amber-50/60 px-3.5 py-2 text-xs text-amber-900">
-                {analysis.data_freshness_notes.join("；")}
-              </div>
-            )}
-
-            {/* 1. Currency & Attribution Window Groups */}
-            {analysis.currency_groups.length > 0 && (
-              <section className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-slate-700">
-                  <span>同店铺 / 同币种 / 同归因窗口聚合总览</span>
-                  <span className="font-normal text-slate-500">先汇总分子分母再求 ACOS / ROAS，绝不跨币种或跨窗口混算</span>
-                </div>
-                <div className="grid gap-3 md:grid-cols-2">
-                  {analysis.currency_groups.map((g) => (
-                    <div key={g.group_key} className="rounded-xl border border-slate-200 bg-slate-50/50 p-3.5 text-xs">
-                      <div className="flex flex-wrap items-center justify-between gap-1.5">
-                        <span className="font-semibold text-slate-900">{g.store_name}</span>
-                        <div className="flex items-center gap-1.5">
-                          <Badge tone="indigo">{g.currency}</Badge>
-                          <Badge tone="slate">{g.attribution_window}</Badge>
-                        </div>
-                      </div>
-                      <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4 tabular-nums">
-                        <div>
-                          <div className="text-[11px] text-slate-500">总花费</div>
-                          <div className="font-semibold text-slate-900">{fmtMoney(g.spend, g.currency)}</div>
-                        </div>
-                        <div>
-                          <div className="text-[11px] text-slate-500">归因销售</div>
-                          <div className="font-semibold text-slate-900">{fmtMoney(g.attributed_sales, g.currency)}</div>
-                        </div>
-                        <div>
-                          <div className="text-[11px] text-slate-500">ACOS</div>
-                          <div className="font-semibold text-indigo-700">{fmtPct(g.acos_pct, 2)}</div>
-                        </div>
-                        <div>
-                          <div className="text-[11px] text-slate-500">ROAS</div>
-                          <div className="font-semibold text-slate-900">{g.roas ?? "—"}</div>
-                        </div>
-                      </div>
-                      {g.ad_type_subtotals.length > 0 && (
-                        <div className="mt-2 flex flex-wrap gap-1.5 border-t border-slate-200/80 pt-2 text-[11px] text-slate-600 tabular-nums">
-                          {g.ad_type_subtotals.map((st) => (
-                            <span key={st.ad_type} className="rounded bg-white px-2 py-0.5 border border-slate-200">
-                              <b>{st.ad_type}</b>: {fmtMoney(st.spend, g.currency)} / {fmtMoney(st.attributed_sales, g.currency)} · ACOS {fmtPct(st.acos_pct, 2)}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                      <div className="mt-2 text-[11px] text-slate-500">{g.attribution_maturity_note}</div>
-                      {g.zero_denominator_notes.length > 0 && (
-                        <div className="mt-1 text-[11px] text-amber-800">{g.zero_denominator_notes.join("；")}</div>
-                      )}
+                  {g.ad_type_subtotals.length > 1 && (
+                    <div className="flex flex-wrap gap-1.5 text-[11px] text-slate-500 tabular-nums">
+                      {g.ad_type_subtotals.map((st) => (
+                        <span
+                          key={st.ad_type}
+                          className="rounded-md border border-slate-200/80 bg-white px-2 py-0.5"
+                        >
+                          <b className="text-slate-700">{st.ad_type}</b> · ACOS {fmtPct(st.acos_pct, 2)}
+                        </span>
+                      ))}
                     </div>
-                  ))}
-                </div>
-              </section>
-            )}
-
-            {/* 2. Multi-Campaign Ranking Table */}
-            {campaigns.length > 0 ? (
-              <section className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-semibold text-slate-700">
-                    活动优先级排名（共 {campaigns.length} 个 · 点击行下钻单活动决策）
-                  </span>
-                  <span className="text-[11px] text-slate-500">按浪费/风险优先排序</span>
-                </div>
-                <div className="overflow-x-auto rounded-xl border border-slate-200">
-                  <ResponsiveTable className="w-full min-w-[780px] text-left text-xs">
-                    <thead className="bg-slate-50 text-slate-600">
-                      <tr>
-                        <th className="px-3 py-2">#</th>
-                        <th className="px-3 py-2">活动 / SKU</th>
-                        <th className="px-3 py-2 text-right">花费 / 归因销售</th>
-                        <th className="px-3 py-2 text-right">ACOS (上期)</th>
-                        <th className="px-3 py-2 text-right">日预算 / 利用率</th>
-                        <th className="px-3 py-2 text-right">盈亏平衡 ACOS</th>
-                        <th className="px-3 py-2 text-right">FBA 覆盖</th>
-                        <th className="px-3 py-2">首选建议</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {campaigns.map((c) => {
-                        const selected = activeCamp === c;
-                        return (
-                          <tr
-                            key={campaignKey(c)}
-                            onClick={() => setActiveCampId(campaignKey(c))}
-                            className={`cursor-pointer transition ${
-                              selected ? "bg-indigo-50/70" : "hover:bg-slate-50/70"
-                            }`}
-                          >
-                            <td className="px-3 py-2.5 font-mono font-semibold text-slate-500">#{c.waste_rank}</td>
-                            <td className="px-3 py-2.5">
-                              <div className="font-semibold text-slate-900">{c.campaign_name}</div>
-                              <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-500">
-                                <Badge tone="indigo">{c.ad_type}</Badge>
-                                <span className="font-mono">{c.sku_code}</span>
-                                <span>{c.attribution_window}</span>
-                              </div>
-                            </td>
-                            <td className="px-3 py-2.5 text-right tabular-nums">
-                              <div>{fmtMoney(c.spend, c.currency)}</div>
-                              <div className="text-[11px] text-slate-500">{fmtMoney(c.attributed_sales, c.currency)}</div>
-                            </td>
-                            <td className="px-3 py-2.5 text-right tabular-nums">
-                              <Badge tone={c.severity === "high" ? "rose" : c.severity === "medium" ? "amber" : "emerald"}>
-                                {c.acos_pct !== null ? fmtPct(c.acos_pct, 2) : c.spend === null ? "缺少数据" : "零销售"}
-                              </Badge>
-                              <div className="mt-0.5 text-[11px] text-slate-500">
-                                上期 {c.prev_acos_pct !== null ? fmtPct(c.prev_acos_pct, 2) : "—"}
-                              </div>
-                            </td>
-                            <td className="px-3 py-2.5 text-right tabular-nums">
-                              <div>{fmtMoney(c.daily_budget, c.currency)}</div>
-                              <div className="text-[11px] text-slate-500">
-                                利用率 {c.budget_utilization_pct !== null ? fmtPct(c.budget_utilization_pct, 1) : "—"}
-                              </div>
-                            </td>
-                            <td className="px-3 py-2.5 text-right tabular-nums">
-                              {c.break_even.status === "estimated" ? (
-                                <>
-                                  <div className="font-semibold text-slate-900">
-                                    {fmtPct(c.break_even.break_even_acos_pct, 2)}
-                                  </div>
-                                  <div
-                                    className={`text-[11px] ${
-                                      c.break_even.profitable_under_pre_ad ? "text-emerald-700" : "text-rose-600"
-                                    }`}
-                                  >
-                                    {c.break_even.profitable_under_pre_ad ? "仍有空间" : "已穿透"}
-                                  </div>
-                                </>
-                              ) : c.break_even.status === "restricted" ? (
-                                <Badge tone="slate">权限隐藏</Badge>
-                              ) : (
-                                <Badge tone="amber">口径缺口</Badge>
-                              )}
-                            </td>
-                            <td className="px-3 py-2.5 text-right tabular-nums">
-                              {c.inventory.visibility === "visible" ? (
-                                <>
-                                  <span
-                                    className={
-                                      c.inventory.current_stock_risk === "critical"
-                                        ? "font-bold text-rose-600"
-                                        : "font-medium text-slate-800"
-                                    }
-                                  >
-                                    {c.inventory.fba_cover_days !== null ? `${c.inventory.fba_cover_days} 天` : "—"}
-                                  </span>
-                                  {c.inventory.is_stale && <div className="text-[10px] text-amber-700">库存过期</div>}
-                                </>
-                              ) : (
-                                <Badge tone="slate">受限</Badge>
-                              )}
-                            </td>
-                            <td className="px-3 py-2.5">
-                              <div className="flex flex-wrap items-center gap-1">
-                                <Badge tone={c.priority === "P0" ? "rose" : c.priority === "P1" ? "indigo" : "slate"}>
-                                  {c.priority}
-                                </Badge>
-                                <span className="font-medium text-slate-800">{c.recommended_action_label}</span>
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </ResponsiveTable>
-                </div>
-              </section>
-            ) : (
-              <div className="rounded-xl border border-dashed border-slate-200 p-4 text-center text-xs text-slate-500">
-                当前筛选范围暂无匹配的广告活动，请切换店铺、广告类型或时间周期后重试。
-              </div>
-            )}
-
-            {/* 3. Single Campaign Drilldown: Profit, Stock, 4 Alternatives & Human-Confirmed Draft Prefill */}
-            {activeCamp && (
-              <section className="space-y-3 rounded-xl border border-indigo-200/80 bg-indigo-50/20 p-4">
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900">
-                      <span>单活动下钻 · {activeCamp.campaign_name} · {activeCamp.attribution_window}</span>
-                      <Badge tone="indigo">{activeCamp.ad_type}</Badge>
-                      <Badge tone="slate">{activeCamp.sku_code}</Badge>
-                      <Badge tone={activeCamp.priority === "P0" ? "rose" : activeCamp.priority === "P1" ? "indigo" : "slate"}>
-                        {activeCamp.priority} · 建议 {activeCamp.review_after_days} 天后复查
-                      </Badge>
-                    </div>
-                    <p className="mt-1 text-xs text-slate-600">{activeCamp.budget_utilization_note}</p>
-                  </div>
-                  {canWriteAds && activeCamp.prefill_budget_draft && (
-                    <Button
-                      size="sm"
-                      onClick={() => onPrefillBudget(activeCamp.prefill_budget_draft!, result.trace_id)}
-                    >
-                      确认并预填预算调整草稿
-                    </Button>
                   )}
                 </div>
 
-                {/* Profit & Inventory Linkage Side-by-Side */}
-                <div className="grid gap-3 lg:grid-cols-2">
-                  {/* Break-even Card */}
-                  <div className="rounded-lg border border-slate-200 bg-white p-3.5 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-slate-900">广告前贡献空间与盈亏平衡 ACOS</span>
+                <div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-4 tabular-nums">
+                  <div>
+                    <div className="text-xs text-slate-500">广告花费</div>
+                    <div className="mt-1 text-lg font-semibold text-slate-900">
+                      {fmtMoney(g.spend, g.currency)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-slate-500">广告归因销售额</div>
+                    <div className="mt-1 text-lg font-semibold text-slate-900">
+                      {fmtMoney(g.attributed_sales, g.currency)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-slate-500">广告成本占比 ACOS</div>
+                    <div className="mt-1 text-lg font-semibold text-indigo-700">
+                      {fmtPct(g.acos_pct, 2)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-slate-500">广告支出回报率 ROAS</div>
+                    <div className="mt-1 text-lg font-semibold text-slate-900">
+                      {g.roas ?? "—"}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Single quiet expandable line for data freshness / attribution maturity */}
+          {caliberNotes.length > 0 && (
+            <div className="rounded-lg bg-slate-50/80 px-3.5 py-2 text-xs text-slate-500">
+              <button
+                type="button"
+                onClick={() => setShowCaliber((v) => !v)}
+                className="flex w-full items-center justify-between gap-2 text-left hover:text-slate-800"
+              >
+                <span className="flex items-center gap-1.5 truncate">
+                  <Info className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  <span className="truncate">
+                    口径提示：{conciseLine(caliberNotes[0], 68)}
+                    {caliberNotes.length > 1 ? `（共 ${caliberNotes.length} 条）` : ""}
+                  </span>
+                </span>
+                <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-indigo-600">
+                  {showCaliber ? "收起" : "详情"}
+                  {showCaliber ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                </span>
+              </button>
+              {showCaliber && (
+                <ul className="mt-2 space-y-1 border-t border-slate-200/70 pt-2 text-[11px] leading-relaxed text-slate-600">
+                  {caliberNotes.map((n, i) => (
+                    <li key={i}>· {n}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
+      </div>}>
+      <div className="space-y-6">
+      {campaigns.length > 0 ? (
+        <section className="space-y-2.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-semibold text-slate-800">
+              广告活动对比（{campaigns.length}）
+            </span>
+            <span className="text-slate-400">按风险排序 · 点击行查看决策</span>
+          </div>
+          <div className="overflow-x-auto rounded-xl border border-slate-200/90">
+            <ResponsiveTable className="w-full min-w-[620px] text-left text-xs">
+              <thead className="bg-slate-50/90 text-slate-500">
+                <tr>
+                  <th className="px-3.5 py-2.5 font-medium">活动 / SKU</th>
+                  <th className="px-3.5 py-2.5 text-right font-medium">ACOS</th>
+                  <th className="px-3.5 py-2.5 text-right font-medium">预估盈亏平衡 ACOS</th>
+                  <th className="px-3.5 py-2.5 text-right font-medium">FBA 覆盖</th>
+                  <th className="px-3.5 py-2.5 font-medium">首选建议</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {campaigns.map((c) => {
+                  const selected = activeCamp === c;
+                  return (
+                    <tr
+                      key={campaignKey(c)}
+                      onClick={() => review(c, "decision")}
+                      className={`cursor-pointer transition ${
+                        selected
+                          ? "bg-indigo-50/60 shadow-[inset_3px_0_0_0_#4f46e5]"
+                          : "hover:bg-slate-50/70"
+                      }`}
+                    >
+                      <td className="px-3.5 py-3">
+                        <button type="button" aria-pressed={selected} className="text-left font-semibold text-slate-900 hover:text-indigo-700"
+                          onClick={e => { e.stopPropagation(); review(c, "decision"); }}>
+                          {c.campaign_name}
+                        </button>
+                        <div className="mt-0.5 text-[11px] text-slate-500">
+                          {c.ad_type} · <span className="font-mono">{c.sku_code}</span>
+                          {analysis.currency_groups.length > 1 && ` · ${c.store_name} · ${c.currency} · ${c.attribution_window}`}
+                        </div>
+                      </td>
+                      <td className="px-3.5 py-3 text-right tabular-nums">
+                        <Badge tone={c.acos_pct == null || c.break_even.profitable_under_pre_ad == null ? "slate"
+                          : c.break_even.profitable_under_pre_ad ? "emerald" : "rose"}>
+                          {c.acos_pct !== null ? fmtPct(c.acos_pct, 2) : c.spend === null ? "缺数据" : "无归因销售"}
+                        </Badge>
+                      </td>
+                      <td className="px-3.5 py-3 text-right tabular-nums">
+                        {c.break_even.status === "estimated" ? (
+                          <span className="font-medium text-slate-900">{fmtPct(c.break_even.break_even_acos_pct, 2)}</span>
+                        ) : c.break_even.status === "restricted" ? (
+                          <span className="text-slate-400">权限隐藏</span>
+                        ) : (
+                          <span className="text-amber-600">口径缺口</span>
+                        )}
+                      </td>
+                      <td className="px-3.5 py-3 text-right tabular-nums">
+                        {c.inventory.visibility === "visible" ? (
+                          <>
+                            <span
+                              className={
+                                c.inventory.current_stock_risk === "critical"
+                                  ? "font-semibold text-rose-600"
+                                  : "text-slate-800"
+                              }
+                            >
+                              {c.inventory.fba_cover_days !== null ? `${c.inventory.fba_cover_days} 天` : "—"}
+                            </span>
+                            {c.inventory.is_stale && <div className="text-[10px] text-amber-600">数据过期</div>}
+                          </>
+                        ) : (
+                          <span className="text-slate-500">{c.inventory.visibility === "restricted" ? "权限隐藏" : "缺数据"}</span>
+                        )}
+                      </td>
+                      <td className="px-3.5 py-3">
+                        <div className="flex items-center gap-1.5">
+                          <Badge tone={c.priority === "P0" ? "rose" : c.priority === "P1" ? "indigo" : "slate"}>
+                            {c.priority}
+                          </Badge>
+                          <span className="font-medium text-slate-800">{campaignAdvice(c).label}</span>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </ResponsiveTable>
+          </div>
+        </section>
+      ) : (
+        <div className="rounded-xl border border-dashed border-slate-200 py-6 text-center text-xs text-slate-500">
+          当前筛选范围暂无匹配的广告活动，请切换店铺、广告类型或时间周期后重试。
+        </div>
+      )}
+
+      {/* 5. Focused Single-Campaign Decision View */}
+      {activeCamp && (
+        <section ref={decision} tabIndex={-1} aria-label="活动投放建议"
+          className="ad-review-target space-y-4 rounded-2xl border border-slate-200/90 bg-slate-50/50 p-3 sm:p-5">
+          {/* 5A. Hero Recommendation Header */}
+          <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200/70 pb-4">
+            <div className="min-w-0 space-y-1.5 [overflow-wrap:anywhere]">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge tone={activeCamp.priority === "P0" ? "rose" : activeCamp.priority === "P1" ? "indigo" : "slate"}>
+                  {activeCamp.priority}
+                </Badge>
+                <h3 className="text-base font-semibold text-slate-900">
+                  {activeCamp.campaign_name}
+                </h3>
+                <span className="text-xs text-slate-500">
+                  {activeCamp.ad_type} · <span className="font-mono">{activeCamp.sku_code}</span> · {activeCamp.attribution_window}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <span className="font-semibold text-indigo-700">
+                  {activeCamp.prefill_budget_draft ? campaignAdvice(activeCamp).label : activeCamp.recommended_action_label}
+                </span>
+                {activeCamp.prefill_budget_draft && (
+                  <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-700 tabular-nums">
+                    日预算 {fmtMoney(activeCamp.prefill_budget_draft.current_daily_budget, activeCamp.currency)} →{" "}
+                    {fmtMoney(activeCamp.prefill_budget_draft.suggested_daily_budget, activeCamp.currency)}
+                  </span>
+                )}
+                {activeCamp.alternatives.length > 0 && <span className="text-xs text-slate-500">{activeCamp.review_after_days} 天后复查</span>}
+              </div>
+              {activeCamp.prefill_budget_draft && <p className="text-xs text-slate-600">预算调整经人工审批后生效，预算差额不代表实际节省。</p>}
+            </div>
+            {actions && activeCamp.prefill_budget_draft && (
+              <Button
+                size="sm"
+                onClick={() => actions.onPrefillBudget(activeCamp.prefill_budget_draft!, result.trace_id)}
+              >
+                确认并预填预算调整草稿
+              </Button>
+            )}
+          </div>
+
+          {/* 5B. Actionable Negative Keywords */}
+          {(activeCamp.negative_candidates.length > 0 || activeCamp.protected_keywords.length > 0) && (
+            <div ref={keywords} role="region" tabIndex={-1} aria-label="搜索词优化建议" className="ad-review-target space-y-3 rounded-xl border border-slate-200/80 bg-white p-4 text-xs [overflow-wrap:anywhere]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold text-slate-800">搜索词优化建议</span>
+                  {activeCamp.negative_candidates.length > 0 && (
+                    <Badge tone="rose">{activeCamp.negative_candidates.length} 个候选词</Badge>
+                  )}
+                </div>
+                {actions && activeCamp.negative_candidates.length > 0 && (
+                  <Button
+                    size="sm"
+                    disabled={selectedNegIds.length === 0 || submittingNeg}
+                    onClick={() => void handleConfirmNegative()}
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    {submittingNeg ? "提交中…" : `确认提交否词草稿 (${selectedNegIds.length})`}
+                  </Button>
+                )}
+              </div>
+
+              {activeCamp.negative_candidates.length > 0 && (
+                <div className="divide-y divide-slate-100 rounded-lg border border-slate-200/80">
+                  <p className="px-3.5 py-2 leading-relaxed text-slate-600">以下搜索词有点击但暂无订单。请先排除延迟转化，再确认是否与商品无关。否词需审批后生效。</p>
+                  {activeCamp.negative_candidates.map((k) => {
+                    const checked = selectedNegIds.includes(k.keyword_id);
+                    return (
+                      <label
+                        key={k.keyword_id}
+                        className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 hover:bg-slate-50/70"
+                      >
+                        <span className="flex items-center gap-2.5">
+                          {actions && (
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) =>
+                                setSelectedNegIds((prev) =>
+                                  e.target.checked
+                                    ? [...prev, k.keyword_id]
+                                    : prev.filter((id) => id !== k.keyword_id),
+                                )
+                              }
+                            />
+                          )}
+                          <span className="font-mono font-medium text-slate-900">{k.keyword_text}</span>
+                          <span className="text-[11px] text-slate-400">{k.term_type}</span>
+                        </span>
+                        <span className="tabular-nums text-rose-600">
+                          {k.clicks} 点击 · {fmtMoney(k.spend, k.currency)} · 0 单
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+
+              {activeCamp.protected_keywords.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                  <Badge tone="amber">小样本保护 (&lt;10 点击)</Badge>
+                  <span>
+                    {activeCamp.protected_keywords
+                      .map((p) => `${p.keyword_text} (${p.clicks}次 / ${fmtMoney(p.spend, p.currency)})`)
+                      .join("、")}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
+          <details key={campaignKey(activeCamp)} ref={calculation} tabIndex={-1} className="ad-review-target">
+            <summary className="cursor-pointer font-semibold text-sm text-indigo-700 hover:underline">
+              详细诊断依据与备选方案
+            </summary>
+            <div className="mt-4 space-y-4">
+              <div className="grid grid-cols-2 gap-3 rounded-xl border border-slate-200 bg-white p-4 text-xs text-slate-600 tabular-nums lg:grid-cols-3">
+                <div>广告花费<strong className="mt-1 block text-slate-900">{fmtMoney(activeCamp.spend, activeCamp.currency)}</strong></div>
+                <div>广告归因销售额<strong className="mt-1 block text-slate-900">{fmtMoney(activeCamp.attributed_sales, activeCamp.currency)}</strong></div>
+                <div>上期 ACOS<strong className="mt-1 block text-slate-900">{fmtPct(activeCamp.prev_acos_pct, 2)}</strong></div>
+                <div>当前日预算<strong className="mt-1 block text-slate-900">{fmtMoney(activeCamp.daily_budget, activeCamp.currency)}</strong></div>
+                <div>日均花费<strong className="mt-1 block text-slate-900">{fmtMoney(activeCamp.avg_daily_spend, activeCamp.currency)}</strong></div>
+                <div>预算利用率<strong className="mt-1 block text-slate-900">{fmtPct(activeCamp.budget_utilization_pct, 1)}</strong></div>
+                <p className="col-span-full leading-relaxed">{activeCamp.budget_utilization_note} {activeCamp.attribution_note}</p>
+              </div>
+              {/* 5C. Clean Metric Cards: Break-even & Inventory */}
+              <div className="grid gap-4 lg:grid-cols-2">
+                {/* Break-even Card */}
+                <div className="flex flex-col justify-between rounded-xl border border-slate-200/80 bg-white p-4">
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-700">盈亏平衡 ACOS</span>
                       <Badge
                         tone={
-                          activeCamp.break_even.status === "estimated"
+                          activeCamp.break_even.status === "estimated" && activeCamp.break_even.profitable_under_pre_ad != null
                             ? activeCamp.break_even.profitable_under_pre_ad
                               ? "emerald"
                               : "rose"
@@ -747,38 +914,91 @@ export function AdDecisionPanel({
                         }
                       >
                         {activeCamp.break_even.status === "estimated"
-                          ? `盈亏平衡 ${fmtPct(activeCamp.break_even.break_even_acos_pct, 2)}`
+                          ? activeCamp.break_even.profitable_under_pre_ad == null ? "暂无可比 ACOS"
+                            : activeCamp.break_even.profitable_under_pre_ad ? "未超平衡线" : "高于平衡线"
                           : activeCamp.break_even.status === "restricted"
-                            ? "岗位权限隐藏"
-                            : "无法匹配估算"}
+                            ? "权限隐藏"
+                            : "无法估算"}
                       </Badge>
                     </div>
-                    <p className="mt-1.5 text-slate-600">{activeCamp.break_even.scope_note}</p>
-                    {activeCamp.break_even.status === "estimated" && (
-                      <div className="mt-2 grid grid-cols-2 gap-2 rounded-lg bg-slate-50 p-2.5 text-[11px] tabular-nums">
-                        <div>销售净收入：{fmtMoney(activeCamp.break_even.revenue, activeCamp.currency)}</div>
-                        <div>广告前贡献利润：{fmtMoney(activeCamp.break_even.pre_ad_contribution_profit, activeCamp.currency)}</div>
-                        <div>已扣广告贡献利润：{fmtMoney(activeCamp.break_even.booked_contribution_profit, activeCamp.currency)}</div>
-                        <div>账本广告费：{fmtMoney(activeCamp.break_even.booked_ad_spend, activeCamp.currency)}</div>
-                      </div>
-                    )}
-                    <div className="mt-2 text-[11px] text-slate-500">
-                      <div>公式：{activeCamp.break_even.formula}</div>
-                      <div className="mt-0.5">
-                        未计成本：{activeCamp.break_even.excluded_costs.join("、")}
-                      </div>
-                      {activeCamp.break_even.gaps.length > 0 && (
-                        <div className="mt-0.5 text-amber-800">
-                          缺口/提示：{activeCamp.break_even.gaps.join("；")}
+
+                    {activeCamp.break_even.status === "estimated" ? (
+                      <>
+                        <div className="mt-3 flex items-baseline gap-4 tabular-nums">
+                          <div>
+                            <div className="text-[11px] text-slate-400">盈亏平衡线</div>
+                            <div className="text-2xl font-bold text-slate-900">
+                              {fmtPct(activeCamp.break_even.break_even_acos_pct, 2)}
+                            </div>
+                          </div>
+                          <div className="text-slate-300">/</div>
+                          <div>
+                            <div className="text-[11px] text-slate-400">当前 ACOS</div>
+                            <div
+                              className={`text-lg font-semibold ${
+                                activeCamp.break_even.profitable_under_pre_ad == null ? "text-slate-500"
+                                  : activeCamp.break_even.profitable_under_pre_ad ? "text-emerald-600" : "text-rose-600"
+                              }`}
+                            >
+                              {activeCamp.acos_pct !== null ? fmtPct(activeCamp.acos_pct, 2) : "—"}
+                            </div>
+                          </div>
                         </div>
-                      )}
-                    </div>
+
+                        <div className="mt-3.5 grid grid-cols-2 gap-3 border-t border-slate-100 pt-3 text-xs tabular-nums">
+                          <div>
+                            <div className="text-[11px] text-slate-400">销售净收入</div>
+                            <div className="mt-0.5 font-medium text-slate-800">
+                              {fmtMoney(activeCamp.break_even.revenue, activeCamp.currency)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[11px] text-slate-400">广告前贡献利润</div>
+                            <div className="mt-0.5 font-medium text-slate-800">
+                              {fmtMoney(activeCamp.break_even.pre_ad_contribution_profit, activeCamp.currency)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[11px] text-slate-400">已扣广告贡献利润</div>
+                            <div className="mt-0.5 font-medium text-slate-800">
+                              {fmtMoney(activeCamp.break_even.booked_contribution_profit, activeCamp.currency)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[11px] text-slate-400">账本广告费</div>
+                            <div className="mt-0.5 font-medium text-slate-800">
+                              {fmtMoney(activeCamp.break_even.booked_ad_spend, activeCamp.currency)}
+                            </div>
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <p className="mt-3 text-xs text-slate-500">{activeCamp.break_even.scope_note}</p>
+                    )}
                   </div>
 
-                  {/* Inventory & ETA Linkage Card */}
-                  <div className="rounded-lg border border-slate-200 bg-white p-3.5 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-slate-900">库存与在途 ETA 联动</span>
+                  <details className="mt-3 border-t border-slate-100 pt-2.5 text-[11px] text-slate-500">
+                    <summary className="cursor-pointer select-none font-medium text-slate-500 hover:text-indigo-600">
+                      公式与未计成本说明
+                    </summary>
+                    <div className="mt-2 space-y-1 leading-relaxed text-slate-600">
+                      <div>{activeCamp.break_even.scope_note}</div>
+                      <div>公式：{activeCamp.break_even.formula}</div>
+                      {activeCamp.break_even.excluded_costs.length > 0 && (
+                        <div>未计成本：{activeCamp.break_even.excluded_costs.join("、")}</div>
+                      )}
+                      {activeCamp.break_even.gaps.length > 0 && (
+                        <div className="text-amber-700">提示：{activeCamp.break_even.gaps.join("；")}</div>
+                      )}
+                    </div>
+                  </details>
+                </div>
+
+                {/* Inventory & ETA Card */}
+                <div className="flex flex-col justify-between rounded-xl border border-slate-200/80 bg-white p-4">
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-700">库存与在途 ETA</span>
                       <Badge
                         tone={
                           activeCamp.inventory.current_stock_risk === "critical"
@@ -792,230 +1012,168 @@ export function AdDecisionPanel({
                       >
                         {activeCamp.inventory.visibility === "restricted"
                           ? "无仓权受限"
+                          : activeCamp.inventory.visibility === "missing" ? "缺少库存记录"
                           : activeCamp.inventory.is_stale
-                            ? "库存数据过期"
+                            ? "数据过期"
                             : activeCamp.inventory.allow_scale_up
-                              ? "满足放量库存条件"
-                              : "当前不宜放量"}
+                              ? "库存支持加投"
+                              : "不宜放量"}
                       </Badge>
                     </div>
-                    <p className="mt-1.5 text-slate-600">{activeCamp.inventory.summary_note}</p>
-                    {activeCamp.inventory.visibility === "visible" && (
-                      <div className="mt-2 grid grid-cols-2 gap-2 rounded-lg bg-slate-50 p-2.5 text-[11px] tabular-nums">
-                        <div>FBA 可售：{activeCamp.inventory.available ?? "—"} 件</div>
-                        <div>当前覆盖：{activeCamp.inventory.fba_cover_days ?? "—"} 天</div>
-                        <div>在途 / 售罄前入库：{activeCamp.inventory.inbound ?? "—"} / {activeCamp.inventory.timely_inbound ?? "—"} 件</div>
-                        <div>预计到仓 ETA：{activeCamp.inventory.inbound_eta || "—"}</div>
-                      </div>
-                    )}
-                    {activeCamp.inventory.historical_stockout_note && (
-                      <div className="mt-2 text-[11px] text-slate-500">
-                        历史断货区分：{activeCamp.inventory.historical_stockout_note}
-                      </div>
-                    )}
-                  </div>
-                </div>
 
-                {/* 4 Action Alternatives Comparison */}
-                <div className="space-y-2">
-                  <div className="text-xs font-semibold text-slate-800">多方案对比与反方理由</div>
-                  <div className="grid gap-2.5 md:grid-cols-2">
-                    {activeCamp.alternatives.map((alt) => {
-                      const meta = FEASIBILITY_META[alt.feasibility];
-                      return (
-                        <div
-                          key={alt.action_code}
-                          className={`rounded-lg border p-3 text-xs ${
-                            alt.recommended
-                              ? "border-indigo-300 bg-white shadow-2xs"
-                              : "border-slate-200 bg-white/80"
-                          }`}
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-1.5">
-                            <span className="font-semibold text-slate-900">{alt.label}</span>
-                            <Badge tone={meta.tone}>{meta.label}</Badge>
-                          </div>
-                          <p className="mt-1.5 leading-relaxed text-slate-700">{alt.rationale}</p>
-                          {alt.budget_delta_note && (
-                            <div className="mt-1 text-[11px] text-indigo-700">{alt.budget_delta_note}</div>
-                          )}
-                          {alt.counter_arguments.length > 0 && (
-                            <div className="mt-1.5 rounded bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-900">
-                              <b>反对理由/风险：</b>
-                              {alt.counter_arguments.join("；")}
+                    {activeCamp.inventory.visibility === "visible" ? (
+                      <>
+                        <div className="mt-3 flex items-baseline gap-4 tabular-nums">
+                          <div>
+                            <div className="text-[11px] text-slate-400">FBA 可售覆盖</div>
+                            <div
+                              className={`text-2xl font-bold ${
+                                activeCamp.inventory.current_stock_risk === "critical"
+                                  ? "text-rose-600"
+                                  : "text-slate-900"
+                              }`}
+                            >
+                              {activeCamp.inventory.fba_cover_days !== null
+                                ? `${activeCamp.inventory.fba_cover_days} 天`
+                                : "—"}
                             </div>
-                          )}
+                          </div>
+                          <div className="text-slate-300">/</div>
+                          <div>
+                            <div className="text-[11px] text-slate-400">当前可售</div>
+                            <div className="text-lg font-semibold text-slate-800">
+                              {activeCamp.inventory.available ?? "—"} 件
+                            </div>
+                          </div>
+                          {activeCamp.inventory.stockout_gap_days !== null &&
+                            activeCamp.inventory.stockout_gap_days > 0 && (
+                              <span className="rounded-md bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-700">
+                                断货缺口 {activeCamp.inventory.stockout_gap_days} 天
+                              </span>
+                            )}
                         </div>
-                      );
-                    })}
+
+                        <div className="mt-3.5 grid grid-cols-2 gap-3 border-t border-slate-100 pt-3 text-xs tabular-nums">
+                          <div>
+                            <div className="text-[11px] text-slate-400">近 7 天日均销量</div>
+                            <div className="mt-0.5 font-medium text-slate-800">
+                              {activeCamp.inventory.avg_daily_sales !== null
+                                ? `${activeCamp.inventory.avg_daily_sales} 件/天`
+                                : "—"}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[11px] text-slate-400">在途 / 售罄前入库</div>
+                            <div className="mt-0.5 font-medium text-slate-800">
+                              {activeCamp.inventory.inbound ?? "—"} / {activeCamp.inventory.timely_inbound ?? "—"} 件
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[11px] text-slate-400">预计到仓 ETA</div>
+                            <div className="mt-0.5 font-medium text-slate-800">
+                              {activeCamp.inventory.inbound_eta || "—"}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[11px] text-slate-400">国内中转仓可售</div>
+                            <div className="mt-0.5 font-medium text-slate-800">
+                              {activeCamp.inventory.domestic_available !== null
+                                ? `${activeCamp.inventory.domestic_available} 件`
+                                : "—"}
+                            </div>
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <p className="mt-3 text-xs text-slate-500">{activeCamp.inventory.summary_note}</p>
+                    )}
                   </div>
+
+                  <details className="mt-3 border-t border-slate-100 pt-2.5 text-[11px] text-slate-500">
+                    <summary className="cursor-pointer select-none font-medium text-slate-500 hover:text-indigo-600">
+                      库存核算明细与历史断货
+                    </summary>
+                    <div className="mt-2 space-y-1 leading-relaxed text-slate-600">
+                      <div>{activeCamp.inventory.summary_note}</div>
+                      {activeCamp.inventory.historical_stockout_note && (
+                        <div>历史断货区分：{activeCamp.inventory.historical_stockout_note}</div>
+                      )}
+                    </div>
+                  </details>
+                </div>
+              </div>
+
+              {/* 5D. Compact Alternative Comparison (Progressive Disclosure) */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-700">
+                    备选方案对比（{activeCamp.alternatives.length}）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowAllAlts((v) => !v)}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline"
+                  >
+                    <span>{showAllAlts ? "收起详细理由" : "展开理由与反方观点"}</span>
+                    {showAllAlts ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                  </button>
                 </div>
 
-                {/* Stop Conditions */}
-                {activeCamp.stop_conditions.length > 0 && (
-                  <div className="rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-700">
-                    <b>复查周期与停止条件（{activeCamp.review_after_days} 天后复查）：</b>
+                <div className="grid gap-2.5 md:grid-cols-2">
+                  {activeCamp.alternatives.map((alt) => {
+                    const meta = FEASIBILITY_META[alt.feasibility];
+                    return (
+                      <div
+                        key={alt.action_code}
+                        className={`rounded-xl border px-3.5 py-3 text-xs transition ${
+                          alt.recommended
+                            ? "border-indigo-300 bg-white shadow-2xs"
+                            : "border-slate-200/80 bg-white/80"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-900">{alt.label}</span>
+                          <Badge tone={meta.tone}>{meta.label}</Badge>
+                        </div>
+
+                        {!showAllAlts ? (
+                          <p className="mt-1.5 truncate text-[11px] text-slate-500">
+                            {alt.budget_delta_note || conciseLine(alt.rationale, 48)}
+                          </p>
+                        ) : (
+                          <div className="mt-2 space-y-1.5">
+                            <p className="leading-relaxed text-slate-600">{alt.rationale}</p>
+                            {alt.budget_delta_note && (
+                              <div className="text-[11px] font-medium text-indigo-700">
+                                {alt.budget_delta_note}
+                              </div>
+                            )}
+                            {alt.counter_arguments.length > 0 && (
+                              <div className="rounded-lg bg-amber-50/70 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-900">
+                                <b>风险与反方：</b>
+                                {alt.counter_arguments.join("；")}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {showAllAlts && activeCamp.stop_conditions.length > 0 && (
+                  <div className="rounded-xl border border-slate-200/80 bg-white px-3.5 py-2.5 text-[11px] leading-relaxed text-slate-600">
+                    <b className="text-slate-800">复查与停止条件（{activeCamp.review_after_days} 天后复查）：</b>
                     {activeCamp.stop_conditions.join("；")}
                   </div>
                 )}
-
-                {/* Negative Keyword Candidates + Small Sample Protection */}
-                {(activeCamp.negative_candidates.length > 0 || activeCamp.protected_keywords.length > 0) && (
-                  <div className="rounded-lg border border-slate-200 bg-white p-3.5 text-xs space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <span className="font-semibold text-slate-900">搜索词否词候选与小样本保护</span>
-                        <span className="ml-2 text-[11px] text-slate-500">{analysis.keyword_report_note}</span>
-                      </div>
-                      {canWriteAds && activeCamp.negative_candidates.length > 0 && (
-                        <Button
-                          size="sm"
-                          disabled={selectedNegIds.length === 0 || submittingNeg}
-                          onClick={() => void handleConfirmNegative()}
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          {submittingNeg ? "提交中…" : `确认提交否词草稿 (${selectedNegIds.length})`}
-                        </Button>
-                      )}
-                    </div>
-
-                    {activeCamp.negative_candidates.length > 0 && (
-                      <div className="space-y-1.5">
-                        {activeCamp.negative_candidates.map((k) => {
-                          const checked = selectedNegIds.includes(k.keyword_id);
-                          return (
-                            <label
-                              key={k.keyword_id}
-                              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200/80 bg-rose-50/30 px-3 py-2"
-                            >
-                              <span className="flex items-center gap-2">
-                                {canWriteAds && (
-                                  <input
-                                    type="checkbox"
-                                    checked={checked}
-                                    onChange={(e) =>
-                                      setSelectedNegIds((prev) =>
-                                        e.target.checked
-                                          ? [...prev, k.keyword_id]
-                                          : prev.filter((id) => id !== k.keyword_id),
-                                      )
-                                    }
-                                  />
-                                )}
-                                <span className="font-mono font-semibold text-slate-900">{k.keyword_text}</span>
-                                <Badge tone="slate">{k.term_type}</Badge>
-                                {k.rule_code && <Badge tone="indigo">{k.rule_code}</Badge>}
-                              </span>
-                              <span className="tabular-nums text-rose-700">
-                                点击 {k.clicks} · 花费 {fmtMoney(k.spend, k.currency)} · 0 单
-                              </span>
-                            </label>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {activeCamp.protected_keywords.length > 0 && (
-                      <div className="rounded-lg border border-amber-200 bg-amber-50/60 p-2.5 text-[11px] text-amber-900">
-                        <b>小样本保护（点击 &lt; 10 次禁止否词）：</b>
-                        {activeCamp.protected_keywords
-                          .map((p) => `${p.keyword_text}（${p.clicks} 次点击 / ${fmtMoney(p.spend, p.currency)}）`)
-                          .join("、")}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </section>
-            )}
-
-            {/* 4. Execution Trace (Actual Tool Calls Only) */}
-            {result.graph_trace.length > 0 && (
-              <section className="space-y-1.5">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
-                  <GitBranch className="h-3.5 w-3.5 text-slate-500" />
-                  <span>
-                    执行轨迹（{analysis.run_meta.rounds} 轮取证 · {analysis.run_meta.model_calls} 次模型调用）
-                  </span>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {result.graph_trace.map((step, idx) => (
-                    <div key={idx} className="flex items-center gap-1.5">
-                      <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px]">
-                        <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-slate-800 text-[10px] font-semibold text-white">
-                          {idx + 1}
-                        </span>
-                        <span className="font-mono font-semibold text-slate-800">{step.node}</span>
-                        <span className="text-slate-600">{step.summary}</span>
-                      </div>
-                      {idx < result.graph_trace.length - 1 && (
-                        <ArrowRight className="h-3 w-3 shrink-0 text-slate-300" />
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </section>
-            )}
-
-            {/* 5. Collapsible Evidence Table */}
-            {result.evidence.length > 0 && (
-              <section className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <button
-                    type="button"
-                    onClick={() => setShowEvidence((v) => !v)}
-                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-700 hover:underline"
-                  >
-                    <Table2 className="h-3.5 w-3.5" />
-                    <span>可追溯数据证据 ({result.evidence.length} 条)</span>
-                    {showEvidence ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                  </button>
-                </div>
-                {showEvidence && (
-                  <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
-                    <table className="w-full border-collapse text-left text-xs">
-                      <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
-                        <tr>
-                          <th className="whitespace-nowrap px-3 py-2">证据编号 / 来源</th>
-                          <th className="whitespace-nowrap px-3 py-2">指标</th>
-                          <th className="whitespace-nowrap px-3 py-2">计算值</th>
-                          <th className="px-3 py-2">口径与备注</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {result.evidence.map((ev, idx) => (
-                          <tr key={idx}>
-                            <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-slate-500">
-                              {ev.evidence_id ? `[${ev.evidence_id}] ` : ""}
-                              {ev.source_type}:{ev.source_id}
-                            </td>
-                            <td className="px-3 py-2 font-medium text-slate-800">{ev.metric}</td>
-                            <td className="whitespace-nowrap px-3 py-2 font-semibold tabular-nums text-indigo-700">
-                              {ev.value === null || ev.value === undefined ? "—" : String(ev.value)}{" "}
-                              {ev.currency || ev.unit || ""}
-                            </td>
-                            <td className="px-3 py-2 text-slate-600">{ev.calculation_note || ev.time_range || "—"}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </section>
-            )}
-
-            {/* 6. Limitations */}
-            {result.limitations.length > 0 && (
-              <div className="flex items-start gap-2 rounded-xl border border-amber-200/90 bg-amber-50/60 p-3 text-xs text-amber-950">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-                <div>
-                  <span className="font-semibold">口径与风控红线：</span>
-                  {result.limitations.join("；")}
-                </div>
               </div>
-            )}
-          </>
-        )}
-      </CardContent>
-    </Card>
+            </div>
+          </details>
+        </section>
+      )}
+
+    </div>
+    </DiagnosisReport>
   );
 }

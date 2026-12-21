@@ -333,6 +333,9 @@ class HybridRAGEngine:
         return found
 
     def _chunk_markdown(self, file_path: Path) -> list[DocChunk]:
+        if settings.rag_online_demo:
+            from .online_demo import public
+            return public(file_path)
         raw = file_path.read_text(encoding="utf-8", errors="ignore")
         chunks: list[DocChunk] = []
         buf: list[str] = []
@@ -532,6 +535,13 @@ class HybridRAGEngine:
                     hits.remove(direct)
                     hits.insert(top_k - 1, direct)
                 result['found'] = bool(hits)
+            if settings.rag_online_demo and len(hits)>1:
+                from .online_demo import rank
+                try:
+                    hits = rank(query, hits[:16])
+                    result['retrieval_mode'] += '+qwen3.7-text-rerank'
+                except Exception:
+                    result['partial_fallback'] = True
             result['hits'] = hits[:top_k]
         if semantic is None and self._use_milvus():
             result["rag_backend"] = "fallback"

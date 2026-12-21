@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import desc, select
+from sqlalchemy import BigInteger, case, desc, func, select
 from sqlalchemy.orm import Session, defer
 
 from app.core.security import UserContext
@@ -19,11 +20,23 @@ from app.models.entities import AIAnalysis
 from app.ai.schemas import AIScenarioResponse
 
 CHAT_SCENARIO = "global_copilot"
+NAME_UPDATE = "local-name-update"
+NAME_RECALL = "local-name-recall"
+MEMORY_NOTE = "local-memory-note"
+MEMORY_RECALL = "local-memory-recall"
+MEMORY_FORGET = "local-memory-forget"
+MEMORY_RESET = "local-memory-reset"
+MEMORY_CONTROLS = {NAME_UPDATE, NAME_RECALL, MEMORY_RECALL, MEMORY_FORGET, MEMORY_RESET}
 _ROLE_KEY = "_role"
 _SCAN_LIMIT = 2000
 _MAX_SESSIONS = 50
 _MAX_TURNS = 200
 HIDDEN = "授权范围已变化或无法核实，请按当前权限重新查询"
+
+
+def plain_reply(text: str) -> str:
+    """Remove presentation markers only at the start of a chat message."""
+    return re.sub(r"^\s*(?:【演示数据】\s*)+", "", text)
 
 
 def scope_key(user: UserContext) -> str:
@@ -117,6 +130,150 @@ def _rows(db: Session, user: UserContext, *, with_response: bool = False) -> lis
                        AIAnalysis.scenario == CHAT_SCENARIO, with_response=with_response)
 
 
+def _input_field(db: Session, field: str):
+    return _json_field(db, AIAnalysis.input_json, field)
+
+
+def _json_field(db, column, field):
+    valid = case((func.json_valid(column), column), else_='{}')
+    extract = func.json_extract(valid, '$.' + field)
+    if db.get_bind().dialect.name == 'mysql':
+        extract = func.json_unquote(extract)
+    return extract
+
+
+def _stamp(data):
+    value = str(data.get('_memory_at') or '')
+    return int(value) if value.isascii() and value.isdigit() and len(value) <= 19 else 0
+
+
+def _memory_filters(db: Session, user: UserContext):
+    return (
+        AIAnalysis.user_id == user.user_id, AIAnalysis.scenario == CHAT_SCENARIO,
+        AIAnalysis.status == 'success', _input_field(db, '_scope') == scope_key(user),
+        _input_field(db, '_role') == user.role,
+    )
+
+
+def memory_entries(db: Session, user: UserContext, *, topics=False):
+    """Newest first. Do not load reports, tool outputs or evidence into conversational memory."""
+    from app.core.config import settings
+    if not settings.local_demo or not user.explicit_identity:
+        return
+    scope = scope_key(user)
+    kinds = ['chat', 'forget', 'reset', 'note']
+    if topics:
+        kinds.append('topic')
+    stamp = _input_field(db, '_memory_at').cast(BigInteger)
+    kind = _input_field(db, '_memory_kind')
+    filters = _memory_filters(db, user)
+    # Read only IDs in the sort, then fetch lightweight fields. Keep old chat
+    # turns eligible on upgrade without trusting a legacy summary as a user fact.
+    ids = db.scalars(select(AIAnalysis.id).where(*filters, kind.in_(kinds) | kind.is_(None))
+                     .order_by(stamp.desc(), AIAnalysis.created_at.desc(), AIAnalysis.id.desc())
+                     .limit(500)).all()
+    if not ids:
+        return
+    rows = db.scalars(select(AIAnalysis).where(AIAnalysis.id.in_(ids), *filters)
+                      .options(defer(AIAnalysis.response_json)))
+    by_id = {r.id: r for r in rows}
+    legacy = [r.id for r in by_id.values() if '_memory_kind' not in (_payload(r) or {})]
+    legacy_chat = set()
+    if legacy:
+        legacy_chat = set(db.scalars(select(AIAnalysis.id).where(
+            AIAnalysis.id.in_(legacy), *filters,
+            _json_field(db, AIAnalysis.response_json, 'route') == 'conversation',
+            _json_field(db, AIAnalysis.response_json, 'answer_status') == 'answered',
+            _json_field(db, AIAnalysis.response_json, 'model_used') != 'history-redacted',
+        )))
+    for key in ids:
+        row = by_id.get(key)
+        if not row or row.user_id != user.user_id:
+            continue
+        data = _payload(row) or {}
+        if data.get('_scope') != scope or data.get('_role') != user.role:
+            continue
+        category = data.get('_memory_kind')
+        if not category:
+            if key not in legacy_chat or row.model_name in MEMORY_CONTROLS:
+                continue
+            category = 'chat'
+        local_date = datetime.fromisoformat(_iso(row.created_at)).astimezone(timezone(timedelta(hours=8))).date()
+        yield dict(kind=category, question=str(data.get('question') or '').strip(),
+                   session=clean_session_id(data.get('session_id')), stamp=_stamp(data),
+                   date=local_date.isoformat(), trace=row.trace_id,
+                   reply=plain_reply(row.summary) if category == 'chat' and not data.get('_recalled') else '')
+        if category == 'reset':
+            return
+
+
+def name_sources(db: Session, user: UserContext):
+    """Yield only the last accepted change, including a reset, or pre-upgrade introductions."""
+    from app.core.config import settings
+    if not settings.local_demo or not user.explicit_identity:
+        return
+    scope = scope_key(user)
+    filters = _memory_filters(db, user)
+    # Only the gateway can stamp these events. A cleared name is a terminal
+    # event, even when the user later opens a session containing an old name.
+    stamp = _input_field(db, '_memory_at').cast(BigInteger)
+    latest = db.scalar(select(AIAnalysis.id).where(AIAnalysis.model_name.in_([NAME_UPDATE, MEMORY_RESET]), *filters)
+                       .order_by(stamp.desc(), AIAnalysis.id.desc()).limit(1))
+    if latest:
+        row = db.get(AIAnalysis, latest)
+        payload = _payload(row) if row else None
+        if (payload and row.model_name == NAME_UPDATE and row.user_id == user.user_id and payload.get('_role') == user.role
+                and payload.get('_scope') == scope and payload.get('_memory_at')):
+            yield str(payload.get('question') or '')
+        return
+
+    # Compatibility for introductions made before local name handling existed.
+    question = _input_field(db, 'question')
+    rows = recent_rows(db, 24, *filters, AIAnalysis.model_name.not_in(['history-redacted', NAME_RECALL]),
+                       question.regexp_match('^(我是|我叫|我的名字是|我的昵称是|以后叫我|叫我|忘记|忘掉|清空记忆)'),
+                       with_response=True)
+    for row in rows:
+        context = _context(row, user, scope)
+        if not context or not context[2]:
+            continue
+        try:
+            result = AIScenarioResponse.model_validate_json(row.response_json)
+        except (TypeError, ValueError):
+            continue
+        if (result.route == 'conversation' and result.answer_status == 'answered'
+                and result.model_used != 'history-redacted'):
+            yield context[1]
+
+
+def recent_context(db: Session, user: UserContext, session_id: str | None) -> list[dict]:
+    """Newest first. Stop at permission changes, redactions and malformed rows."""
+    sid = clean_session_id(session_id)
+    if not sid:
+        return []
+    scope = scope_key(user)
+    extract = _input_field(db, 'session_id')
+    rows = recent_rows(db, 6, AIAnalysis.user_id == user.user_id,
+                       AIAnalysis.scenario == CHAT_SCENARIO, extract == sid, with_response=True)
+    turns = []
+    for row in rows:
+        context = _context(row, user, scope)
+        if not context or context[0] != sid or not context[2]:
+            break
+        try:
+            result = AIScenarioResponse.model_validate_json(row.response_json)
+        except (TypeError, ValueError):
+            break
+        if result.model_used == 'history-redacted':
+            if result.model_audit:
+                turns.append(dict(question='', result=result, ms=row.latency_ms))
+            break
+        payload = _payload(row) or {}
+        turns.append(dict(question=context[1], result=result, ms=row.latency_ms,
+                          stamp=_stamp(payload),
+                          store_id=payload.get("store_id"), warehouse_id=payload.get("warehouse_id")))
+    return turns
+
+
 def list_sessions(db: Session, user: UserContext, limit: int = 30) -> list[dict[str, Any]]:
     limit = max(1, min(int(limit), _MAX_SESSIONS))
     sessions: dict[str, dict[str, Any]] = {}
@@ -160,6 +317,8 @@ def get_session(db: Session, user: UserContext, session_id: str, limit: int = _M
             result = None
         if not isinstance(result, dict) or not isinstance(result.get("summary"), str):
             continue
+        if result.get("route") == "conversation" and result["summary"].startswith("【演示数据】"):
+            result["summary"] = "【演示数据】" + plain_reply(result["summary"])
         turns.append({
             "trace_id": row.trace_id,
             "question": context[1],

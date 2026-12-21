@@ -1,7 +1,9 @@
+import { useAgentStream } from "@/components/ai/AgentStream";
 import {useEffect, useRef, useState} from "react";
 import {ArrowRight, Check, ClipboardCopy, FileSpreadsheet, Search, Trash2} from "lucide-react";
-import {apiFetch, runAIScenario, type AIScenarioResponse} from "@/lib/api";
-import {AccessibleModal, Badge, Button} from "@/components/ui/primitives";
+import {apiFetch, type AIScenarioResponse} from "@/lib/api";
+import {Badge, Button} from "@/components/ui/primitives";
+import {AgentDialog} from "@/components/ai/AgentDialog";
 import {useWorkspace} from "@/components/ui/WorkspaceContext";
 import "./product-review.css";
 
@@ -43,11 +45,12 @@ export function ProductReview({skus,rows,initial,close,reload,listing}:{
   const [code,setCode]=useState(initial.code);
   const [store,setStore]=useState(initial.store||"");
   const [saving,setSaving]=useState(false);
+  const [dirty,setDirty]=useState(false);
   const sku=skus.find(s=>s.sku_code===code);
   const mappings=rows.filter(row=>row.sku_code===code);
   const stores=new Map(mappings.map(r=>[r.store_id,r.store_code]));
   const targets=mappings.filter(row=>!store||store===row.store_id);
-  return <AccessibleModal size="wide" title="商品资料复核" subtitle="Agent 01 · 演示数据 · 预览与调查均不会改动主档" onClose={()=>{if(!saving)close()}}>
+  return <AgentDialog title="Agent 01 · 商品资料复核" scenario="product_enrichment" subtitle="演示数据 · 预览与调查均不会改动主档" dirty={dirty} locked={saving} onClose={close}>
     <div className="product-review">
       <div className="pr-pair">
         <label>内部 SKU<select aria-label="核对商品" value={code} disabled={saving} onChange={e=>{setCode(e.target.value);setStore("")}}>
@@ -60,18 +63,19 @@ export function ProductReview({skus,rows,initial,close,reload,listing}:{
         </select></label>
       </div>
       {!sku?<p>请按内部编码选择目标。同名商品不会自动合并。</p>:sku.status==="archived"?<p>此 SKU 已归档，无法采纳资料。</p>:
-        <Review key={JSON.stringify([sku.id,store])} sku={sku} store={store} reload={reload} setSaving={setSaving}
+        <Review key={JSON.stringify([sku.id,store])} sku={sku} store={store} reload={reload} setSaving={setSaving} setDirty={setDirty}
           listing={targets.length?()=>listing(code,targets.length===1?targets[0].id:undefined):undefined}/>}
     </div>
-  </AccessibleModal>;
+  </AgentDialog>;
 }
 
-function Review({sku,store,listing,reload,setSaving}:{sku:Sku;store:string;listing?:()=>void;
+function Review({sku,store,listing,reload,setSaving,setDirty}:{sku:Sku;store:string;listing?:()=>void;setDirty:(value:boolean)=>void;
   reload:()=>Promise<void>;setSaving:(value:boolean)=>void}){
   const {user,go}=useWorkspace();
   const canEdit=user?.role==="admin"||user?.allowed_actions.some(a=>a==="listing"||a==="purchase");
   const [docs,setDocs]=useState<Document[]>([{kind:"supplier",name:"资料 1",text:""}]);
   const [result,setResult]=useState<AIScenarioResponse>();
+  const stream = useAgentStream();
   const [busy,setBusy]=useState("");
   const [error,setError]=useState("");
   const [notice,setNotice]=useState("");
@@ -84,6 +88,10 @@ function Review({sku,store,listing,reload,setSaving}:{sku:Sku;store:string;listi
   const seq=useRef(0);
   const path="/api/catalog/skus/"+sku.id+"/product-reviews";
   const report=result?.product_analysis;
+  useEffect(()=>{
+    setDirty(!!selected.length || !!Object.keys(manual).length || docs.some(d=>!!d.data || !!d.text?.trim()));
+    return ()=>setDirty(false);
+  },[docs,manual,selected,setDirty]);
 
   useEffect(()=>{
     let active=true;
@@ -115,7 +123,7 @@ function Review({sku,store,listing,reload,setSaving}:{sku:Sku;store:string;listi
     const id=seq.current;
     setBusy(rules?"正在预览":"正在核对证据");
     try{
-      const next=await runAIScenario("product_enrichment",{sku_code:sku.sku_code,store_id:store||undefined,
+      const next=await stream.run("product_enrichment",{sku_code:sku.sku_code,store_id:store||undefined,
         extra:{sources:docs.filter(d=>d.data||d.text?.trim()),rules}});
       if(id!==seq.current)return;
       if(next.product_analysis?.sku_id!==sku.id || (next.product_analysis.store_id||"")!==store)throw Error("目标或服务版本不一致，请重新核查");
@@ -134,6 +142,7 @@ function Review({sku,store,listing,reload,setSaving}:{sku:Sku;store:string;listi
         manual:Object.fromEntries(selected.filter(k=>manual[k]).map(k=>[k,manual[k]]))}));
       if(seq.current!==id)return;
       reset();setReminders(report.links);setNotice("已更新 "+changes.join("、")+" · "+response.version);setRevision(v=>v+1);
+      setDirty(false);
       await reload();
     }catch(e){if(seq.current===id)setError(String(e))}
     finally{if(seq.current===id)setBusy("");setSaving(false)}
@@ -170,7 +179,7 @@ function Review({sku,store,listing,reload,setSaving}:{sku:Sku;store:string;listi
       </details>
       <p className="pr-note">表格须含 SKU 列和带单位的表头，每份限 1 MB、300 行。请只粘贴当前变体的资料，扫描件需人工核对录入。模型仅接收标准 SKU 编码、字段状态和证据编号。</p>
     </fieldset>
-    {busy&&<p role="status">{busy}…</p>}
+    {busy && (stream.preview ?? <p role="status">{busy}…</p>)}
     {notice&&<p role="status" className="pr-ok">{notice}</p>}
     {result&&report&&<>
       <section className="pr-overview">

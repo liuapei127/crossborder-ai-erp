@@ -20,12 +20,12 @@
 .trend-scope { font-weight:550; font-size:13px; color:#405072 }
 .orders-scroll {
   border:1px solid #e0e6f2; border-radius:9px; overflow:auto; scrollbar-width:thin;
-  max-height:max(225px,calc(100dvh - 378px)); scroll-margin-top:116px; scroll-padding-top:44px;
+  max-height:max(320px,calc(100dvh - var(--ae-bar-height, 96px) - 64px)); scroll-margin-top:116px; scroll-padding-top:44px;
 }
 .orders-scroll:focus-visible { outline:2px solid #625cdd; outline-offset:2px }
 .v214.sales .order-table { border:0; border-radius:0; overflow:visible; min-width:840px; text-align:left; font-size:13px }
 .v214.sales .order-table th { position:sticky; top:0; z-index:3; background:#f0f4fb; box-shadow:0 1px #dce3f1 }
-.v214.sales .order-table :is(th,td) { padding:9px 10px }
+.v214.sales .order-table :is(th,td) { padding:6px 10px }
 .v214.sales .order-table tr { background:#fff; scroll-margin-top:42px }
 .v214.sales .order-table tr[data-hit=true] td { background:#eff1ff }
 .v214.sales .order-table tr[data-hit=true] td:first-child { box-shadow:inset 3px 0 #5553d5 }
@@ -51,7 +51,7 @@
 @media(max-width:1240px) {
   .v214.sales .order-filters>select { max-width:170px; min-width:105px; padding-inline:6px }
   .order-query { flex-basis:265px }
-  .v214.sales .order-table :is(th,td) { padding:8px 7px }
+  .v214.sales .order-table :is(th,td) { padding-inline:7px }
 }
 @media(max-width:1100px) {
   .v214.sales .order-list { padding:10px 11px }

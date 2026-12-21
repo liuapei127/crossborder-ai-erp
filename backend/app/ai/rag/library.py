@@ -186,6 +186,12 @@ _CHUNK_CACHE_SIZE = 64
 
 
 def load_chunks(doc: dict, version: dict) -> list[DocChunk]:
+    if settings.rag_online_demo:
+        from .online_demo import snapshot
+        item = snapshot()['managed'].get(version['key'])
+        if not item:
+            return []
+        return to_chunks(doc, dict(version,index='milvus',vector_collection=item['collection']),item['pieces'])
     # Version files are immutable, but their directory, publication metadata and
     # file stamp belong in the key. Permission checks still read the catalog every time.
     path = root() / f"{version['key']}.json"
@@ -211,13 +217,20 @@ def visible(doc: dict, user: UserContext) -> bool:
     return user.role == "admin" or (not doc["archived"] and ("*" in doc["roles"] or user.role in doc["roles"]))
 
 
+def chunk_count(version: dict) -> int:
+    if settings.rag_online_demo:
+        from .online_demo import snapshot
+        return len(snapshot()['managed'].get(version['key'], {}).get('pieces', []))
+    return version['chunks']
+
+
 def summary(doc: dict, admin: bool) -> dict:
     version = current(doc)
     return {
         "id": doc["id"], "title": doc["title"], "builtin": False, "archived": doc["archived"],
         "roles": doc["roles"] if admin else ([] if "*" not in doc["roles"] else ["*"]),
         "active": doc["active"], "revision": doc["revision"], "filename": version["filename"],
-        "chunks": version["chunks"], "index": version["index"], "updated": doc["updated"],
+        "chunks": chunk_count(version), "index": version["index"], "updated": doc["updated"],
     }
 
 
@@ -233,7 +246,7 @@ def total_chunks() -> int:
     """Return total searchable chunk count across built-in manuals and active managed documents."""
     builtin_count = hybrid_rag.ensure_indexed()
     managed_count = sum(
-        current(doc)["chunks"]
+        chunk_count(current(doc))
         for doc in catalog().values()
         if not doc.get("archived") and doc.get("roles") and doc.get("versions") and doc.get("active")
     )
@@ -292,6 +305,8 @@ def search_library(query: str, user: UserContext, top_k: int = 4, *, include_sta
 
 
 def new_version(doc: dict, filename: str, text: str, user: UserContext) -> dict:
+    if settings.rag_online_demo:
+        raise HTTPException(409, '在线演示快照只读')
     from .milvus_store import publish_vectors
 
     digest = hashlib.sha256(text.encode()).hexdigest()

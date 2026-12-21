@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
+from agent_response import agent_result
 
 
 def check(browser, args, width):
@@ -25,7 +26,7 @@ def check(browser, args, width):
         with page.expect_response(f"**/api/ai/scenarios/{key}", timeout=65000) as response:
             button.click()
         assert response.value.ok, (key, response.value.status, response.value.text()[:200])
-        data = response.value.json()
+        data = agent_result(response.value)
         assert data["scenario"] == key and data["demo"] and data["draft_ref"] is None
         assert data["trace_id"] not in trace_ids
         trace_ids.append(data["trace_id"])
@@ -45,50 +46,95 @@ def check(browser, args, width):
     try:
         visit("销售中心")
         main.get_by_role("button", name="销售异常诊断").click()
-        sales = main.locator('section[aria-label="销量调查"]')
-        sales.get_by_placeholder("全部 SKU").fill("SKU-A100")
+        dialog = page.get_by_role("dialog")
+        sales = dialog.locator('section[aria-label="销量调查"]')
+        sku = sales.get_by_role("combobox", name="SKU（选填）")
+        toggle = sales.get_by_role("button", name="切换 SKU 列表")
+        options = sales.get_by_role("listbox", name="SKU 选项")
+        sku.fill("a200")
+        options.get_by_role("option", name="SKU-A200", exact=True).click()
+        expect(sku).to_have_value("SKU-A200")
+        toggle.click()
+        options.get_by_role("option", name="SKU-A100", exact=True).click()
+        expect(sku).to_have_value("SKU-A100")
+        expect(options).to_have_count(0)
         report = run(sales.get_by_role("button", name="开始调查"), "sales_anomaly")
         assert any(e["source_id"] == "get_sku_sales_metrics" and e["value"]["total"]["current"] == 37
                    for e in report["evidence"])
         result = sales.get_by_test_id("sales-result")
+        tabs = dialog.locator(".diagnosis-tabs")
+        tabs.get_by_text("销量与趋势", exact=True).click()
         expect(result).to_contain_text("37 件")
-        result.locator("summary").filter(has_text="SKU-A100").first.click()
+        result.get_by_role("button", name="逐日趋势").filter(has_text="SKU-A100").first.click()
         capture("sales", sales)
-        sales.get_by_placeholder("全部 SKU").fill("SKU-A200")
+        sales.get_by_text("修改条件", exact=True).click()
+        sku.click()
+        options.get_by_role("option", name="全部 SKU", exact=True).click()
+        expect(sku).to_have_value("")
         expect(result).to_have_count(0)
 
+        page.keyboard.press("Escape")
         visit("广告中心")
-        report = run(main.get_by_role("button", name="Agent 05 诊断"), "ad_diagnosis")
+        main.get_by_role("button", name="Agent 05 诊断").click()
+        report = run(dialog.get_by_role("button", name="开始诊断"), "ad_diagnosis")
         group, = report["ad_analysis"]["currency_groups"]
         assert (group["spend"], group["attributed_sales"], group["acos_pct"]) == (520, 1132, 45.94)
-        main.get_by_role("button", name="可追溯数据证据").click()
-        expect(main.get_by_text("证据编号 / 来源")).to_be_visible()
-        capture("ads", main.get_by_text("Agent 05 · AI 广告投手决策台"))
+        brief = dialog.get_by_role("region", name="广告诊断结论")
+        expect(brief).to_contain_text("SKU-A100")
+        expect(brief).not_to_contain_text("45.94%")
+        assert len(brief.locator("header p").inner_text()) <= 80
+        decision = dialog.get_by_role("region", name="活动投放建议")
+        expect(dialog.locator('[aria-label="活动投放建议"] details[open]')).to_have_count(0)
+        brief.get_by_role("button", name="查看诊断依据").first.click()
+        expect(decision.get_by_text("公式与未计成本说明")).to_be_visible()
+        tabs.get_by_text("诊断概览", exact=True).click()
+        brief.get_by_role("button", name="查看预算建议").first.click()
+        expect(decision).to_contain_text("SKU-A100")
+        tabs.get_by_text("诊断概览", exact=True).click()
+        brief.get_by_role("button", name="复核 2 个零转化搜索词").click()
+        expect(dialog.get_by_role("region", name="搜索词优化建议")).to_be_focused()
+        tabs.get_by_text("证据追溯", exact=True).click()
+        expect(dialog.get_by_text("证据编号 / 来源")).to_be_visible()
+        capture("ads", dialog.get_by_text("Agent 05 · 广告投放诊断"))
+        page.keyboard.press("Escape")
         main.get_by_label("选择广告类型").select_option("SB")
-        expect(main.get_by_text(report["trace_id"])).to_have_count(0)
-        main.get_by_label("广告诊断模式").select_option("quick")
-        sb = run(main.get_by_role("button", name="开始诊断"), "ad_diagnosis", rules=True)
+        expect(page.get_by_text(report["trace_id"])).to_have_count(0)
+        main.get_by_role("button", name="Agent 05 诊断").click()
+        dialog.get_by_label("广告诊断模式").select_option("quick")
+        sb = run(dialog.get_by_role("button", name="开始诊断"), "ad_diagnosis", rules=True)
         assert not sb["ad_analysis"]["negative_candidates"]
         assert {c["ad_type"] for c in sb["ad_analysis"]["campaigns"]} == {"SB"}
 
+        page.keyboard.press("Escape")
         visit("售后中心")
         main.get_by_role("button", name="Agent 09 售后洞察").click()
-        panel = main.locator(".ri09")
+        panel = dialog.locator(".ri09")
         run(panel.get_by_role("button", name="分析客诉"), "return_insights")
         expect(panel.locator(".ri-result")).to_contain_text("5 笔独立订单")
-        panel.get_by_text("取证过程", exact=True).click()
+        panel.get_by_text("执行过程", exact=True).click()
         capture("returns", panel)
+        panel.get_by_text("修改条件", exact=True).click()
         panel.get_by_label("店铺").select_option("store-amz-uk")
         expect(panel.locator(".ri-result")).to_have_count(0)
 
+        page.keyboard.press("Escape")
         visit("AI 工作台")
         main.get_by_label("分析目标 SKU").fill("SKU-A100")
-        for key in ("sales_anomaly", "ad_diagnosis", "return_insights"):
+        for key, detail in (("sales_anomaly", "销量与趋势"), ("ad_diagnosis", "活动与优化"), ("return_insights", "问题商品")):
             card = main.locator(f"#scenario-{key}")
             data = run(card.locator('button[aria-label^="运行"]'), key)
-            output = main.locator("#agent-result")
-            expect(output).to_contain_text(data["trace_id"])
+            output = dialog.locator("#agent-result")
+            tabs = output.get_by_role("group", name="报告视图", exact=True)
+            expect(tabs.get_by_role("button")).to_have_text(["诊断概览", detail, "改善建议", "证据追溯", "执行过程"])
+            expect(tabs.get_by_role("button", name="诊断概览")).to_have_attribute("aria-pressed", "true")
+            expect(output.get_by_text("分析置信度", exact=True)).to_have_count(0)
             capture("workbench-" + key, output)
+            for label in (detail, "改善建议", "证据追溯", "执行过程"):
+                tab = tabs.get_by_role("button", name=label, exact=True)
+                tab.click()
+                expect(tab).to_have_attribute("aria-pressed", "true")
+            expect(output).to_contain_text(data["trace_id"])
+            page.keyboard.press("Escape")
         traces = page.request.get(args.api + "/api/ai/traces?limit=100", headers={"X-Demo-User": "u-admin"})
         assert set(trace_ids) <= {item["trace_id"] for item in traces.json()["items"]}
         print("PASS", width, len(trace_ids), "traces", flush=True)

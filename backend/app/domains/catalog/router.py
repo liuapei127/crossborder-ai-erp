@@ -18,10 +18,11 @@ from app.core.changes import Change, change_fields, commit_change, replay
 from app.core.database import get_db
 from app.models.entities import CompetitorSnapshot
 from .listing_optimization import review
-from . import product_review
+from . import product_review, media
 from app.core.security import UserContext, get_current_user
 from app.domains.catalog.service import (
-    MARKETS, CatalogScope, archive_precheck, compliance_of, listing_item, market_of,
+    MARKETS, CatalogScope, archive_precheck, barcode_of, compliance_of, listing_item, market_of,
+    normalize_barcode, set_barcode,
 )
 from app.domains.system.router import create_handoff_todo
 from app.models.entities import Listing, Platform, Product, SKU, Store, Supplier, SupplierQuote
@@ -47,6 +48,9 @@ router = APIRouter(prefix="/api/catalog", tags=["商品中心与多平台 Listin
 
 def _scope(db: Session = Depends(get_db), user: UserContext = Depends(get_current_user)):
     return CatalogScope(db, user)
+
+
+media.install(router, _scope)
 
 
 def _editor(scope: CatalogScope = Depends(_scope)):
@@ -93,6 +97,7 @@ class Specs(Payload):
 
 class SkuChanges(Payload):
     title: str | None = Field(None, min_length=1, max_length=200)
+    barcode: str | None = Field(None, max_length=64)
     sale_price: Money | None = None
     safety_stock: int | None = Field(None, ge=0)
     moq: PositiveInt | None = None
@@ -185,6 +190,20 @@ def get_sku(sku_id_or_code: str, scope: Scope):
     return _detail(scope, _sku(scope, sku_id_or_code))
 
 
+DUPLICATE_SKU = "SKU 编码重码，已存在相同编码"
+DUPLICATE_BARCODE = "商品条码重复，已存在相同条码"
+
+
+def _check_duplicate_barcode(db: Session, barcode: str | None, *, exclude_sku_id: str | None = None) -> None:
+    if not barcode:
+        return
+    for other in db.scalars(select(SKU)):
+        if exclude_sku_id and other.id == exclude_sku_id:
+            continue
+        if barcode_of(other) == barcode:
+            raise HTTPException(400, DUPLICATE_BARCODE)
+
+
 def _apply_changes(scope: CatalogScope, sku: SKU, body: SkuChanges):
     changes = body.model_dump(include=set(SkuChanges.model_fields), exclude_unset=True,
                               exclude_none=isinstance(body, NewSku))
@@ -201,6 +220,10 @@ def _apply_changes(scope: CatalogScope, sku: SKU, body: SkuChanges):
                 sku.status = "active"
         if body.default_supplier_id is not None and not scope.db.get(Supplier, body.default_supplier_id):
             raise HTTPException(400, "供应商不存在")
+    if "barcode" in changes:
+        barcode = normalize_barcode(changes.pop("barcode"))
+        _check_duplicate_barcode(scope.db, barcode, exclude_sku_id=sku.id)
+        set_barcode(sku, barcode)
     if "specs" in changes:
         specs = json.loads(sku.specs_json or "{}")
         specs.update(changes.pop("specs") or {})
@@ -209,9 +232,6 @@ def _apply_changes(scope: CatalogScope, sku: SKU, body: SkuChanges):
         if value is None and field in {"title", "sale_price", "moq", "safety_stock"}:
             raise HTTPException(400, f"{field} 不能为空")
         setattr(sku, field, value)
-
-
-DUPLICATE_SKU = "SKU 编码重码，已存在相同编码"
 
 
 @router.post("/skus")
@@ -241,7 +261,9 @@ def create_sku(body: NewSku, scope: Editor):
               status="active" if user.can_view_cost else "pending_cost", unit_cost=Decimal("0"))
     _apply_changes(scope, sku, body)
     if not user.can_view_cost:
-        sku.attributes_json = json.dumps({"draft_store_id": store.id if store else None})
+        attrs = json.loads(sku.attributes_json or "{}")
+        attrs["draft_store_id"] = store.id if store else None
+        sku.attributes_json = json.dumps(attrs, ensure_ascii=False)
         create_handoff_todo(db, title=f"请补齐 {sku.sku_code} 的供应商与采购成本",
                             target_role="admin", target_module="catalog", ref_type="sku",
                             ref_id=sku.sku_code, source_role=user.role, source_user_id=user.user_id,

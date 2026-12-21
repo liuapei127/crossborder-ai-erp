@@ -17,7 +17,6 @@ from app.domains.procurement import service as procurement
 from app.domains.sales_ads import service as svc
 from app.models.entities import InventoryBalance, SKU, SalesOrder, SalesOrderItem, Shipment
 
-DEMO_TODAY = date(2026, 12, 11)
 BREAK_EVEN_FORMULA = (
     "盈亏平衡 ACOS = 广告前贡献利润 / 销售净收入 × 100% "
     "= (销售净收入 - COGS - 平台费 - 退款) / 销售净收入 × 100% "
@@ -255,19 +254,16 @@ def _is_inventory_stale(updated_at: datetime | None, ref_today: date) -> tuple[b
     if updated_at is None:
         return True, "库存余额缺少更新时间，视为过期数据，请先核对仓内实存。"
     ts = updated_at if updated_at.tzinfo is not None else updated_at.replace(tzinfo=timezone.utc)
-    now_utc = datetime.now(timezone.utc)
-    if settings.demo_mode:
-        # Demo data seeded on DEMO_TODAY or freshly initialized today is fresh; older dates are stale.
-        days_before_demo = (ref_today - ts.date()).days
-        days_before_now = (now_utc - ts).total_seconds() / 86400.0
-        if days_before_demo > 2:
-            return True, f"库存快照更新时间 {ts.date()} 距演示基准日 {ref_today} 已超过 {days_before_demo} 天，库存数据已过期。"
-        if ts.date() not in (ref_today, svc.DEMO_END) and days_before_now > 3.0:
-            return True, f"库存快照更新时间 {ts.date()} 已超过 3 天未刷新，库存数据可能过期。"
+    if procurement.uses_fixed_inventory_date():
+        # Seed writes carry the installation timestamp, not a rolling inventory feed time.
+        age = (ref_today - ts.date()).days
+        if age > 2:
+            return True, f"库存快照更新时间 {ts.date()} 距演示基准日 {ref_today} 已有 {age} 天，库存数据已过期。"
         return False, None
-    days_old = (now_utc - ts).total_seconds() / 86400.0
-    if days_old > 2.0:
-        return True, f"库存快照更新时间 {ts.date()} 已超过 2 天未刷新，存在数据过期风险。"
+
+    max_days = 3 if settings.local_demo else 2
+    if datetime.now(timezone.utc) - ts > timedelta(days=max_days):
+        return True, f"库存快照更新时间 {ts.date()} 已超过 {max_days} 天未刷新，库存数据可能过期。"
     return False, None
 
 
@@ -282,7 +278,6 @@ def compute_inventory_map(
     Compute permission-scoped FBA stock, inbound ETA, stale detection, and
     current stock risk vs historical stockout separation per (store_id, sku_id).
     """
-    ref_today = DEMO_TODAY if settings.demo_mode else date.today()
     decision = procurement.decision_day()
     window = campaigns[0].get("sales_window_days", 7) if campaigns else 7
     targets = {
@@ -437,7 +432,7 @@ def compute_inventory_map(
         available = bal.available
         cover_days = svc.ratio(available * window, fact["qty"]) if rate else None
 
-        stale, stale_reason = _is_inventory_stale(bal.updated_at, ref_today)
+        stale, stale_reason = _is_inventory_stale(bal.updated_at, decision)
         last_sale = latest_sale_date.get((sid, sku_id))
         if last_sale and (end_date - last_sale).days > 2 and not stale:
             stale = True

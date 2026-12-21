@@ -69,7 +69,7 @@ def balance_row(bal, sku, wh, daily):
 
 
 def balances(db: Session, user: UserContext, sku_code=None, warehouse_id=None, *,
-             today=None, window=7, store_id=None, physical_only=False):
+             today=None, window=7, store_id=None, physical_only=False, sku_codes=None):
     if warehouse_id:
         user.require_warehouse_access(warehouse_id)
     stmt = select(InventoryBalance, SKU, Warehouse).join(
@@ -77,6 +77,8 @@ def balances(db: Session, user: UserContext, sku_code=None, warehouse_id=None, *
     ).join(Warehouse, Warehouse.id == InventoryBalance.warehouse_id)
     if sku_code:
         stmt = stmt.where(SKU.sku_code == sku_code)
+    if sku_codes is not None:
+        stmt = stmt.where(SKU.sku_code.in_(sku_codes))
     if warehouse_id:
         stmt = stmt.where(Warehouse.id == warehouse_id)
     records = [(b, sku, wh) for b, sku, wh in db.execute(stmt) if user.can_access_warehouse(wh.id)]
@@ -87,7 +89,7 @@ def balances(db: Session, user: UserContext, sku_code=None, warehouse_id=None, *
         # same SKU is listed in several overseas stores.
         from app.domains.procurement.service import decision_day
         as_of, daily = today or decision_day(), {}
-    elif today is None and window == 7 and not store_id:
+    elif today is None and window == 7 and not store_id and sku_codes is None:
         as_of, daily = daily_sales(db, user)
     else:
         as_of, daily = daily_sales(db, user, pairs=[(sku.id, wh) for _, sku, wh in records],
@@ -173,13 +175,15 @@ def return_row(ret, code):
     }
 
 
-def pending_returns(db, user, sku_code=None, warehouse_id=None):
+def pending_returns(db, user, sku_code=None, warehouse_id=None, *, sku_codes=None):
     stmt = select(ReturnOrder, SKU.sku_code).join(SKU).where(
         ReturnOrder.status.in_(("authorized", "received")),
         (ReturnOrder.received_qty < ReturnOrder.requested_qty) | (ReturnOrder.hold_qty > 0),
     )
     if sku_code:
         stmt = stmt.where(SKU.sku_code == sku_code)
+    if sku_codes is not None:
+        stmt = stmt.where(SKU.sku_code.in_(sku_codes))
     if warehouse_id:
         user.require_warehouse_access(warehouse_id)
         stmt = stmt.where(func.coalesce(ReturnOrder.warehouse_id, DEFAULT_WAREHOUSE) == warehouse_id)

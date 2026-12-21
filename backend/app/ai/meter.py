@@ -59,6 +59,7 @@ class Request:
     calls: int = 0
     failures: int = 0
     blocked: bool = False
+    steps: list[dict] = field(default_factory=list)
 
     def reserve(self):
         with self.lock:
@@ -77,12 +78,16 @@ class Request:
         with ledger() as db:
             saved = db.execute('INSERT INTO usage_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(trace,step) DO NOTHING',
                 (self.trace, step, self.day, self.agent, channel, model, retry, ms, state, inp, out, cached, *price))
-            if saved.rowcount and step and state != 'ok':
+            if saved.rowcount and step:
                 with self.lock:
-                    self.failures += 1
+                    self.steps.append(dict(step=step, model=model, ms=ms, state=state,
+                                           stage=phase.get(), input_tokens=inp, output_tokens=out))
+                    if state != 'ok':
+                        self.failures += 1
 
 
 active: ContextVar[Request | None] = ContextVar('usage_request', default=None)
+phase: ContextVar[str] = ContextVar('model_phase', default='业务处理')
 
 
 def report(day=None, agent=None, model=None, trace=None):

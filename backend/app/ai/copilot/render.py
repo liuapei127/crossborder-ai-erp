@@ -5,6 +5,7 @@ from app.core.security import UserContext
 from app.ai.schemas import AnswerClaim, EvidenceCheck
 
 from .evidence import clause_gaps, select_clauses
+from .facts import stock_lead
 from .metrics import MetricPlan
 from .planning import InventoryPlan
 
@@ -24,9 +25,13 @@ def joint_answer(plan: InventoryPlan | MetricPlan, outputs: dict, rag: dict, use
     title = f"【演示数据】{plan.sku_code} · 分仓库存（销量统计截至 {as_of}）"
     facts = []
     evidence, missing, notes = [], [], []
-    rows = inv.get("items", [])
+    rows = sorted(inv.get("items", []), key=lambda row: row.get("stock_pool") == "A_LOCAL")
     if rows and all(r.get("stock_pool") == "A_LOCAL" for r in rows):
         title = f"【演示数据】{plan.sku_code} · 国内中转库存（查询基准日 {as_of}）"
+    if rows and rows[0].get("sku_title"):
+        title = title.replace("【演示数据】", f"【演示数据】{rows[0]['sku_title']} · ", 1)
+    if len(rows) > 1 and all("sku_code" in row for row in rows):
+        title = title.replace("分仓库存", stock_lead(rows))
     if not rows:
         missing.append("当前授权范围的库存记录" if inv else "实时库存（查询暂不可用）")
     for row in rows:

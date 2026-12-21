@@ -86,7 +86,8 @@ SYSTEM_PROMPT = """你是跨境电商 ERP 广告投放决策规划器（Agent 05
 - 当关键证据已齐备或 available 为空时：decision="finish"，
   * evidence_ids 仅填写 gathered_evidence 中真实存在的证据编号（至少 1 个）；
   * selected_action_codes 仅从已取得的 action_codes 中按优先级选取；
-  * focus_note 用一句简短中文概括核心业务结论方向（不超过 100 字，禁止编造金额或百分比）。
+  * focus_note 用一句不超过 60 字的中文直接回答用户，说明优先处理的风险和建议动作。只用已核实证据，除完整 SKU 编码外不用数字，不列指标、金额、日期或活动清单。
+  * 库存过期须提醒更新，库存不足或未核实时不建议加投。盈亏平衡线为估算，不能断言实际亏损。预算和否词均须人工复核审批，不得声称已经执行。
 不得调用未在 available 列表中的工具，不得重复调用已执行工具。"""
 
 
@@ -711,7 +712,7 @@ def run_ad_optimization_graph(
         "model_calls": final_state["model_calls"],
         "tools_called": final_state["called_tools"],
         "snapshot_changed": final_state["snapshot_changed"],
-        "prompt_version": "ad-opt-v2",
+        "prompt_version": "ad-opt-v3",
     }
 
     return render_ad_response(

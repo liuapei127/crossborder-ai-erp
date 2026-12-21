@@ -244,3 +244,30 @@ def test_tools_and_agents_selected_sku_and_scope(user, monkeypatch):
             assert "B0DEMO3002" not in response.text
     assert len(prompts) == 2 and "'unit_cost': None" in prompts[0]
     assert all("SKU-A300" in p and "B0DEMO3002" not in p and "5.1" not in p for p in prompts)
+
+
+def test_sku_barcode_crud_and_duplicate_guard():
+    items = {s["sku_code"]: s for s in api("GET", "skus", "admin")["items"]}
+    assert items["SKU-A100"]["barcode"] == "EAN-6900001001001"
+    assert items["SKU-A400"]["barcode"] == "EAN-6900001004004"
+
+    # Draft SKU created by scoped operator preserves both barcode and draft visibility
+    created = api("POST", "skus", "us_ops", {**DRAFT, "barcode": " ean-6900001006006 "})
+    assert created["status"] == "pending_cost" and created["barcode"] == "EAN-6900001006006"
+    assert api("GET", "skus/SKU-A600", "us_ops")["barcode"] == "EAN-6900001006006"
+
+    # Global duplicate check rejects both same-scope and out-of-scope barcodes without leaking SKU codes
+    dup_same = api("POST", "skus", "us_ops", {**DRAFT, "sku_code": "SKU-A601", "barcode": "EAN-6900001006006"}, 400)
+    assert "条码重复" in dup_same["detail"]
+    dup_hidden = api("POST", "skus", "us_ops", {**DRAFT, "sku_code": "SKU-A602", "barcode": "ean-6900001004004"}, 400)
+    assert "条码重复" in dup_hidden["detail"] and "SKU-A400" not in dup_hidden["detail"]
+
+    # Updating own barcode is allowed; colliding with another SKU fails; clearing sets None
+    assert api("PATCH", "skus/SKU-A600", "us_ops", {"barcode": "ean-6900001006006"})["barcode"] == "EAN-6900001006006"
+    assert "条码重复" in api("PATCH", "skus/SKU-A600", "us_ops", {"barcode": "EAN-6900001001001"}, 400)["detail"]
+    assert api("PATCH", "skus/SKU-A600", "us_ops", {"barcode": "EAN-6900001006099"})["barcode"] == "EAN-6900001006099"
+    assert api("PATCH", "skus/SKU-A600", "us_ops", {"barcode": ""})["barcode"] is None
+
+    # Multiple SKUs without a barcode are allowed
+    blank = api("POST", "skus", "us_ops", {**DRAFT, "sku_code": "SKU-A603"})
+    assert blank["barcode"] is None

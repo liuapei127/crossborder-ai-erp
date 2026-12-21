@@ -2,6 +2,7 @@
 from pathlib import Path
 import os
 from playwright.sync_api import sync_playwright, expect
+from agent_response import agent_result
 
 OUT=Path('../agent03-edge-v2')
 OUT.mkdir(exist_ok=True)
@@ -21,7 +22,7 @@ def check(browser,width):
     def run(button,tag):
         with p.expect_response('**/api/ai/scenarios/listing_optimization',timeout=55000) as response:
             button.click()
-        data=response.value.json()
+        data=agent_result(response.value)
         print(tag,width,data.get('trace_id'),data.get('model_used'),data.get('limitations'),flush=True)
         assert data['model_used'].startswith('qwen:')
         assert data['listing_analysis']['field_refs']['title']==['L','P']

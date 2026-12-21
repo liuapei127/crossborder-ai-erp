@@ -18,6 +18,7 @@ LOGS = ROOT / "logs"
 VENV_PYTHON = ROOT / "backend" / ".venv" / "Scripts" / "python.exe"
 HOST = "127.0.0.1"
 API, WEB = 8001, 5174
+INTEGRATED_PORTS = (8021, 5191)
 
 
 def backend_python():
@@ -134,6 +135,10 @@ def check(port):
         raise ValueError("健康检查与 ERP 不符")
     if health.get("database_backend") != "mysql" or health.get("database_target") != "demo":
         raise ValueError("当前服务未使用 MySQL 演示库 crossborder_erp_demo")
+    if (API, WEB) == INTEGRATED_PORTS:
+        if (health.get('model_status') != 'bailian_demo' or not health.get('integrated_demo')
+                or health.get('rag_backend') != 'milvus' or not health.get('rag_health', {}).get('ready')):
+            raise ValueError('整合版模型、路由或 Milvus 未就绪')
     if port == WEB:
         direct = json.loads(get(API, "/api/health"))
         # Probe age, request counts and backend readiness can change between samples.
@@ -191,10 +196,16 @@ def start():
             raise RuntimeError("缺少前端依赖，请先安装 pnpm。")
         subprocess.run([pnpm, "install", "--frozen-lockfile"], cwd=frontend, check=True)
 
+    env = {"DATABASE_TARGET": "demo", "PYTHONUTF8": "1"}
+    if (API, WEB) == INTEGRATED_PORTS:
+        env.update(APP_ENV='demo', DEMO_MODE='true', MODEL_CHANNEL='bailian_demo',
+                   RAG_BACKEND='milvus', RAG_ONLINE_DEMO='true', RAG_WARMUP_ENABLED='true',
+                   COPILOT_DEMO_ROUTER='true', RAG_LOOKUP_TIMEOUT_SECONDS='10',
+                   COPILOT_JOINT_BUDGET_SECONDS='12')
     ensure_service(
         "ERP 后端", API, ROOT / "backend",
         [backend_python(), "-m", "uvicorn", "app.main:app", "--host", HOST, "--port", str(API)],
-        {"DATABASE_TARGET": "demo", "PYTHONUTF8": "1"},
+        env,
         "erp-backend.log",
     )
     # Vite 在非 CI 模式会监听 stdin 结束事件，后台运行时不依赖终端输入。
@@ -207,7 +218,9 @@ def start():
 
 
 def main():
+    global API, WEB
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--integrated', action='store_true', help='整合演示 8021/5191，启用在线模型和口语路由')
     parser.add_argument("--no-open", action="store_true", help="只启动并验证，不打开浏览器")
     parser.add_argument("--status", action="store_true", help="仅检查前后端状态")
     parser.add_argument("--stop", action="store_true", help="安全停止本项目的 8001/5174 服务")
@@ -215,6 +228,8 @@ def main():
     parser.add_argument("--restart-backend", action="store_true", help="仅重启后端 8001 服务")
     parser.add_argument("--restart-frontend", action="store_true", help="仅重启前端 5174 服务")
     args = parser.parse_args()
+    if args.integrated:
+        API, WEB = INTEGRATED_PORTS
     if args.status:
         print_status()
         return

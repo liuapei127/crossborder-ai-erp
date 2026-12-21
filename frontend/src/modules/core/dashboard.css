@@ -76,6 +76,42 @@
 .bi-detail table { width:100%; white-space:nowrap; text-align:right }
 .bi-detail :is(th,td) { padding:6px 10px; text-align:right; border-bottom:1px solid #e8ecf4 }
 .bi-detail p { margin-top:10px; color:#60718a }
+.bi-review { container-type:inline-size; padding:0 16px }
+.bi-review summary { display:flex; align-items:center; gap:10px; padding:14px 0; font-size:14px }
+.bi-review summary::-webkit-details-marker { display:none }
+.bi-review summary:hover { color:#453ec8 }
+.bi-review summary:focus-visible { outline:2px solid #5653d9; outline-offset:2px }
+.bi-review summary svg { margin-left:auto; color:#60718a; transition:transform .18s }
+.bi-review[open] summary { margin:0; border-bottom:1px solid #e8ecf4 }
+.bi-review[open] summary svg { transform:rotate(180deg) }
+.bi-review summary span,.bi-review h4 span { font-size:12px; color:#60718a; font-weight:400 }
+.bi-review-grid { display:grid; grid-template-columns:minmax(0,7fr) minmax(0,5fr); gap:24px; margin-top:16px }
+.bi-review-grid section { display:grid; grid-template-rows:auto 1fr; min-width:0; gap:10px }
+.bi-review h4 { display:flex; align-items:baseline; gap:8px; font-size:13px; font-weight:650 }
+.bi-review table { height:100%; border-collapse:separate; border-spacing:0; font-size:13px; color:#334561 }
+.bi-review :is(th,td) { padding:7px 10px; border:0 }
+.bi-review tr>:first-child { text-align:left }
+.bi-review thead th { color:#546583; font-size:12px; font-weight:550; background:#f2f5fa }
+.bi-review tbody th { font-weight:500 }
+.bi-review tbody tr+tr>* { border-top:1px solid #ebeff6 }
+.bi-review tbody tr:hover { background:#f6f8ff }
+.bi-review tfoot tr>* { color:#203352; background:#f2f5fa; font-weight:650 }
+.bi-review :is(thead,tfoot) th:first-child { border-radius:6px 0 0 6px }
+.bi-review :is(thead,tfoot) tr>:last-child { border-radius:0 6px 6px 0 }
+.bi-share { display:flex; align-items:center; justify-content:flex-end; gap:10px }
+.bi-share span:last-child { min-width:7ch }
+.bi-share span[aria-hidden] { width:clamp(48px,7cqi,100px); height:5px; border-radius:4px; background:#e9eef6; overflow:hidden }
+.bi-share i { display:block; height:100%; border-radius:inherit }
+.bi-review p { margin:12px 0 14px }
+@container (max-width:800px) {
+  .bi-review-grid { grid-template-columns:minmax(0,1fr); gap:20px }
+}
+@container (max-width:420px) {
+  .bi-review table { font-size:12px }
+  .bi-review :is(th,td) { padding:8px 4px }
+  .bi-review thead th { white-space:normal; text-wrap:balance }
+  .bi-share { gap:6px }
+}
 @media (max-width:1250px) {
   .bi-panel,.bi-kpi { padding:14px 15px }
   .bi-donut { grid-template-columns:1fr; gap:0 }

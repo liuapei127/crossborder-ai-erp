@@ -1,6 +1,7 @@
 import type { PurchaseSelection, SupplierHandoffCheckResp } from "@/lib/api";
 import { useWorkspace } from "@/components/ui/WorkspaceContext";
 import { ProfitAnalysisPanel } from "./ProfitAnalysisPanel";
+import { DiagnosisReport } from "./DiagnosisReport";
 import { SupplierEvaluationPanel, type SupplierEvalQuery } from "@/modules/core/procurement/SupplierEvaluationPanel";
 import { LogisticsRiskPanel, type LogisticsRerunParams } from "@/modules/inventory/LogisticsRiskPanel";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -17,14 +18,32 @@ import {
   ShieldAlert,
   Sparkles,
   Table2,
+  X,
   XCircle,
 } from "lucide-react";
 import { apiFetch, approveDraft, validPurchaseUnitCost, type AIScenarioResponse, type DraftRef, type DraftOverrides, type ProcurementMeta } from "@/lib/api";
 import { Badge, Button, Card, CardContent, CardHeader } from "@/components/ui/primitives";
 import { AIMarkdownReport } from "@/components/ai/AIMarkdownReport";
+import { CopilotRecords } from "./CopilotRecords";
+import { SqlResult } from "./SqlQuery";
+
+function ReportBody({ result }: { result: AIScenarioResponse }) {
+  if (result.copilot_parts?.length) return <div className="space-y-4">
+    {result.copilot_parts.map((part, i) => <ReportBody key={i} result={part} />)}
+  </div>;
+  if (result.sql_result) return <SqlResult result={result} />;
+  if (!result.record_list?.items.length) return <AIMarkdownReport content={result.summary} />;
+  return <>
+    {result.record_list.supplement && <AIMarkdownReport content={result.summary} />}
+    <CopilotRecords list={result.record_list} />
+  </>;
+}
 
 interface AIPanelProps {
+  businessReport?: boolean;
   title: string;
+  prompt?: string | null;
+  onFollowUp?: () => void;
   result: AIScenarioResponse | null;
   showReport?: boolean;
   loading?: boolean;
@@ -39,6 +58,7 @@ interface AIPanelProps {
   logisticsBusy?: boolean;
   onRerunLogistics?: (params: LogisticsRerunParams) => void;
   onOpenShipment?: (shipmentId: string) => void;
+  onClose?: () => void;
 }
 
 export function PurchaseDraftApproval({ draft, procurementMeta, canApprove = true, onExecuted, onOpenPO }: {
@@ -205,14 +225,20 @@ export function CopySummaryButton({ text }: { text: string }) {
   );
 }
 
-export function AIPanel({ title, result, showReport = true, loading, error, onDraftExecuted, procurementMeta, canApprove, supplierBusy, onRerunSupplier, onOpenPO, onHandoffAgent12, logisticsBusy, onRerunLogistics, onOpenShipment }: AIPanelProps) {
+export function AIPanel({ businessReport, title, prompt, onFollowUp, result, showReport = true, loading, error, onDraftExecuted, procurementMeta, canApprove, supplierBusy, onRerunSupplier, onOpenPO, onHandoffAgent12, logisticsBusy, onRerunLogistics, onOpenShipment, onClose }: AIPanelProps) {
   const {go,user}=useWorkspace();
   const [reportCollapsed, setReportCollapsed] = useState(false);
+  const [showEvidence, setShowEvidence] = useState(false);
   const [showAllEvidence, setShowAllEvidence] = useState(false);
+  const [showTrace, setShowTrace] = useState(false);
+  const [showLimitations, setShowLimitations] = useState(false);
 
   useEffect(() => {
     setReportCollapsed(false);
+    setShowEvidence(false);
     setShowAllEvidence(false);
+    setShowTrace(false);
+    setShowLimitations(false);
   }, [result?.trace_id]);
 
   const metrics = useMemo(() => {
@@ -245,6 +271,40 @@ export function AIPanel({ title, result, showReport = true, loading, error, onDr
     };
   }, [result]);
 
+  if (businessReport && result && !loading && !error && !result.draft_ref) {
+    const profit = result.profit_analysis;
+    if (profit) return <DiagnosisReport key={result.trace_id} result={result} detailLabel="利润拆解"
+      notices={<p className="text-xs text-slate-600">贡献利润 = 销售净收入 − 商品成本 − 平台费用 − 广告费用 − 退款。未扣头程、仓储及人工管理费，不是最终净利润。</p>}
+      overview={()=> <div className="diagnosis-list">
+        {profit.groups.slice(0,5).map(g=><div key={g.target_id}>
+          <strong>{g.store_name} · {g.sku_code} · {g.currency}</strong>
+          {g.comparable ? <p>上期 {g.previous} → 本期 {g.current}　变化 {g.delta} {g.currency}</p> :
+            <p className="diagnosis-note">暂不可比 · {g.issues.join("；")}</p>}
+        </div>)}
+        {profit.groups.length>5 && <p>全部 {profit.groups.length} 组数据见利润拆解。</p>}
+      </div>}>
+      <ProfitAnalysisPanel data={profit}/>
+    </DiagnosisReport>;
+    const logistics = result.logistics_analysis;
+    if (logistics) {
+      const kpi = logistics.overview;
+      return <DiagnosisReport key={result.trace_id} result={result} detailLabel="货件与推演"
+        notices={<>
+          {logistics.run_meta.snapshot_changed && <p className="diagnosis-note">底层数据已变动，请重新诊断。</p>}
+          {!logistics.cost_visible && <p className="diagnosis-note">金额与运价已按岗位隐藏。</p>}
+        </>}
+        overview={()=><div className="diagnosis-stats">
+          <div>在途货件<b>{kpi.active_shipment_count}</b></div>
+          <div>延误新增断货<b>{kpi.delay_induced_stockout_count}</b></div>
+          <div>原计划缺口<b>{kpi.planned_gap_only_count}</b></div>
+          <div>延误但不缺货<b>{kpi.delayed_safe_count}</b></div>
+          <div>资料待补<b>{kpi.unknown_count}</b></div>
+        </div>}>
+        <LogisticsRiskPanel data={logistics} busy={logisticsBusy ?? loading} onRerun={onRerunLogistics} onOpenShipment={onOpenShipment}/>
+      </DiagnosisReport>;
+    }
+  }
+
   const visibleEvidence =
     result && !showAllEvidence && result.evidence.length > 6
       ? result.evidence.slice(0, 6)
@@ -261,25 +321,50 @@ export function AIPanel({ title, result, showReport = true, loading, error, onDr
           {result && <Badge tone="amber">演示数据</Badge>}
           {result && !result.success && <Badge tone="rose">未命中 / 需核实</Badge>}
         </div>
-        {result && (
+        {(result || onClose) && (
           <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-slate-500">
-            <span className="rounded border border-slate-200 bg-white px-2 py-0.5 font-medium text-slate-700">
-              {result.agent_id}
-            </span>
-            <span className="rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-slate-700">
-              {result.model_used}
-            </span>
-            <span className="rounded border border-slate-200 bg-white px-2 py-0.5 tabular-nums">
-              数据截至 {result.data_as_of}
-            </span>
-            <span className="rounded border border-slate-200 bg-white px-2 py-0.5 font-mono">
-              {result.trace_id}
-            </span>
+            {result && (
+              <>
+                <span className="rounded border border-slate-200 bg-white px-2 py-0.5 font-medium text-slate-700">
+                  {result.agent_id}
+                </span>
+                <span className="rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-slate-700">
+                  {result.model_used}
+                </span>
+                <span className="rounded border border-slate-200 bg-white px-2 py-0.5 tabular-nums">
+                  数据截至 {result.data_as_of}
+                </span>
+                <span className="rounded border border-slate-200 bg-white px-2 py-0.5 font-mono">
+                  {result.trace_id}
+                </span>
+              </>
+            )}
+            {onClose && (
+              <Button size="sm" variant="ghost" onClick={onClose} aria-label="关闭诊断">
+                <X className="h-3.5 w-3.5" />
+                关闭
+              </Button>
+            )}
           </div>
         )}
       </CardHeader>
 
       <CardContent className="space-y-5">
+        {prompt && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-200/80 bg-indigo-50/45 px-4 py-3">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
+              <Badge tone="indigo">本次提问</Badge>
+              <span className="text-sm font-medium text-slate-900">{prompt}</span>
+            </div>
+            {onFollowUp && (
+              <Button size="sm" variant="outline" onClick={onFollowUp}>
+                去全局 Copilot 继续追问
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Button>
+            )}
+          </div>
+        )}
+
         {loading && (
           <div className="flex items-center gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-sm text-slate-700">
             <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-indigo-600" />
@@ -428,6 +513,110 @@ export function AIPanel({ title, result, showReport = true, loading, error, onDr
               />
             )}
 
+            {/* 2.5 Product Enrichment Field Matrix & Missing-Data Guidance */}
+            {result.product_analysis && (() => {
+              const pa = result.product_analysis;
+              const allFields = Object.values(pa.fields || {});
+              const isIncompleteText = (val: unknown) => typeof val === "string" && /待|过期|失效|缺|未/.test(val);
+              const missingFields = allFields.filter((f) => f.state === "缺失");
+              const incompletePending = allFields.filter((f) => f.state === "待核" && isIncompleteText(f.current));
+              const verifyOriginal = allFields.filter((f) => f.state === "待核" && !isIncompleteText(f.current));
+              const populatedCount = allFields.filter((f) => f.current !== null && f.current !== undefined && f.current !== "").length;
+              const canOpenCatalog = Boolean(user?.allowed_modules.includes("catalog"));
+              const openReview = () => go("catalog", "product-review/" + (pa.store_id || ""), pa.sku_code);
+              const fmtFieldValue = (val: unknown, unit: string) => {
+                if (val === null || val === undefined || val === "") return "—";
+                const body = Array.isArray(val) ? val.join(" × ") : String(val);
+                return unit ? `${body} ${unit}` : body;
+              };
+              return (
+                <div className="space-y-3">
+                  {(missingFields.length > 0 || incompletePending.length > 0 || verifyOriginal.length > 0) && (
+                    <div
+                      className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3.5 text-xs ${
+                        missingFields.length > 0
+                          ? "border-amber-200 bg-amber-50/70 text-amber-950"
+                          : "border-sky-200 bg-sky-50/50 text-slate-800"
+                      }`}
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="font-semibold">
+                          {missingFields.length > 0
+                            ? `${pa.sku_code} 发现 ${missingFields.length} 项欠缺字段：${missingFields.map((f) => f.label).join("、")}`
+                            : `${pa.sku_code} 全部 ${populatedCount}/${allFields.length} 项主档已录入；其中 ${verifyOriginal.length} 项涉税/合规字段按风控红线标为「需核原件」${incompletePending.length > 0 ? `，${incompletePending.length} 项（${incompletePending.map((f) => f.label).join("、")}）待补齐` : ""}`}
+                        </div>
+                        <p className="text-[11.5px] opacity-85">
+                          {missingFields.length > 0
+                            ? "当前页面为只读体检，严禁模型编造缺失规格；如需补齐，请前往「商品资料复核」粘贴供应商说明或上传 CSV/XLSX 原始凭证。"
+                            : "物理与装箱参数已完成交叉核验；涉税、清关及认证记录不由 AI 自动签发背书，如需上传/复核原件可直达「商品资料复核」。"}
+                        </p>
+                      </div>
+                      {canOpenCatalog && (
+                        <Button size="sm" variant={missingFields.length > 0 ? "primary" : "outline"} onClick={openReview}>
+                          直接去商品资料复核上传凭证
+                          <ArrowRight className="h-3.5 w-3.5" />
+                        </Button>
+                      )}
+                    </div>
+                  )}
+
+                  {allFields.length > 0 && (
+                    <section className="rounded-xl border border-slate-200/90 bg-white">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 text-xs">
+                        <div className="flex items-center gap-2 font-semibold text-slate-800">
+                          <Table2 className="h-3.5 w-3.5 text-indigo-600" />
+                          <span>{pa.sku_code} 商品主档资料明细</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-nums">
+                          <Badge tone="emerald">已录入 {populatedCount} / {allFields.length} 项</Badge>
+                          {missingFields.length > 0 && <Badge tone="rose">缺失 {missingFields.length} 项</Badge>}
+                          {incompletePending.length > 0 && <Badge tone="amber">待补齐 {incompletePending.length} 项</Badge>}
+                          {verifyOriginal.length > 0 && <Badge tone="sky">需核原件 {verifyOriginal.length} 项</Badge>}
+                        </div>
+                      </div>
+                      <div className="grid gap-px bg-slate-200/70 sm:grid-cols-2 lg:grid-cols-3">
+                        {allFields.map((f) => {
+                          const isMissing = f.state === "缺失";
+                          const isRecorded = f.state === "已记录" || f.state === "一致";
+                          const isIncomplete = f.state === "待核" && isIncompleteText(f.current);
+                          const isVerifyOriginal = f.state === "待核" && !isIncomplete;
+                          const badgeTone = isMissing ? "rose" : isRecorded ? "emerald" : isIncomplete ? "amber" : "sky";
+                          const badgeLabel = isMissing ? "缺失" : isRecorded ? f.state : isIncomplete ? "待补齐" : "需核原件";
+                          return (
+                            <div
+                              key={f.key}
+                              className={`flex flex-col justify-between gap-1.5 bg-white p-3 text-xs ${
+                                isMissing ? "bg-rose-50/35" : isIncomplete ? "bg-amber-50/25" : ""
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-medium text-slate-500">{f.label}</span>
+                                <Badge tone={badgeTone}>{badgeLabel}</Badge>
+                              </div>
+                              <div className={`font-semibold tabular-nums break-words ${isMissing ? "text-rose-600" : "text-slate-900"}`}>
+                                {isMissing ? "未录入" : fmtFieldValue(f.current, f.unit)}
+                              </div>
+                              {isVerifyOriginal && (
+                                <span className="text-[11px] text-slate-400">涉税/合规红线 · 需核验原始凭证</span>
+                              )}
+                              {isIncomplete && (
+                                <span className="text-[11px] text-amber-700">合规状态未完成 · 需补齐凭证</span>
+                              )}
+                              {isMissing && canOpenCatalog && (
+                                <button className="v-link self-start text-[11px]" onClick={openReview}>
+                                  去商品资料复核上传凭证 ↗
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  )}
+                </div>
+              );
+            })()}
+
             {/* 3. Findings (Prioritized High -> Medium -> Info) */}
             {metrics.sortedFindings.length > 0 && (
               <section>
@@ -464,6 +653,14 @@ export function AIPanel({ title, result, showReport = true, loading, error, onDr
                           </Badge>
                         </div>
                         <p className="mt-1.5 text-xs leading-relaxed text-slate-600">{f.detail}</p>
+                        {result.product_analysis && (f.title.includes("缺失") || f.detail.includes("请补充原始凭证")) && user?.allowed_modules.includes("catalog") && (
+                          <button
+                            className="v-link mt-1.5"
+                            onClick={() => go("catalog", "product-review/" + (result.product_analysis?.store_id || ""), result.product_analysis?.sku_code)}
+                          >
+                            去商品资料复核上传凭证 ↗
+                          </button>
+                        )}
                         {result.scenario==="morning_brief" && f.sku_code && f.title.includes("利润") && user?.allowed_modules.includes("finance") &&
                           <button className="v-link" onClick={()=>go("finance","profit",f.sku_code??undefined)}>查看利润桥 ↗</button>}
                       </div>
@@ -513,8 +710,8 @@ export function AIPanel({ title, result, showReport = true, loading, error, onDr
             {showReport && <section className="overflow-hidden rounded-xl border border-slate-200/90 bg-white">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-4 py-2.5">
                 <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
-                  <FileText className="h-3.5 w-3.5 text-slate-500" />
-                  <span>AI 分析与草稿正文</span>
+                  <FileText className="h-3.5 w-3.5 text-indigo-500" />
+                  <span>AI 诊断简报</span>
                 </div>
                 <div className="flex items-center gap-1.5">
                   <CopySummaryButton key={result.trace_id} text={result.summary} />
@@ -541,7 +738,7 @@ export function AIPanel({ title, result, showReport = true, loading, error, onDr
                     result.success ? "bg-white" : "bg-rose-50/40"
                   }`}
                 >
-                  <AIMarkdownReport content={result.summary} />
+                  <ReportBody result={result} />
                 </div>
               )}
             </section>}
@@ -567,100 +764,130 @@ export function AIPanel({ title, result, showReport = true, loading, error, onDr
                 onOpenShipment={onOpenShipment}
               />
             )}
-            {/* 6. Evidence Table */}
-            {result.evidence.length > 0 && (
-              <section>
-                <div className="mb-2.5 flex items-center justify-between">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-slate-700">
-                    <Table2 className="h-3.5 w-3.5 text-slate-500" />
-                    <span>可追溯数据证据 ({result.evidence.length})</span>
+            {/* 6. Collapsible Audit Footer: Evidence, Trace & Limitations */}
+            {(result.evidence.length > 0 || result.graph_trace.length > 0 || result.limitations.length > 0) && (
+              <div className="space-y-3 border-t border-slate-100 pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-4">
+                    {result.evidence.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowEvidence((v) => !v)}
+                        className="inline-flex items-center gap-1.5 font-medium text-slate-600 transition hover:text-indigo-700"
+                      >
+                        <Table2 className="h-3.5 w-3.5" />
+                        <span>可追溯数据证据 ({result.evidence.length})</span>
+                        {showEvidence ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                      </button>
+                    )}
+
+                    {result.graph_trace.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowTrace((v) => !v)}
+                        className="inline-flex items-center gap-1.5 font-medium text-slate-600 transition hover:text-indigo-700"
+                      >
+                        <GitBranch className="h-3.5 w-3.5" />
+                        <span>执行轨迹 ({result.graph_trace.length})</span>
+                        {showTrace ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                      </button>
+                    )}
+
+                    {result.limitations.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowLimitations((v) => !v)}
+                        className="inline-flex items-center gap-1.5 font-medium text-slate-600 transition hover:text-amber-700"
+                      >
+                        <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
+                        <span>口径边界与限制 ({result.limitations.length})</span>
+                        {showLimitations ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                      </button>
+                    )}
                   </div>
-                  {result.evidence.length > 6 && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => setShowAllEvidence((v) => !v)}
-                    >
-                      {showAllEvidence ? "收起部分证据" : `展开全部 ${result.evidence.length} 条`}
-                    </Button>
-                  )}
                 </div>
-                <div className="ai-evidence-table overflow-x-auto rounded-xl border border-slate-200/90 bg-white">
-                  <table className="w-full border-collapse text-left text-xs">
-                    <thead className="border-b border-slate-200 bg-slate-50/90 text-slate-600">
-                      <tr>
-                        <th className="whitespace-nowrap px-3.5 py-2.5 font-semibold">来源</th>
-                        <th className="whitespace-nowrap px-3.5 py-2.5 font-semibold">指标 / 段落</th>
-                        <th className="whitespace-nowrap px-3.5 py-2.5 font-semibold">计算值</th>
-                        <th className="px-3.5 py-2.5 font-semibold">口径与备注</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {visibleEvidence.map((ev, idx) => (
-                        <tr key={idx} className={idx % 2 === 1 ? "bg-slate-50/40" : ""}>
-                          <td className="whitespace-nowrap px-3.5 py-2 font-mono text-[11px] text-slate-500">
-                            {ev.evidence_id && "["+ev.evidence_id+"] "}{ev.source_type}:{ev.source_id}
-                          </td>
-                          <td className="px-3.5 py-2 font-medium text-slate-800">
-                            {ev.metric}
-                            {ev.document_status && <div className="text-xs text-slate-600">{ev.document_status}</div>}
-                          </td>
-                          <td
-                            className={
-                              ev.source_type === "rag_document" || result.profit_analysis
-                                ? "max-w-[min(52rem,60vw)] whitespace-pre-wrap break-words px-3.5 py-2 font-medium text-slate-700"
-                                : "whitespace-nowrap px-3.5 py-2 font-semibold tabular-nums text-indigo-700"
-                            }
-                          >
-                            {typeof ev.value === "object" && ev.value !== null
-                              ? JSON.stringify(ev.value)
-                              : String(ev.value)}{" "}
-                            {ev.currency || ev.unit || ""}
-                          </td>
-                          <td className="px-3.5 py-2 text-slate-600">{ev.calculation_note || ev.time_range || "-"}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </section>
-            )}
 
-            {/* 7. Execution Trace Stepper */}
-            {result.graph_trace.length > 0 && (
-              <section>
-                <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold tracking-wide text-slate-700">
-                  <GitBranch className="h-3.5 w-3.5 text-slate-500" />
-                  <span>执行轨迹</span>
-                  <span className="font-normal text-slate-400">LangGraph / Agent 节点</span>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  {result.graph_trace.map((step, idx) => (
-                    <div key={idx} className="flex items-center gap-2">
-                      <div className="flex items-center gap-1.5 rounded-lg border border-slate-200/90 bg-slate-50/80 px-2.5 py-1.5 text-xs">
-                        <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-slate-800 text-[10px] font-semibold text-white">
-                          {idx + 1}
-                        </span>
-                        <span className="font-mono font-semibold text-slate-800">{step.node}</span>
-                        <span className="text-slate-500">{step.summary}</span>
+                {showEvidence && result.evidence.length > 0 && (
+                  <section className="space-y-2">
+                    {result.evidence.length > 6 && (
+                      <div className="flex justify-end">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => setShowAllEvidence((v) => !v)}
+                        >
+                          {showAllEvidence ? "收起部分证据" : `展开全部 ${result.evidence.length} 条`}
+                        </Button>
                       </div>
-                      {idx < result.graph_trace.length - 1 && (
-                        <ArrowRight className="h-3.5 w-3.5 shrink-0 text-slate-300" />
-                      )}
+                    )}
+                    <div className="ai-evidence-table overflow-x-auto rounded-xl border border-slate-200/90 bg-white">
+                      <table className="w-full border-collapse text-left text-xs">
+                        <thead className="border-b border-slate-200 bg-slate-50/90 text-slate-600">
+                          <tr>
+                            <th className="whitespace-nowrap px-3.5 py-2.5 font-semibold">来源</th>
+                            <th className="whitespace-nowrap px-3.5 py-2.5 font-semibold">指标 / 段落</th>
+                            <th className="whitespace-nowrap px-3.5 py-2.5 font-semibold">计算值</th>
+                            <th className="px-3.5 py-2.5 font-semibold">口径与备注</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {visibleEvidence.map((ev, idx) => (
+                            <tr key={idx} className={idx % 2 === 1 ? "bg-slate-50/40" : ""}>
+                              <td className="whitespace-nowrap px-3.5 py-2 font-mono text-[11px] text-slate-500">
+                                {ev.evidence_id && "[" + ev.evidence_id + "] "}
+                                {ev.source_type}:{ev.source_id}
+                              </td>
+                              <td className="px-3.5 py-2 font-medium text-slate-800">
+                                {ev.metric}
+                                {ev.document_status && <div className="text-xs text-slate-600">{ev.document_status}</div>}
+                              </td>
+                              <td
+                                className={
+                                  ev.source_type === "rag_document" || result.profit_analysis
+                                    ? "max-w-[min(52rem,60vw)] whitespace-pre-wrap break-words px-3.5 py-2 font-medium text-slate-700"
+                                    : "whitespace-nowrap px-3.5 py-2 font-semibold tabular-nums text-indigo-700"
+                                }
+                              >
+                                {typeof ev.value === "object" && ev.value !== null
+                                  ? JSON.stringify(ev.value)
+                                  : String(ev.value)}{" "}
+                                {ev.currency || ev.unit || ""}
+                              </td>
+                              <td className="px-3.5 py-2 text-slate-600">{ev.calculation_note || ev.time_range || "-"}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
                     </div>
-                  ))}
-                </div>
-              </section>
-            )}
+                  </section>
+                )}
 
-            {/* 8. Limitations */}
-            {result.limitations.length > 0 && (
-              <div className="flex items-start gap-2 rounded-xl border border-amber-200/90 bg-amber-50/60 p-3.5 text-xs leading-relaxed text-amber-950">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-                <div>
-                  <span className="font-semibold">口径边界与限制：</span>
-                  {result.limitations.join("；")}
-                </div>
+                {showTrace && result.graph_trace.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2 rounded-xl bg-slate-50/80 p-3">
+                    {result.graph_trace.map((step, idx) => (
+                      <div key={idx} className="flex items-center gap-2">
+                        <div className="flex items-center gap-1.5 rounded-lg border border-slate-200/90 bg-white px-2.5 py-1 text-xs">
+                          <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-slate-700 text-[10px] font-semibold text-white">
+                            {idx + 1}
+                          </span>
+                          <span className="font-mono font-semibold text-slate-800">{step.node}</span>
+                          <span className="text-slate-500">{step.summary}</span>
+                        </div>
+                        {idx < result.graph_trace.length - 1 && (
+                          <ArrowRight className="h-3.5 w-3.5 shrink-0 text-slate-300" />
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {showLimitations && result.limitations.length > 0 && (
+                  <ul className="space-y-1 rounded-xl border border-amber-200/80 bg-amber-50/50 px-4 py-3 text-xs leading-relaxed text-amber-950">
+                    {result.limitations.map((item, idx) => (
+                      <li key={idx}>· {item}</li>
+                    ))}
+                  </ul>
+                )}
               </div>
             )}
           </>

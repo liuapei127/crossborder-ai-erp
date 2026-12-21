@@ -193,7 +193,7 @@ def list_coordination_cases(
         )
         .all()
     )
-    see_all = user.role in {"pm", "approver", "admin"}
+    see_all = _is_pm_coordinator(user)
     visible = [
         c
         for c in rows

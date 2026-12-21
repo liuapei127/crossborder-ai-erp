@@ -100,7 +100,14 @@ export const BOSS_AGENT_KEYS = new Set([
   "smart_replenishment",
 ]);
 
+export interface RecordScope {
+  store_id?: string | null;
+  warehouse_code?: string | null;
+  currency?: string | null;
+}
+
 export interface DeepLinkTarget {
+  scope?: RecordScope;
   module: NavModuleKey;
   tab?: string | null;
   refId?: string | null;
@@ -174,6 +181,7 @@ export interface FindingItem {
 }
 
 export interface RecommendationItem {
+  evidence_ids?: string[];
   action: string;
   priority: "P0" | "P1" | "P2";
   rationale: string;
@@ -529,7 +537,50 @@ export interface BriefSchedule {
   next_at?:string;
   report_id?:string|null;
 }
+export interface CopilotRecord extends RecordScope {
+  stock?: {
+    product: string; warehouse: string; local: boolean; available: number | null;
+    inbound: number | null; eta: string | null; cover: number | null; age?: number | null;
+    risk: string; outlook: string; sales_through: string | null; business_day: string; window: number;
+  } | null;
+  title: string;
+  detail: string;
+  module: NavModuleKey;
+  tab: string | null;
+  ref_id: string;
+  todo_id: string | null;
+  is_read: boolean | null;
+}
+
+export interface CopilotRecordList {
+  heading: string;
+  items: CopilotRecord[];
+  notes: string[];
+  supplement?: boolean;
+}
+
 export interface AIScenarioResponse {
+  copilot_plan?: {
+    id: number; title: string; after: number[]; note: string; result_index: number | null;
+    condition?: {
+      subject: string; expression: string; matched: boolean | null;
+      checks: { metric: string; unit: string; operator: string; threshold: string;
+        actual: string | null; matched: boolean | null }[];
+    } | null;
+    status: "pending" | "answered" | "partial" | "clarify" | "refused" | "skipped" | "blocked";
+  }[];
+  answer_mode?: "direct" | "query" | "decision" | "knowledge" | null;
+  copilot_parts?: AIScenarioResponse[];
+  copilot_highlights?: string[];
+  follow_up_questions?: string[];
+  model_audit?: {
+    calls: number; failures: number; adopted: boolean; state: string; channel: string; elapsed_ms?: number;
+    steps?: { step: number; model: string; stage: string; state: string; ms: number;
+      validation?: { code: string; message: string };
+      input_tokens?: number | null; output_tokens?: number | null }[];
+  } | null;
+  record_list?: CopilotRecordList | null;
+  sql_result?: { sql: string; columns: string[]; rows: string[][]; details?: CopilotRecordList[] } | null;
   product_analysis?: import("@/modules/catalog/ProductReview").ProductReport | null;
   listing_analysis?: import('@/modules/catalog/ListingReview').ListingReport | null;
   executive_brief?:ExecutiveBrief|null;
@@ -572,7 +623,7 @@ export function getCurrentDemoUser() {
   return currentDemoUser;
 }
 
-export async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
+async function request(path: string, options: RequestInit) {
   const headers = new Headers(options.headers || {});
   if (currentDemoUser) headers.set("X-Demo-User", currentDemoUser);
   else headers.delete("X-Demo-User");
@@ -580,17 +631,86 @@ export async function apiFetch<T>(path: string, options: RequestInit = {}): Prom
     headers.set("Content-Type", "application/json");
   }
   const res = await fetch(path, { ...options, headers });
-  const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
     const msg = (data && (data.detail || data.message)) || `请求失败 (${res.status})`;
     throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
   }
-  return data as T;
+  return res;
 }
 
-export function runAIScenario(scenarioKey: string, payload: Record<string, unknown> = {}) {
+export async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
+  return (await request(path, options)).json().catch(() => ({})) as Promise<T>;
+}
+
+export type AgentProgress = { status: string; text: string };
+type StreamOptions = { signal?: AbortSignal; update: (progress: AgentProgress) => void };
+
+export async function streamAnswer(path: string, payload: Record<string, unknown>, { signal, update }: StreamOptions) {
+  const res = await request(path, {
+    method: "POST", signal, headers: { Accept: "application/x-ndjson" }, body: JSON.stringify(payload),
+  });
+  // Older servers return the original JSON payload. Never repeat a POST to negotiate the format.
+  if (res.headers.get("content-type")?.includes("application/json")) return await res.json() as AIScenarioResponse;
+  if (!res.body) throw new Error("未收到回答。");
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let pending = "";
+  let status = "正在整理回答";
+  let text = "";
+  let shown = 0;
+  let timer: number | undefined;
+  const instant = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  // Batch token bursts into short paints. Catch up in at most 16 frames for a verified report.
+  function paint() {
+    if (signal?.aborted) return;
+    shown = instant || document.hidden ? text.length : Math.min(text.length, shown + Math.max(3, Math.ceil(text.length / 16)));
+    if (shown < text.length && /[\uD800-\uDBFF]/.test(text[shown - 1])) shown++;
+    update({status, text: text.slice(0, shown)});
+  }
+  try {
+    while (true) {
+      const {value, done} = await reader.read();
+      signal?.throwIfAborted();
+      pending += value ?? "";
+      const lines = pending.split("\n");
+      pending = done ? "" : lines.pop()!;
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        let event;
+        try { event = JSON.parse(line); }
+        catch { throw new Error("未收到完整回答，请重试。"); }
+        const {type, data} = event;
+        if (type === "error") throw new Error(data.detail || "分析未完成，请重试。");
+        if (type === "result") {
+          window.clearInterval(timer);
+          while (shown < text.length && !document.hidden && !signal?.aborted) {
+            await new Promise(resolve => window.setTimeout(resolve, 30));
+            paint();
+          }
+          signal?.throwIfAborted();
+          return data as AIScenarioResponse;
+        }
+        if (type === "status") status = data;
+        if (type === "reset") { text = ""; shown = 0; }
+        if (type === "delta") {
+          if (!text) status = "正在输出回答";
+          text += data;
+          if (timer === undefined) timer = window.setInterval(() => { if (shown < text.length) paint(); }, 30);
+        }
+        if (type !== "delta" || !shown || instant) paint();
+      }
+      if (done) throw new Error("回答传输中断，请查看执行记录或重试。");
+    }
+  } finally {
+    window.clearInterval(timer);
+    await reader.cancel().catch(() => {});
+  }
+}
+
+export function runAIScenario(scenarioKey: string, payload: Record<string, unknown> = {}, stream?: StreamOptions) {
   // A server without the two-step protocol must never treat diagnosis as a write.
   const endpoint = scenarioKey === "smart_replenishment" ? "/api/ai/replenishment/v2" : `/api/ai/scenarios/${scenarioKey}`;
+  if (stream && payload.mode !== "create_draft") return streamAnswer(endpoint, payload, stream);
   return apiFetch<AIScenarioResponse>(endpoint, {
     method: "POST",
     body: JSON.stringify(payload),

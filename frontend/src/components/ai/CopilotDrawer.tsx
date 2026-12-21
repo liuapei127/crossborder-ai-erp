@@ -3,14 +3,26 @@ import {
   ArrowDown, ArrowLeft, ArrowUpRight, BookOpen, ChevronDown, ChevronsUpDown, FileSearch, History,
   LoaderCircle, MessageSquarePlus, PackageSearch, RefreshCw, RotateCcw, Send, Sparkles, TrendingDown,
 } from "lucide-react";
-import { apiFetch, type AIScenarioResponse, type UserProfile } from "@/lib/api";
-import { AccessibleModal, Badge, Button } from "@/components/ui/primitives";
+import { apiFetch, streamAnswer, type AgentProgress, type AIScenarioResponse, type UserProfile } from "@/lib/api";
+import { StreamPreview } from "./AgentStream";
+import { Badge, Button } from "@/components/ui/primitives";
+import { AgentDialog } from "./AgentDialog";
 import { AIMarkdownReport } from "./AIMarkdownReport";
 import { JointReply, jointView, QueryActions } from "./CopilotEvidence";
 import { AIPanel, CopySummaryButton } from "./AIPanel";
+import { SqlResult } from "./SqlQuery";
+import { CopilotRecords } from "./CopilotRecords";
+import { WorkspaceContext, type Navigate } from "@/components/ui/WorkspaceContext";
+import { ExecutionDetails, TaskPlan } from "./ExecutionDetails";
 import "./copilot.css";
 
-function starterQuestions(profile: UserProfile | null) {
+const modeTitles = {
+  direct: "确定性查询", query: "复杂查询", decision: "业务诊断与决策", knowledge: "业务知识与咨询",
+} as const;
+
+type Starter = { icon: typeof BookOpen; question: string; mode?: keyof typeof modeTitles };
+
+function starterQuestions(profile: UserProfile | null): Starter[] {
   const modules = profile?.allowed_modules ?? [];
   const stores = profile?.allowed_store_ids ?? [];
   const warehouses = profile?.allowed_warehouse_ids ?? [];
@@ -18,6 +30,16 @@ function starterQuestions(profile: UserProfile | null) {
   const exampleSku = canSee("store-amz-us") ? "SKU-A100" : canSee("store-amz-uk") ? "SKU-A400" : "";
   const questions: { icon: typeof BookOpen; question: string }[] = [];
   const inventory = modules.includes("inventory") && warehouses.length > 0;
+  if (profile?.demo && profile.role === "admin" && inventory && canSee("store-amz-us")
+      && profile.can_view_money && profile.can_view_cost
+      && modules.includes("sales") && modules.includes("ads") && modules.includes("finance")) {
+    return [
+      { mode: "direct", icon: PackageSearch, question: "SKU-A100 美西仓还有多少可用库存？" },
+      { mode: "query", icon: FileSearch, question: "美国站近7天按 SKU 汇总销量，降序取前3名" },
+      { mode: "decision", icon: TrendingDown, question: "SKU-A100 现在适合提高广告预算吗？" },
+      { mode: "knowledge", icon: BookOpen, question: "FNSKU 和 MSKU 的区别是什么？" },
+    ];
+  }
   const local = warehouses.length === 1 && warehouses[0] === "wh-sz-cn";
   const warehouse = local ? "深圳仓" : "授权仓库";
   const stock = () => {
@@ -42,8 +64,13 @@ function starterQuestions(profile: UserProfile | null) {
       questions.push({ icon: FileSearch, question: "美国站 SKU-A100 近 7 天贡献利润变化多少？按口径扣过头程了吗？" });
     }
     if (canSee("store-amz-us")) questions.push({ icon: TrendingDown, question: "为什么 SKU-A100 近期利润下降？" });
-    if (canSee("store-amz-uk") && warehouses.some(w => w === "*" || w === "wh-fba-uk")) {
+    if (profile.role === "finance") {
+      questions.push({ icon: FileSearch, question: "哪些请款单待付款？" });
+    }
+    if (inventory && canSee("store-amz-uk") && warehouses.some(w => w === "*" || w === "wh-fba-uk")) {
       questions.push({ icon: PackageSearch, question: "查询英国站 SKU-A400 的库存和利润" });
+    } else if (canSee("store-amz-uk")) {
+      questions.push({ icon: TrendingDown, question: "查询英国站 SKU-A400 的贡献利润" });
     }
   }
   if (modules.includes("ads") && profile?.can_view_money && exampleSku) {
@@ -69,7 +96,7 @@ type Turn = {
   sentAt: number;
   followUpSku?: string;
 } & (
-  | { status: "pending" }
+  | { status: "pending"; progress?: AgentProgress }
   | { status: "answered"; result: AIScenarioResponse }
   | { status: "failed"; error: string }
 );
@@ -122,10 +149,10 @@ function Starters({ profile, onAsk }: { profile: UserProfile | null; onAsk: (que
       <h3>想了解哪项业务？</h3>
       <p>{profile?.job_title || "当前岗位"} · 选择问题开始对话，也可以输入问题连续追问</p>
       <div className="cp-examples" aria-label="示例问题">
-        {starterQuestions(profile).map(({ icon: Icon, question }) => (
+        {starterQuestions(profile).map(({ icon: Icon, question, mode }) => (
           <button key={question} type="button" onClick={() => onAsk(question)}>
             <Icon size={17} />
-            <span>{question}</span>
+            <span data-mode={mode ? modeTitles[mode] : undefined}>{question}</span>
             <ArrowUpRight size={15} />
           </button>
         ))}
@@ -141,19 +168,84 @@ type AnswerProps = {
   requery?: () => void;
 };
 
+const statusText = { partial: "部分结果", denied: "无访问权限", refused: "未执行", clarify: "需要补充信息" };
+
+function AnswerStatus({ result }: { result: AIScenarioResponse }) {
+  const status = result.answer_status;
+  if (!status || status === "answered" || result.route === "joint") return null;
+  return <span className="cp-answer-status" data-status={status}>{statusText[status]}</span>;
+}
+
+function AnswerMode({ result }: { result: AIScenarioResponse }) {
+  const mode = result.answer_mode;
+  const audit = result.model_audit;
+  if (!mode || !modeTitles[mode]) return null;
+  const source = !audit ? "" : audit.calls === 0 ? "代码处理"
+    : (audit.channel === "mock" ? "模拟调用 " : "模型调用 ") + audit.calls + " 次";
+  return <span className="cp-mode">{modeTitles[mode]}{source && " · " + source}
+    {audit && audit.calls > 0 && !audit.adopted && " · 采用本地结果"}</span>;
+}
+
+function RelatedRecords({ result }: { result: AIScenarioResponse }) {
+  const list = result.record_list;
+  if (!list?.items.length) return null;
+  return <details className="cp-related">
+    <summary>{list.heading} · {list.items.length} 条<ChevronDown size={14} /></summary>
+    <CopilotRecords list={list} />
+  </details>;
+}
+
+function ReportBody({ result }: { result: AIScenarioResponse }) {
+  const text = result.summary.replace(/^(?:【演示数据】\s*)+/, "");
+  const marker = "演示数据｜知识库依据";
+  const index = text.indexOf(marker);
+  if (result.route === "knowledge_rag" && index > 0 && result.evidence.some(item => item.source_type === "rag_document")) {
+    return <div>
+      <AIMarkdownReport content={text.slice(0, index).trim()} />
+      <details className="cp-related">
+        <summary>查看引用原文和适用条件<ChevronDown size={14} /></summary>
+        <AIMarkdownReport content={text.slice(index + marker.length).trim()} />
+      </details>
+    </div>;
+  }
+  return <AIMarkdownReport content={text} />;
+}
+
 function Answer(props: AnswerProps) {
+  if (props.result.copilot_parts?.length) {
+    return <>{props.result.copilot_parts.map((part, i) =>
+      <section className="cp-part" key={i}>
+        {props.result.copilot_plan?.filter(t => t.result_index === i).map(t =>
+          <h4 className="cp-part-title" key={t.id}>第 {t.id} 项 · {t.title}</h4>)}
+        <AnswerStatus result={part} />
+        <Answer {...props} result={part} />
+      </section>)}</>;
+  }
+  if (props.result.route === "conversation" || props.result.route === "execution_history") {
+    return <div className="cp-bubble">{props.result.summary.replace(/^(?:【演示数据】\s*)+/, "")}</div>;
+  }
+  if (props.result.route === "nl2sql") return <>
+    <div className="cp-bubble cp-stats"><SqlResult result={props.result}/></div>
+    <div className="cp-tools">
+      <CopySummaryButton text={props.result.summary} />
+      {props.result.answer_status !== "answered" && <QueryActions edit={props.edit} requery={props.requery} />}
+    </div>
+  </>;
   const view = jointView(props.result);
-  if (view) return <JointReply {...props} view={view} />;
+  if (view) return <>
+    <JointReply {...props} view={view} />
+    <RelatedRecords result={props.result} />
+  </>;
   if (props.result.model_used === "history-redacted") {
     return <>
       <div className="cp-bubble">{props.result.summary}</div>
       <div className="cp-tools"><QueryActions edit={props.edit} requery={props.requery} /></div>
     </>;
   }
-  return <LegacyAnswer {...props} />;
+  return <ReportAnswer {...props} />;
 }
 
-const LegacyAnswer = memo(function LegacyAnswer({ result, latest, edit, requery }: AnswerProps) {
+const ReportAnswer = memo(function ReportAnswer({ result, latest, edit, requery }: AnswerProps) {
   const [expanded, setExpanded] = useState(false);
   const [showFull, setShowFull] = useState<boolean>();
   const [long, setLong] = useState(false);
@@ -162,13 +254,14 @@ const LegacyAnswer = memo(function LegacyAnswer({ result, latest, edit, requery 
   const folded = long && !(showFull ?? latest);
 
   useLayoutEffect(() => {
-    const content = bubble.current!.firstElementChild!;
-    const measure = () => setLong(content.clientHeight > 230);
+    const content = bubble.current?.firstElementChild;
+    if (!content) return;
+    const measure = () => setLong(!result.record_list && content.clientHeight > 230);
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(content);
     return () => observer.disconnect();
-  }, []);
+  }, [result.record_list]);
 
   useLayoutEffect(() => {
     if (expanded) toggle.current?.scrollIntoView({ block: "start" });
@@ -182,7 +275,10 @@ const LegacyAnswer = memo(function LegacyAnswer({ result, latest, edit, requery 
   return (
     <>
       <div ref={bubble} className="cp-bubble" data-folded={folded}>
-        <AIMarkdownReport content={result.summary} />
+        {result.record_list?.items.length && !result.record_list.supplement
+          ? <CopilotRecords list={result.record_list} />
+          : <ReportBody result={result} />}
+        {result.record_list?.supplement && <RelatedRecords result={result} />}
       </div>
       <div className="cp-tools">
         {long && (
@@ -197,10 +293,12 @@ const LegacyAnswer = memo(function LegacyAnswer({ result, latest, edit, requery 
           <ChevronDown size={14} />
         </button>
         <CopySummaryButton text={result.summary} />
-        {(result.answer_status === "partial" || result.answer_status === "refused") &&
-          <QueryActions edit={edit} requery={requery} />}
-        {result.answer_status === "clarify" && <QueryActions edit={edit} />}
-        {result.requires_approval && <Badge tone="amber">需人工复核</Badge>}
+        {(result.answer_status === "partial" || result.answer_status === "refused" || result.answer_status === "denied") &&
+          <QueryActions edit={edit} requery={result.answer_status === "denied" ? undefined : requery} />}
+        {result.answer_status === "clarify" && <QueryActions edit={edit}
+          requery={result.graph_trace.some(step => step.node === "replan" && step.status === "fallback")
+            ? requery : undefined} />}
+        {result.requires_approval && <Badge tone="amber">建议需人工复核</Badge>}
       </div>
       {expanded && (
         <div className="copilot-panel">
@@ -210,6 +308,25 @@ const LegacyAnswer = memo(function LegacyAnswer({ result, latest, edit, requery 
     </>
   );
 });
+
+function NextQuestions({ result, latest, onAsk }: {
+  result: AIScenarioResponse; latest: boolean; onAsk: (text: string) => void;
+}) {
+  const questions = result.follow_up_questions;
+  if (!questions?.length) return null;
+  const offer = result.route === "conversation" && result.graph_trace?.some(step => step.node === "offer");
+  if (!latest) {
+    return offer ? <ol className="cp-past-options">{questions.map(text => <li key={text}>{text}</li>)}</ol> : null;
+  }
+  return <div className="cp-next" role="group" aria-label={offer ? "选择只读查询" : "你可能还想了解"}>
+    {questions.map((text, index) => <button key={text} type="button" onClick={() => onAsk(text)}>
+      {offer && questions.length > 1 && <span className="cp-choice-number">{index + 1}</span>}
+      {text}<ArrowUpRight size={14} />
+    </button>)}
+    {offer && questions.length > 1 && <button type="button" onClick={() => onAsk("都查一下")}>都查一下</button>}
+    {offer && <button type="button" onClick={() => onAsk("不用了")}>不用了</button>}
+  </div>;
+}
 
 const ChatLog = memo(function ChatLog({ turns, onEdit, onAsk }: {
   turns: Turn[]; onEdit: (question: string) => void; onAsk: (question: string, retry?: boolean) => void;
@@ -224,7 +341,7 @@ const ChatLog = memo(function ChatLog({ turns, onEdit, onAsk }: {
     if (!el) return;
     const lastTurn = el.lastElementChild as HTMLElement;
     readingHistory.current = el.scrollHeight - el.scrollTop - el.clientHeight > 64;
-    setShowJump(lastTurn.offsetTop > el.scrollTop + el.clientHeight - 50);
+    setShowJump(latest.status === "pending" ? readingHistory.current : lastTurn.offsetTop > el.scrollTop + el.clientHeight - 50);
   }
 
   function revealLatest() {
@@ -239,7 +356,7 @@ const ChatLog = memo(function ChatLog({ turns, onEdit, onAsk }: {
 
   useLayoutEffect(() => {
     // Keep the start of a long answer visible, unless the reader scrolled up while waiting.
-    if (latest.status === "pending" || !readingHistory.current) revealLatest();
+    if ((latest.status === "pending" && !latest.progress) || !readingHistory.current) revealLatest();
     else checkPosition();
   }, [latest]);
 
@@ -258,24 +375,36 @@ const ChatLog = memo(function ChatLog({ turns, onEdit, onAsk }: {
             <div className="cp-reply">
               <div className="cp-byline">
                 <Sparkles size={16} /> Copilot
-                {turn.status === "answered" && (turn.result.route === "joint" || !turn.result.summary.includes("演示数据")) &&
-                  <Badge tone="amber">演示数据</Badge>}
+                {turn.status === "answered" && <>
+                  <Badge tone="amber">演示数据</Badge>
+                  <AnswerMode result={turn.result} />
+                  <AnswerStatus result={turn.result} />
+                </>}
               </div>
               {turn.status === "pending" && (
-                <div role="status" className="cp-bubble cp-pending">
-                  <LoaderCircle className="animate-spin" size={16} />正在核对数据…
+                <div className="cp-bubble">
+                  <StreamPreview progress={turn.progress ?? {status: "正在整理回答", text: ""}} />
                 </div>
               )}
               {turn.status === "failed" && (
                 <div role="alert" className="cp-bubble cp-failed">
-                  <span>回答失败，{turn.error}</span>
+                  <span>本次查询未完成。{turn.error}</span>
                   {turn === latest && <button type="button" onClick={() => onAsk(turn.question, true)}><RotateCcw size={14} />重试</button>}
                 </div>
               )}
-              {turn.status === "answered" && <Answer result={turn.result} latest={turn === latest}
+              {turn.status === "answered" && <>
+                <Answer result={turn.result} latest={turn === latest}
                 edit={() => onEdit(turn.question === turn.result.summary ? "" : turn.question)}
                 requery={turn === latest && turn.question !== turn.result.summary
-                  ? () => onAsk(turn.question) : undefined} />}
+                  ? () => onAsk(turn.question) : undefined} />
+                {turn.result.answer_status === "partial" && turn.result.route !== "joint" &&
+                  !!turn.result.missing_items?.length && <p className="cp-execution">
+                    尚未核对　{turn.result.missing_items.join("、")}
+                  </p>}
+                <NextQuestions result={turn.result} latest={turn === latest} onAsk={onAsk} />
+                <TaskPlan result={turn.result} />
+                <ExecutionDetails result={turn.result} />
+              </>}
             </div>
           </article>
         ))}
@@ -332,12 +461,14 @@ export function CopilotDrawer({
   profile,
   open,
   onClose,
+  onNavigate,
   initialPrompt,
   hasServerMemory,
 }: {
   profile: UserProfile | null;
   open: boolean;
   onClose: () => void;
+  onNavigate: Navigate;
   initialPrompt?: string | null;
   hasServerMemory: boolean;
 }) {
@@ -384,11 +515,15 @@ export function CopilotDrawer({
     setTurns(prev => [...(retry ? prev.slice(0, -1) : prev), { ...turn, status: "pending" }]);
     input.current?.focus({ preventScroll: true });
     try {
-      const result = await apiFetch<AIScenarioResponse>("/api/ai/chat", {
-        method: "POST",
-        body: JSON.stringify({ question: query, session_id: sessionId, sku_code: followUpSku,
-          ...briefScope(query) }),
+      const result = await streamAnswer("/api/ai/chat", {
+        question: query, session_id: sessionId, sku_code: followUpSku, ...briefScope(query),
+      }, {
         signal: controller.signal,
+        update: progress => {
+          if (request.current === controller && !controller.signal.aborted) {
+            setTurns(prev => [...prev.slice(0, -1), { ...turn, status: "pending", progress }]);
+          }
+        },
       });
       if (!result?.summary?.trim() || !Array.isArray(result.evidence)) {
         throw new Error("未收到完整回答，请重试。");
@@ -519,7 +654,7 @@ export function CopilotDrawer({
   if (!open) return null;
 
   return (
-    <AccessibleModal
+    <AgentDialog busy={loading}
       dialogClassName="copilot-dialog"
       title="Agent 10 · 全局 ERP Copilot"
       subtitle={`演示数据 · 只读查询${turns.length ? ` · ${turns.length} 轮对话` : ""}`}
@@ -531,7 +666,7 @@ export function CopilotDrawer({
             <History size={16} /><span>历史对话</span>
           </button>
           <button className="cp-new" type="button" onClick={reset} disabled={!turns.length && !question}
-            title="开始新会话，历史对话仍会保留" aria-label="新对话">
+            title="新对话可接着聊以前的话题，业务查询条件会重置。输入“查看长期记忆”可回顾或管理记忆" aria-label="新对话">
             <MessageSquarePlus size={16} /><span>新对话</span>
           </button>
         </div>
@@ -564,8 +699,13 @@ export function CopilotDrawer({
             restoring={restoring} onBack={() => setShowHistory(false)} onRefresh={() => void loadSessions()}
             onOpen={(id) => void openSession(id)} />
         : turns.length
-        ? <ChatLog turns={turns} onEdit={editQuestion} onAsk={ask} />
+        ? <WorkspaceContext.Provider value={{ user: profile, go: (module, tab, ref, scope) => {
+            onNavigate(module, tab, ref, scope);
+            onClose();
+          } }}>
+            <ChatLog turns={turns} onEdit={editQuestion} onAsk={ask} />
+          </WorkspaceContext.Provider>
         : <Starters profile={profile} onAsk={ask} />}
-    </AccessibleModal>
+    </AgentDialog>
   );
 }

@@ -181,7 +181,7 @@ def test_fail_closed(demo, monkeypatch, case):
     assert data["answer_status"] == "partial"
 
 
-def test_safety_and_conflicting_negation(demo):
+def test_safety_and_conflicting_negation(demo, finance_without_sales):
     assert semantics.classify(semantics.excerpt("没有冒烟，包装破损"))[0] == ["package"]
     with SessionLocal() as db:
         db.get(ProductReview, "review-us").content = "Product overheats."

@@ -5,6 +5,7 @@ import {
   type DeepLinkTarget,
   type DemoUser,
   type NavModuleKey,
+  type RecordScope,
   type UserProfile,
 } from "@/lib/api";
 import { AppShell, type NavKey } from "@/layouts/AppShell";
@@ -102,15 +103,19 @@ export function App() {
     void refreshIdentity(true, nextProfile);
   }
 
-  function handleNavigateDeepLink(module: NavModuleKey, tab?: string | null, refId?: string | null) {
+  function handleNavigateDeepLink(module: NavModuleKey, tab?: string | null, refId?: string | null, scope?: RecordScope) {
     if (profile && !profile.allowed_modules.includes(module)) {
       if (profile.allowed_modules.includes("ai_workbench")) {
         setActiveNav("ai_workbench");
       }
       return;
     }
+    if (module === "dashboard" && refId?.startsWith("PO-") && profile?.allowed_modules.includes("ai_workbench")) {
+      module = "ai_workbench";
+      tab = "approvals";
+    }
     setActiveNav(module);
-    setDeepLink({ module, tab, refId, nonce: Date.now() });
+    setDeepLink({ module, tab, refId, scope, nonce: Date.now() });
   }
 
   async function handleResetDemo() {
@@ -174,6 +179,7 @@ export function App() {
           <Suspense fallback={<p role="status" className="p-4 text-sm">正在加载业务模块…</p>}>
             {activeNav === "dashboard" && (
               <DashboardPage
+                deepLink={deepLink}
                 userVersion={userVersion}
                 profile={profile}
                 executiveView={executiveView}
@@ -192,7 +198,7 @@ export function App() {
             {activeNav === "procurement" && (
               <ProcurementPage
                 key={deepLink?.nonce}
-                risk={deepLink?.module === "procurement" && deepLink.tab === "risk"}
+                initialTab={deepLink?.module === "procurement" ? deepLink.tab : null}
                 userVersion={userVersion}
                 highlightRef={deepLink?.module === "procurement" ? deepLink.refId : null}
               />
@@ -221,6 +227,7 @@ export function App() {
             {activeNav === "system" && (
               <SystemPage
                 userVersion={userVersion}
+                deepLink={deepLink}
                 onPermissionsChanged={() => {
                   void refreshIdentity(false);
                 }}
@@ -239,7 +246,8 @@ export function App() {
 
       <CopilotDrawer
         profile={profile}
-        open={copilotOpen}
+        onNavigate={handleNavigateDeepLink}
+        open={copilotOpen && !!profile}
         hasServerMemory={qwenStatus.copilot_session_memory}
         onClose={() => setCopilotOpen(false)}
         initialPrompt={copilotPrompt}

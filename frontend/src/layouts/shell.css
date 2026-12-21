@@ -7,7 +7,7 @@ body {
 }
 button:not(:disabled),select { cursor: pointer }
 button:focus-visible, summary:focus-visible, .ae-user:focus-within { outline:2px solid #6564ed; outline-offset:2px }
-.aether { --rail:232px; --gutter:clamp(18px,1.85vw,32px); min-height:100vh }
+.aether { --rail:192px; --gutter:clamp(18px,1.85vw,32px); min-height:100vh }
 .ae-side {
   display:flex; flex-direction:column; position:fixed; inset:0 auto 0 0; z-index:31;
   width:var(--rail); background:rgba(20,30,61,.91); color:white;
@@ -80,7 +80,7 @@ button:focus-visible, summary:focus-visible, .ae-user:focus-within { outline:2px
 .ae-content { padding:22px var(--gutter) 48px }
 .ae-mobile { display:none }
 @media(max-width:1340px) {
-  .aether { --rail:224px; --gutter:18px }
+  .aether { --rail:184px; --gutter:18px }
   .ae-left,.ae-right { gap:9px }
   .ae-top .ae-search { width:212px }
   .ae-search kbd { display:none }

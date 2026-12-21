@@ -4,7 +4,7 @@ import {
 } from "lucide-react";
 import { BOSS_AGENT_KEYS, apiFetch, type DemoUser, type NavModuleKey, type UserProfile } from "@/lib/api";
 import { AccessibleModal } from "@/components/ui/primitives";
-import { WorkspaceContext } from "@/components/ui/WorkspaceContext";
+import { WorkspaceContext, type Navigate } from "@/components/ui/WorkspaceContext";
 import "@/components/ui/prototype.css";
 import "@/components/ui/workspace.css";
 import "./shell.css";
@@ -23,7 +23,6 @@ const sections: { title: string; items: [NavKey, string, ReactNode][] }[] = [
   { title: "智能协作", items: [["ai_workbench", "AI 工作台", <><path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="m19 15 .9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z"/></>], ["system", "系统管理", <><path d="M12 3 3 7v5q0 6 9 10 9-4 9-10V7zM8 12l3 3 5-6"/></>]] },
 ];
 
-type Navigate = (key: NavKey, tab?: string, ref?: string) => void;
 interface AppShellProps {
   activeNav: NavKey;
   onSelectNav: (key: NavKey) => void;

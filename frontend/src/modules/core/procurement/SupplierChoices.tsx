@@ -121,7 +121,10 @@ export function SupplierChoices(props: Props) {
         </div> : <p>当前交期或起订量下无可执行方案。</p>}
       </div>;
     })}
-    <p className="text-slate-500">每家只取最新同币种有效报价。对比成本为缺货损失、运费、持有成本加本次采购相对商品成本的价差，降价收益只计入能弥补缺货和安全库存缺口的件数。综合评分按相对成本 70%、准时率 20%、质检合格率 10% 计算。</p>
+    <details>
+      <summary className="cursor-pointer font-medium text-indigo-700">报价口径与评分权重</summary>
+      <p className="mt-2 text-slate-500">每家只取最新同币种有效报价。对比成本为缺货损失、运费、持有成本加本次采购相对商品成本的价差，降价收益只计入能弥补缺货和安全库存缺口的件数。综合评分按相对成本 70%、准时率 20%、质检合格率 10% 计算。</p>
+    </details>
     {onChoose && <NewQuote {...props}/>}
   </section>;
 }

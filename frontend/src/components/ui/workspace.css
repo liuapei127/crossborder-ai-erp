@@ -108,6 +108,8 @@
 .v214 .sku-table td:first-child button { white-space:nowrap }
 .v214 .sku-table td:nth-child(2)>div:first-child { font-weight:600; color:#172644 }
 .v214 .sku-table .v-btn { padding-inline:6px; margin:0; white-space:nowrap }
+.v214 .sku-table .sku-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; min-width:152px }
+.v214 .sku-table .sku-actions>button { margin:0 !important; width:100%; justify-content:center; padding-inline:6px; white-space:nowrap }
 .v214 .sku-table progress { appearance:none; height:5px; width:70px; max-width:100%; margin-bottom:3px }
 .sku-table progress::-webkit-progress-bar { background:#edf1fb; border-radius:10px }
 .sku-table progress::-webkit-progress-value { background:#514dda; border-radius:10px }

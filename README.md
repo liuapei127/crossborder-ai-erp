@@ -16,6 +16,16 @@
 
 ---
 
+## 工作台选择商品
+
+在 AI 工作台的 08「利润分析与归因」和 12「智能补货与采购决策」卡片上，点击当前商品，输入内部 SKU 或商品名称，选择匹配项后点击「运行助手」。两张卡片可各选一款，修改顶部「分析目标 SKU」可统一切换。08 支持选择「全部授权商品」，展开「分析条件与提问」可限定店铺、币种和时间。12 必须指定单款商品，仅运行补货诊断。
+
+## Agent 流式输出
+
+全局 Copilot、AI 工作台和各业务页的交互式分析会先显示处理进度，随后逐步显示正文。Copilot 的自由文本综合回答可直接接收千问文本片段。查数、工具选择、引用和结构化建议先经过原有校验，再分段显示可见摘要。完整表格、依据、审批入口与历史记录使用最终结果。拟单和审批沿用原有提交方式。
+
+在 `POST /api/ai/chat`、`POST /api/ai/scenarios/{scenario_key}` 或 `POST /api/ai/replenishment/v2` 发送 `Accept: application/x-ndjson` 可开启流式响应，默认仍返回 JSON。每行是一个 UTF-8 JSON 对象，包含 `type` 和 `data`。按顺序处理 `status`（进度）、`delta`（追加文本）和 `reset`（清空预览）。以 `result` 中完整的 `AIScenarioResponse` 为准。开流前的错误沿用 HTTP 状态码，开流后的 `error` 包含 `status` 和 `detail`。断流且没有最终结果时不自动重发。取消接收后，已开始的后端处理可能仍会完成并记录审计。
+
 ## 3 分钟本地启动
 
 ### 1. 核对开发分支
@@ -31,7 +41,7 @@ git status --short
 
 ```powershell
 if (!(Test-Path .env)) { Copy-Item .env.example .env }
-# 在 .env 中填入 DASHSCOPE_API_KEY 即可启用真实 Qwen（qwen-plus / qwen-turbo）
+# 默认模型为 qwen4-max / qwen3.8-flash。演示环境仅设置 DASHSCOPE_API_KEY 不会启用真实调用。
 ```
 
 ### 3. 启动后端（FastAPI + LangGraph + Hybrid RAG）

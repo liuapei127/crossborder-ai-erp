@@ -111,7 +111,15 @@ def test_coordination_legacy_empty_receipt_must_be_completed_before_closing():
 
 
 def test_coordination_case_end_to_end_separation_of_duties():
-    # 1. 期初种子单 COORD-A100 已落库，PM 可管但未齐回执前不可结案
+    # 1. 期初种子单 COORD-A100 已落库，PM 可管但未齐回执前不可结案；老板/管理员无权处理则列表不展示
+    for non_handler in ("u-boss", "u-admin"):
+        hidden = api("GET", "system/coordination", non_handler)
+        assert hidden["items"] == [] and hidden["can_create"] is False
+    for exec_user in ("u-us-ops", "u-us-ads", "u-buyer"):
+        exec_listed = api("GET", "system/coordination", exec_user)
+        assert any(c["case_no"] == "COORD-A100" for c in exec_listed["items"])
+        assert exec_listed["can_create"] is False
+
     listed = api("GET", "system/coordination", "u-pm")
     assert listed["can_create"] is True
     case = next(c for c in listed["items"] if c["case_no"] == "COORD-A100")

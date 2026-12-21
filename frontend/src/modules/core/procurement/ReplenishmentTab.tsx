@@ -65,7 +65,7 @@ export function ReplenishmentTab({ meta, scan, recommendations, params, setParam
         <div className="flex flex-wrap gap-2">
           {user?.allowed_modules.includes("inventory")&&<Button variant="outline" onClick={()=>go("inventory","balances",active.sku_code)}>查看库存</Button>}
           {user?.allowed_modules.includes("logistics")&&<Button variant="outline" onClick={()=>go("logistics","overview",active.sku_code)}>查看物流</Button>}
-          <Button variant="outline" onClick={()=>onAI(active)} disabled={aiBusy}>补货诊断</Button>
+          <Button variant="outline" onClick={()=>onAI(active)} disabled={aiBusy}>单品深度诊断</Button>
           {onSupplierAI && <Button variant="outline" onClick={()=>onSupplierAI(active)} disabled={aiBusy}>供应商比选 (Agent 02)</Button>}
         </div>
       </CardHeader>

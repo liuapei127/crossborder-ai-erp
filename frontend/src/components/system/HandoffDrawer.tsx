@@ -16,7 +16,7 @@ const ROLE_LABELS: Record<string, string> = {
   finance: "财务专员",
 };
 
-const MODULE_LABELS: Record<string, string> = {
+export const MODULE_LABELS: Record<NavModuleKey, string> = {
   dashboard: "经营驾驶舱",
   catalog: "商品中心",
   procurement: "采购供应链",

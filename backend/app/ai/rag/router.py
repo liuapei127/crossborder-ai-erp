@@ -27,6 +27,8 @@ def employee(user: UserContext = Depends(get_current_user)):
 
 
 def admin(user: UserContext = Depends(employee)):
+    if lib.settings.rag_online_demo:
+        raise HTTPException(409, '在线演示知识库只读')
     if user.role != "admin":
         raise HTTPException(403, "仅管理员可维护知识库")
     return user
@@ -116,9 +118,9 @@ def detail(doc_id: str, version: int | None = Query(None, ge=1), user: UserConte
         chosen = doc["versions"][(version or doc["active"]) - 1]
         source = lib.read_version(chosen)
         text = source["text"]
-        chunks = lib.to_chunks(doc, chosen, source["pieces"])
+        chunks = lib.load_chunks(doc, chosen) if lib.settings.rag_online_demo else lib.to_chunks(doc, chosen, source["pieces"])
         if user.role == "admin":
-            versions = [{k: v[k] for k in ("number", "filename", "created", "author", "index", "chunks")}
+            versions = [dict({k: v[k] for k in ("number", "filename", "created", "author", "index")}, chunks=lib.chunk_count(v))
                         for v in reversed(doc["versions"])]
     return {"demo": True, "versions": versions, "text": text, "chunks": [
         {"id": c.chunk_id, "heading": c.heading, "content": c.content} for c in chunks

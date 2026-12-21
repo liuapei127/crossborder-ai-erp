@@ -1,0 +1,44 @@
+.workbench .execution-traces .trace-id {
+  white-space: nowrap;
+  font-weight: 500;
+  font-size: 12px;
+  color: #425577;
+}
+
+.execution-traces .trace-id:hover { color: #403bbd }
+.execution-traces .trace-id svg { flex: none; opacity: 1 }
+.execution-traces code { color: #526681; font-size: 12px }
+.execution-traces td[colspan] { padding: 28px; text-align: center; color: #64748b }
+.trace-summary summary { list-style: none; cursor: pointer }
+.trace-summary summary::-webkit-details-marker { display: none }
+.trace-summary .trace-collapse,
+.trace-summary .trace-preview span { color: #403bbd; white-space: nowrap }
+.trace-summary[open] .trace-preview,
+.trace-summary:not([open]) .trace-collapse { display: none }
+.trace-summary > div { white-space: pre-line }
+
+@media (min-width: 761px) {
+  .workbench table.execution-traces { font-size: 13px }
+  .workbench table.execution-traces :is(th, td) { padding: 10px clamp(7px, 0.82vw, 16px) }
+
+  /* Size short fields by their content so long summaries cannot squeeze them. */
+  .workbench .execution-traces tr > :is(:first-child, :nth-child(4), :nth-child(5)):not([colspan]) {
+    width: 1%;
+    white-space: nowrap;
+    overflow-wrap: normal;
+  }
+
+  .workbench .execution-traces th:nth-child(2) { width: 15%; min-width: 128px }
+  .workbench .execution-traces th:nth-child(3) { width: 20%; min-width: 152px }
+  .workbench .execution-traces td:nth-child(2) { color: #1b304f; font-weight: 500 }
+  .workbench .execution-traces td:last-child { line-height: 1.65 }
+}
+
+@media (max-width: 760px) {
+  .execution-traces td:nth-child(2),
+  .execution-traces td:nth-child(3) { grid-column: 1 / -1 }
+}
+
+@media (max-width: 520px) {
+  .workbench .work-groups .v-tabs { flex-wrap: wrap; gap: 0 12px }
+}

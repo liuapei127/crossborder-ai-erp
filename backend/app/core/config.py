@@ -35,7 +35,8 @@ class Settings(BaseSettings):
     dashscope_api_key: str = Field(default="", repr=False)  # legacy only
     identity_secret: str = Field(default="", repr=False)
     backend_model_key: str = Field(default="", repr=False)
-    model_channel: Literal["off", "mock", "bailian"] = "off"
+    model_channel: Literal["off", "mock", "bailian", "bailian_demo"] = "off"
+    demo_model_key: str = Field(default="", repr=False)
     model_prices: list[dict] = Field(default_factory=list)
     model_budget_calls: int = Field(default=24, ge=0)
     usage_path: str = ""
@@ -58,6 +59,14 @@ class Settings(BaseSettings):
             r"http://127\.0\.0\.1:[1-9]\d{0,4}/v1", self.llm_base_url
         ):
             return "mock"
+        if self.model_channel == "bailian_demo":
+            key = self.demo_model_key.strip()
+            if (self.app_env == "demo" and self.local_demo and self.database_target == "demo"
+                    and self.llm_base_url == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+                    and key and key not in {self.dashscope_api_key.strip(), self.backend_model_key.strip()}
+                    and not key.startswith(('sk-sp-', 'sk-cp-', 'sk-plan-'))):
+                return "bailian_demo"
+            return "演示百炼未启用：请检查演示库、标准地址及独立 DEMO_MODEL_KEY"
         if (self.model_channel == "bailian" and self.app_env == "production" and not self.demo_mode
                 and self.database_target == "configured" and self.backend_model_key.strip()
                 and self.backend_model_key.strip() != self.dashscope_api_key.strip()
@@ -65,8 +74,8 @@ class Settings(BaseSettings):
             return "bailian"
         return "未启用合规应用通道"
     llm_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    llm_model: str = "qwen-plus"
-    llm_fast_model: str = "qwen-turbo"
+    llm_model: str = "qwen4-max"
+    llm_fast_model: str = "qwen3.8-flash"
     agent08_mode: Literal["auto", "rules", "shadow"] = "auto"
     agent08_timeout_seconds: float = Field(25, ge=1, le=90)
     embedding_model: str = "text-embedding-v3"
@@ -87,6 +96,7 @@ class Settings(BaseSettings):
     knowledge_dir: Path = BASE_DIR / "data" / "knowledge"
     rag_chunk_size: int = 500
     rag_chunk_overlap: int = 80
+    rag_online_demo: bool = False
     rag_backend: Literal["local", "milvus"] = "local"
     rag_warmup_enabled: bool = True
     rag_search_concurrency: int = Field(8, ge=1, le=32)
@@ -96,6 +106,7 @@ class Settings(BaseSettings):
     rag_retry_seconds: float = Field(30, ge=1, le=300)
     rag_lookup_timeout_seconds: float = Field(5, gt=0, le=60)
     copilot_joint_enabled: bool | None = None  # unset: local demo/test only
+    copilot_demo_router: bool = False
     copilot_joint_budget_seconds: float = 5.0  # shared across ERP, retrieval and supplement
     milvus_uri: str = "http://127.0.0.1:19530"
     milvus_token: str = Field(default="", repr=False)
@@ -128,7 +139,7 @@ class Settings(BaseSettings):
         # Existing test doubles select the planner without creating an HTTP client.
         if self.app_env == 'test' and self.model_channel == 'off' and self.local_demo:
             return bool(self.dashscope_api_key.strip())
-        return self.channel_status in {"mock", "bailian"}
+        return self.channel_status in {"mock", "bailian", "bailian_demo"}
 
 
 settings = Settings()

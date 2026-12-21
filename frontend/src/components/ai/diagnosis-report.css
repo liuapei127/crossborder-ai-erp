@@ -1,0 +1,38 @@
+.diagnosis-report,.diagnosis-lead {
+  --dr-accent:#375ac3;
+  --dr-ink:#192944;
+  --dr-line:#dfe6f1;
+  min-width:0;
+  color:var(--dr-ink);
+  overflow-wrap:anywhere;
+  font:14px/1.65 "Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  font-variant-numeric:tabular-nums;
+}
+.diagnosis-report {padding:clamp(12px,1.6vw,24px);background:white;border-radius:14px;container-type:inline-size}
+.diagnosis-report > [hidden] {display:none!important}
+.diagnosis-tabs,.diagnosis-links,.diagnosis-lead>div:first-child {display:flex;align-items:center;flex-wrap:wrap;gap:6px 18px}
+.diagnosis-tabs {margin-bottom:16px;border-bottom:1px solid var(--dr-line)}
+.diagnosis-tabs button,.diagnosis-links button {font-size:13px;font-weight:600;cursor:pointer;min-height:36px;color:#526178}
+.diagnosis-tabs button {border-bottom:3px solid transparent}
+.diagnosis-tabs button[aria-pressed=true] {color:var(--dr-accent);border-color:currentColor}
+.diagnosis-tabs button:hover,.diagnosis-links button:hover {text-decoration:underline}
+.diagnosis-lead {background:linear-gradient(110deg,#edf2ff,#f7f9fe);padding:16px 20px;border-left:4px solid #5452bf;border-radius:0 12px 12px 0;margin:12px 0 18px}
+.diagnosis-lead>div:first-child {gap:7px;color:#39499b;font-weight:650;margin-bottom:6px}
+.diagnosis-lead>p,.diagnosis-list p,.diagnosis-limits p {margin:6px 0;color:#526178}
+.diagnosis-lead strong,.diagnosis-list strong {font-size:15px;color:var(--dr-ink)}
+.diagnosis-links {margin-top:12px}
+.diagnosis-links button {color:var(--dr-accent)}
+.diagnosis-links button:first-child {display:flex;align-items:center;gap:6px;color:white;background:var(--dr-accent);padding:6px 14px;border-radius:7px}
+.diagnosis-list>div:not(.diagnosis-links),.diagnosis-list>details,.diagnosis-limits {padding:12px 0;border-top:1px solid var(--dr-line)}
+.diagnosis-list summary,.diagnosis-limits summary {cursor:pointer;font-weight:600}
+.diagnosis-list pre {white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;background:#f6f8fc;padding:12px;max-height:360px;overflow:auto}
+.diagnosis-limits {margin-top:18px;font-size:13px}
+.diagnosis-note {color:#874010;background:#fff6e8;border-radius:6px;padding:6px 10px;margin:6px 0}
+.diagnosis-stats {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(135px,100%),1fr));gap:12px;margin:16px 0}
+.diagnosis-stats>div {border-left:2px solid var(--dr-line);padding-left:12px;color:#526178;font-size:13px}
+.diagnosis-stats b {display:block;font-size:24px;color:var(--dr-ink)}
+@container (max-width:600px) {
+  .diagnosis-tabs,.diagnosis-links {gap:4px 12px}
+  .diagnosis-lead {padding:12px}
+  .diagnosis-stats {grid-template-columns:repeat(2,minmax(0,1fr))}
+}

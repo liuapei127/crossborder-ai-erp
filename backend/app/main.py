@@ -92,6 +92,7 @@ def health():
         "database_backend": engine.dialect.name,
         "database_target": settings.database_target,
         "demo_reset_allowed": can_reset,
+        "integrated_demo": settings.local_demo and settings.rag_online_demo and settings.copilot_demo_router,
         "demo": settings.local_demo,
         "model_status": settings.channel_status,
         "app_env": settings.app_env,

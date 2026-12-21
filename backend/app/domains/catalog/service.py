@@ -21,6 +21,28 @@ def compliance_of(sku: SKU, market: str) -> str | None:
     return getattr(sku, f"{market.lower()}_compliance", None)
 
 
+def normalize_barcode(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip().upper()
+    return cleaned or None
+
+
+def barcode_of(sku: SKU) -> str | None:
+    raw = json.loads(sku.attributes_json or "{}").get("barcode")
+    return normalize_barcode(str(raw)) if raw is not None else None
+
+
+def set_barcode(sku: SKU, value: str | None) -> None:
+    attrs = json.loads(sku.attributes_json or "{}")
+    cleaned = normalize_barcode(value)
+    if cleaned is None:
+        attrs.pop("barcode", None)
+    else:
+        attrs["barcode"] = cleaned
+    sku.attributes_json = json.dumps(attrs, ensure_ascii=False)
+
+
 def listing_item(row: Listing, sku: SKU, store: Store) -> dict:
     return {
         "id": row.id, "store_id": store.id, "store_code": store.store_code,
@@ -77,7 +99,7 @@ class CatalogScope:
         compliance = {m: compliance_of(sku, m) for m in MARKETS if m in self.markets}
         show_price = self.unrestricted or sku.currency in self.currencies
         return {
-            "id": sku.id, "sku_code": sku.sku_code, "title": sku.title,
+            "id": sku.id, "sku_code": sku.sku_code, "barcode": barcode_of(sku), "title": sku.title,
             "product_id": product.id, "product_code": product.code, "product_name": product.name,
             "category": product.category, "brand": product.brand,
             "unit_cost": float(sku.unit_cost) if self.user.can_view_cost and show_price else None,

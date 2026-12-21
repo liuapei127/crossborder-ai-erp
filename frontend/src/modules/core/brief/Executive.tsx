@@ -3,6 +3,7 @@ import {
   ArrowUpRight, Bot, ChevronDown, Clock, FileSearch, RefreshCw, Send, SlidersHorizontal, Sunrise,
 } from 'lucide-react';
 import { Button, erpInputClass } from '@/components/ui/primitives';
+import { AgentDialog } from '@/components/ai/AgentDialog';
 import { fmtMoney, type BriefIssue, type BriefFact, type NavModuleKey, type UserProfile } from '@/lib/api';
 import { storeName } from './Snapshot';
 import { useBrief } from './useBrief';
@@ -65,8 +66,8 @@ function fact(r:BriefFact) {
 }
 
 export function Executive({profile,ask,go,snapshot,todos,openTodos}:Props) {
-  const {reports,report,schedule,scheduleError,daily,filters,busy,message,change,show,load} = useBrief();
-  const [panel,setPanel] = useState<'history'|'filter'>();
+  const {reports,report,schedule,scheduleError,daily,filters,busy,message,change,show,load,preview} = useBrief();
+  const [panel,setPanel] = useState<'history'|'filter'|'report'>();
   const [collapsed,setCollapsed] = useState(false);
   const [showDelay,setShowDelay] = useState(true);
   const issues = [...(report?.issues ?? [])];
@@ -87,8 +88,7 @@ export function Executive({profile,ask,go,snapshot,todos,openTodos}:Props) {
   const gaps = report?.log.some(l=>l.summary.includes('无样本'));
   const status = scheduleError ? '定时状态读取失败' : schedule ? statuses[schedule.state] : '读取定时状态…';
   function toggle(which:'history'|'filter') {
-    setCollapsed(false);
-    setPanel(panel===which && !collapsed ? undefined : which);
+    setPanel(which);
   }
 
   function item(i:BriefIssue) {
@@ -128,12 +128,30 @@ export function Executive({profile,ask,go,snapshot,todos,openTodos}:Props) {
         </button>
       </div>
       <div className="mb-tools">
-        <button aria-expanded={!collapsed && panel==='history'} onClick={()=>toggle('history')}><Clock size={14}/>定时与历史</button>
-        <button aria-expanded={!collapsed && panel==='filter'} onClick={()=>toggle('filter')}><SlidersHorizontal size={14}/>筛选与诊断</button>
+        <button onClick={()=>setPanel('report')}>完整晨报</button>
+        <button onClick={()=>toggle('history')}><Clock size={14}/>定时与历史</button>
+        <button onClick={()=>toggle('filter')}><SlidersHorizontal size={14}/>筛选与诊断</button>
         <button aria-expanded={!collapsed} onClick={()=>setCollapsed(!collapsed)}>{collapsed?'展开晨报':'收起'}<ChevronDown size={14}/></button>
       </div>
     </div>
     <div hidden={collapsed}>
+      <div className="mb-layout">
+        <div className="mb-main">
+          <h3>{report ? headline(ranked) : busy ? "正在读取晨报…" : "暂无晨报归档"}</h3>
+          {report && <div className="mb-meta">{stamp(report.generated)} · {report.filters.store_id ? storeName(report.filters.store_id) : "全部授权店铺"} · {issues.length} 项关注，{urgent} 项紧急 · {report.status}{limited && " · 部分权限受限"}{missing > 0 && ` · ${missing} 条缺失或过期`}</div>}
+          {ranked.slice(0,3).map(item)}
+          {message && <p role="status">{message}</p>}
+        </div>
+        {snapshot?.(showDelay)}
+      </div>
+    </div>
+    {panel && <AgentDialog title="Agent 11 · 经营晨报" busy={busy} onClose={()=>setPanel(undefined)}>
+    <div className="morning-brief">
+      <div className="mb-tools">
+        <button onClick={()=>setPanel('report')}>完整晨报</button>
+        <button onClick={()=>toggle('history')}>定时与历史</button>
+        <button onClick={()=>toggle('filter')}>筛选与诊断</button>
+      </div>
       {panel==='history' && <div className="mb-controls">
         <p>{schedule?.enabled ? '北京时间每天 '+schedule.at+' 自动生成 · 下次计划 '+stamp(schedule.next_at!)+' · 后端需运行，当天错过会补生成' : status}</p>
         <select aria-label="历史晨报" className={erpInputClass} value={report?.id||''} onChange={e=>show(reports.find(r=>r.id===e.target.value))}>
@@ -151,8 +169,9 @@ export function Executive({profile,ask,go,snapshot,todos,openTodos}:Props) {
         <Button type="submit" disabled={busy}><RefreshCw size={14}/>{busy?'查询中…':'生成晨报'}</Button>
         {filters.end && <p>历史截止日仅查询销量与利润。</p>}
       </form>}
+      {busy && preview}
       {message && <div role="status" className="mb-controls">{message}<button onClick={()=>void load('history')}>重新读取</button></div>}
-      <div className="mb-layout">
+      <div>
         <div className="mb-main">
           {daily && report!==daily && <button className="mb-link" onClick={()=>show(daily)}>返回今日定时版</button>}
           {report ? <div key={report.id}>
@@ -165,14 +184,12 @@ export function Executive({profile,ask,go,snapshot,todos,openTodos}:Props) {
               {report.status}{limited && ' · 部分模块权限受限'}{gaps && ' · 部分商品无样本'}{missing>0 && ' · '+missing+' 条数据缺失或过期'}
             </div>
             {!issues.length && <p>{report.status==='完成'?'未发现异常':'证据不足，暂不能排除异常'}</p>}
-            {ranked.slice(0,3).map(item)}
-            {ranked.length>3 && <details className="mb-more"><summary>另有 {ranked.length-3} 项关注 <ChevronDown size={14}/></summary>{ranked.slice(3).map(item)}</details>}
+            {ranked.map(item)}
             {report.review.map((r,n)=><p key={n}>{storeName(r.store)} {r.sku} · {r.risk} · {r.result}</p>)}
           </div> : busy ? <p role="status">正在读取晨报…</p> :
             <div><h3>{reports.length?'按筛选条件生成晨报':'暂无晨报归档'}</h3>
               {panel!=='filter' && <Button onClick={()=>toggle('filter')}>筛选并生成晨报</Button>}</div>}
         </div>
-        {snapshot?.(showDelay)}
       </div>
       <div className="mb-foot">
         {report && <details className="mb-audit" key={report.id}>
@@ -189,6 +206,6 @@ export function Executive({profile,ask,go,snapshot,todos,openTodos}:Props) {
         </div>
       </div>
       <div className="mb-note">贡献利润 = 销售净收入 − 商品成本 − 平台费用 − 广告费用 − 退款，未扣头程、仓储和人工管理费。各币种独立核算。</div>
-    </div>
+    </div></AgentDialog>}
   </section>;
 }

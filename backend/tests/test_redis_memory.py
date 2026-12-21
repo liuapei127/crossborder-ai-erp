@@ -34,6 +34,20 @@ def test_redis_status_and_fallback(monkeypatch):
     assert memory.redis_status() == "redis"
 
 
+@pytest.mark.parametrize("url", ["", "redis://127.0.0.1:1/0", "redis://127.0.0.1:6379/0"])
+def test_query_offer_one_shot_and_clear(monkeypatch, url):
+    from uuid import uuid4
+
+    monkeypatch.setattr(settings, "redis_url", url)
+    session = ("u-admin", "admin", "test-" + uuid4().hex)
+    memory.save_offer(*session, "first")
+    assert memory.take_offer(*session) == "first"
+    assert memory.take_offer(*session) is None
+    memory.save_offer(*session, "next")
+    memory.clear_session_history(*session)
+    assert memory.take_offer(*session) is None
+
+
 def test_health_exposes_redis_backend(client):
     res = client.get("/api/health")
     assert res.status_code == 200
@@ -126,6 +140,8 @@ def test_copilot_followup_keeps_uploaded_excerpts_local(client, monkeypatch):
 
     assert "HT8473" in ask("知识库里的核验流程是什么？")["summary"]
     assert not prompts
+    # Stock normally needs no model. Also exercise the prompt path to check history isolation.
+    monkeypatch.setattr(copilot_graph.facts, "bounded_summary", lambda *_: None)
     ask("查询 SKU-A400 的库存")
     assert "HT8473" not in prompts[-1]
     follow_up = ask("那它还能卖几天？")

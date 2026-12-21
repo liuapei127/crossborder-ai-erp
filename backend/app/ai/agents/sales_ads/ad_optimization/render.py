@@ -16,6 +16,52 @@ from app.ai.schemas import (
 )
 
 
+def _decision_summary(decisions: list[dict[str, Any]], focus: str) -> str:
+    complete = [d for d in decisions if d["alternatives"] and d["spend"] is not None]
+    if not complete:
+        return "当前范围缺少可用于判断的广告日报，请核对筛选条件并补齐数据后再评估。"
+
+    # The planner may mention an authorized SKU, but must not introduce its own figures.
+    text = focus.strip()
+    without_codes = text
+    for d in complete:
+        without_codes = without_codes.replace(d["sku_code"], "")
+    stale = any(d["inventory"]["visibility"] == "visible" and d["inventory"]["is_stale"] for d in complete)
+    missing = any(d["inventory"]["visibility"] == "missing" for d in complete)
+    if (
+        text and len(text) <= 72 and len(text.splitlines()) == 1
+        and not any(ch.isdigit() or ch in "%％$￥" for ch in without_codes)
+        and not missing
+        and (not stale or "过期" in text or "更新库存" in text)
+    ):
+        return text
+
+    top = min(complete, key=lambda d: (d["priority"], d["waste_rank"]))
+    code = top["sku_code"] if len(top["sku_code"]) <= 16 else "重点活动"
+    action = top["recommended_action"]
+    if action == "decrease_budget":
+        lead = f"建议优先下调 {code} 的日预算"
+        if top["negative_candidates"]:
+            lead += "，并复核零转化搜索词"
+    elif action == "negative_keywords":
+        lead = f"优先复核 {code} 的零转化搜索词，确认归因和相关性后再决定是否否词"
+    elif action == "scale_up":
+        lead = f"{code} 可小幅增加预算，调整后跟踪转化和库存"
+    elif top["spend"] > 0 and top["attributed_sales"] == 0:
+        lead = f"{code} 有花费但暂无归因销售，请先核对归因和转化"
+    elif top["priority"] == "P1":
+        lead = f"建议维持 {code} 的预算上限，先复核出价和投放词"
+    else:
+        lead = "建议维持现有投放，继续观察广告转化"
+    if missing:
+        return lead + "。部分库存记录缺失，请核实后再考虑加投。"
+    if stale:
+        return lead + "。部分库存数据已过期，加投前请先更新。"
+    if top["inventory"]["current_stock_risk"] in ("critical", "low"):
+        return lead + "。可售库存偏低，先核对补货进度。"
+    return lead + "。"
+
+
 def render_ad_response(
     *,
     req: AdDecisionInput,
@@ -301,68 +347,10 @@ def render_ad_response(
     if run_meta.get("unfinished_items"):
         missing_items.extend(run_meta["unfinished_items"])
 
-    # 6. Build grounded summary purely from server-verified numbers (never fabricated by LLM)
-    summary_lines = [f"【演示数据 · Agent 05 广告投放决策报告】统计周期：{date_range}"]
-    if model_focus_note:
-        summary_lines.append(f"诊断关注：{model_focus_note}")
-
-    if not baseline.get("groups"):
-        summary_lines.append("当前范围缺少匹配的广告活动或本期日事实，无法生成调整建议。")
-    else:
-        for g in baseline.get("groups", []):
-            acos_txt = f"{g['acos_pct']}%" if g["acos_pct"] is not None else "分母为零"
-            sub_parts = []
-            for s in g.get("ad_type_subtotals", []):
-                sa = f"{s['acos_pct']}%" if s["acos_pct"] is not None else "分母为零"
-                sub_parts.append(f"{s['ad_type']} {s['spend']:.2f}/{s['attributed_sales']:.2f} {g['currency']} (ACOS {sa})")
-            summary_lines.append(
-                f"- 分组汇总（{g['store_name']} · {g['currency']} · {g['attribution_window']}）："
-                f"总花费 {g['spend']:.2f} {g['currency']}，归因销售 {g['attributed_sales']:.2f} {g['currency']}，"
-                f"ACOS {acos_txt}，ROAS {g['roas'] if g['roas'] is not None else '—'}"
-                + (f"；分类型：{'；'.join(sub_parts)}" if sub_parts else "")
-                + "。"
-            )
-
-        top_risks = [d for d in decisions if d["severity"] in ("high", "medium")][:3]
-        for d in top_risks:
-            acos_txt = f"{d['acos_pct']}%" if d["acos_pct"] is not None else "分母为零(零归因销售)"
-            inv = d["inventory"]
-            be = d["break_even"]
-            extra_bits = []
-            if be["status"] == "estimated":
-                extra_bits.append(f"盈亏平衡 ACOS {be['break_even_acos_pct']}%")
-            elif be["status"] == "restricted":
-                extra_bits.append("利润明细受权限隐藏")
-            if inv["visibility"] == "visible" and inv["fba_cover_days"] is not None:
-                extra_bits.append(
-                    f"FBA 可售 {inv['available']} 件（覆盖 {inv['fba_cover_days']} 天，在途 {inv['inbound']} 件）"
-                )
-                if inv["current_stock_risk"] == "critical":
-                    extra_bits.append("存在断货风险，禁止加投")
-            summary_lines.append(
-                f"- 重点活动 #{d['waste_rank']} {d['campaign_name']}（{d['sku_code']}）："
-                f"花费 {d['spend']:.2f} / 销售 {d['attributed_sales']:.2f} {d['currency']}，ACOS {acos_txt}，"
-                f"预算利用率 {d['budget_utilization_pct'] if d['budget_utilization_pct'] is not None else '未知'}%；"
-                + ("，".join(extra_bits) + "；" if extra_bits else "")
-                + f"建议：{d['recommended_action_label']}。"
-            )
-
-        if kw_gov.get("candidates"):
-            terms_preview = "、".join(c["keyword_text"] for c in kw_gov["candidates"][:4])
-            summary_lines.append(
-                f"- 搜索词止损候选：{len(kw_gov['candidates'])} 条（{terms_preview}，花费 {kw_gov['spend_summary']}，属活动内部拆解不重复计费）；"
-                f"小样本保护跳过 {len(kw_gov['protected'])} 条（点击 < {kw_gov['min_clicks']} 次禁止否词）。"
-            )
-        if profit_visibility == "restricted":
-            summary_lines.append("- 权限提示：当前岗位无成本/利润明细权限，已严格隐藏利润与盈亏平衡 ACOS 数值。")
-        if run_meta["run_mode"] != "model":
-            summary_lines.append(
-                f"- 运行模式：{run_meta['run_mode']}（{run_meta['model_used']}）"
-                + (f"，原因：{run_meta['fallback_reason']}" if run_meta.get("fallback_reason") else "")
-                + "。"
-            )
-
-    summary = "\n".join(summary_lines)
+    # 6. Keep the answer brief. Amounts and calculations belong to the evidence above.
+    summary = "【演示数据】" + _decision_summary(
+        decisions, model_focus_note if run_meta["run_mode"] == "model" and not run_meta.get("snapshot_changed") else ""
+    )
 
     # Claims grounded to real evidence IDs
     if group_eids:

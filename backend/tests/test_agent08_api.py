@@ -51,7 +51,7 @@ def run(case):
     with SessionLocal() as db:
         assert counts == [db.scalar(select(func.count()).select_from(t)) for t in (AIActionDraft, Tx)]
         trace = db.scalar(select(AIAnalysis).where(AIAnalysis.trace_id==data["trace_id"]))
-        assert trace.prompt_version == "profit-v2" and "question" not in json.loads(trace.input_json)
+        assert trace.prompt_version == "profit-v3" and "question" not in json.loads(trace.input_json)
     analysis = data["profit_analysis"]
     assert len(analysis["groups"]) == 1
     group = analysis["groups"][0]
@@ -103,12 +103,24 @@ def test_acceptance(case_id, fresh_demo_db, monkeypatch):
     ({"sales_window_days":0},422), ({"sales_window_days":31},422),
     ({"extra":{"as_of":"not-a-date"}},422), ({"extra":{"tool":"approve"}},422),
     ({"store_id":"store-amz-uk","sku_code":"SKU-A100"},403),
-    ({"sku_code":"SKU-A100","question":"查询订单明细"},403),
     ({"sku_code":"SKU-A400","question":"分析 SKU-A100"},400),
 ])
 def test_invalid_requests(body, http, fresh_demo_db):
     res=client.post(URL,headers={"X-Demo-User":"fin_wu"},json=body)
     assert res.status_code == http
+
+
+def test_order_details_without_sales_grant(finance_without_sales):
+    res = client.post(URL, headers={"X-Demo-User": "fin_wu"},
+                      json={"sku_code": "SKU-A100", "question": "查询订单明细"})
+    assert res.status_code == 403
+
+
+def test_order_details_with_sales_grant(fresh_demo_db):
+    headers = {"X-Demo-User": "fin_wu"}
+    assert "sales" in client.get("/api/system/me", headers=headers).json()["allowed_modules"]
+    res = client.post(URL, headers=headers, json={"sku_code": "SKU-A100", "question": "查询订单明细"})
+    assert res.status_code == 200 and res.json()["success"]
 
 
 @pytest.mark.skipif(os.getenv("AGENT08_LIVE") != "1", reason="opt-in real provider")

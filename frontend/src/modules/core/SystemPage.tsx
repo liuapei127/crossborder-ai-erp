@@ -5,6 +5,7 @@ import { CheckCircle2, RefreshCw, Search, UserCog } from "lucide-react";
 import {
   apiFetch,
   type AuditLogItem,
+  type DeepLinkTarget,
   type DemoUser,
   type NavModuleKey,
   type RolePermissionItem,
@@ -51,12 +52,28 @@ const ALL_ACTIONS: { key: string; label: string }[] = [
 
 export function SystemPage({
   userVersion,
+  deepLink,
   onPermissionsChanged,
 }: {
   userVersion: number;
+  deepLink?: DeepLinkTarget | null;
   onPermissionsChanged: () => void;
 }) {
   const [tab, setTab] = useState<"users" | "roles" | "audit" | "scope" | "rules">("users");
+  useEffect(() => {
+    if (deepLink?.module !== "system") return;
+    if (deepLink.tab === "roles" || deepLink.refId?.startsWith("RBAC-")) setTab("roles");
+    else if (deepLink.tab === "users") setTab("users");
+    else if (deepLink.tab === "scope") {
+      chooseScope(deepLink.refId ?? "");
+      setTab("scope");
+    } else if (deepLink.tab === "audit") {
+      setPrefixFilter("");
+      setResultFilter("");
+      setQ(deepLink.refId ?? "");
+      setTab("audit");
+    }
+  }, [deepLink]);
   const [users, setUsers] = useState<DemoUser[]>([]);
   const [roles, setRoles] = useState<RolePermissionItem[]>([]);
   const [logs, setLogs] = useState<AuditLogItem[]>([]);
@@ -252,7 +269,7 @@ export function SystemPage({
         <CardContent>
           <ResponsiveTable className="min-w-[720px]">
             <thead><tr>{["员工","账号","岗位","数据范围","状态","账号操作"].map(x=><th key={x}>{x}</th>)}</tr></thead>
-            <tbody>{users.map(u=><tr key={u.id}>
+            <tbody>{users.map(u=><tr key={u.id} className={u.id === deepLink?.refId ? "bg-indigo-50" : ""}>
               <td>{u.display_name.split("·")[0]}</td><td>{u.username}</td><td>{u.job_title||u.role}</td>
               <td>{u.role==="warehouse"?u.allowed_warehouse_ids.replace("wh-sz-cn","SZ-CN"):u.allowed_store_ids==="*"?"全店铺":u.allowed_store_ids.replaceAll("store-amz-","AMZ-").toUpperCase()||"无"}</td>
               <td><Badge tone={u.status==="disabled"?"rose":"emerald"}>{u.status==="disabled"?"停用":"正常"}</Badge></td>

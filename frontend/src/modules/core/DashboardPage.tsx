@@ -1,4 +1,5 @@
 import { Snapshot } from './brief/Snapshot';
+import { useAgentStream } from "@/components/ai/AgentStream";
 import {Executive} from './brief/Executive';
 import { DataState } from "@/components/ui/Workspace";
 import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
@@ -12,8 +13,8 @@ import {
   apiFetch,
   fmtMoney,
   fmtPct,
-  runAIScenario,
   type AIScenarioResponse,
+  type DeepLinkTarget,
   type NavModuleKey,
   type UserProfile,
 } from "@/lib/api";
@@ -33,6 +34,7 @@ import {
 } from "@/components/ui/primitives";
 import { DualAxisTrendChart, HorizontalCompareChart } from "@/components/ui/charts";
 import { AIPanel } from "@/components/ai/AIPanel";
+import { SqlQuery } from "@/components/ai/SqlQuery";
 
 import { Goals } from "./Goals";
 import { BusinessOverview } from "./BusinessOverview";
@@ -40,6 +42,28 @@ import { ModelBuilder } from "./ModelBuilder";
 import "./dashboard.css";
 
 type BiTab = "models" | "overview" | "store_stats" | "targets" | "supply" | "bi_query" | "watermarks";
+
+function biQuestions(profile?: UserProfile | null) {
+  const can = (id: string, grants: string[] = []) => grants.includes("*") || grants.includes(id);
+  const us = can("store-amz-us", profile?.allowed_store_ids);
+  const uk = can("store-amz-uk", profile?.allowed_store_ids);
+  const inventory = profile?.allowed_modules.includes("inventory");
+  const usStock = inventory && us && can("wh-fba-us", profile?.allowed_warehouse_ids);
+  const ukStock = inventory && uk && can("wh-fba-uk", profile?.allowed_warehouse_ids);
+  const questions: string[] = [];
+  if (usStock && profile?.can_view_money && profile.allowed_modules.includes("ads")) {
+    questions.push("对比美国站 SKU-A100 与 SKU-A300 近 7 天的广告效率与库存覆盖天数");
+  }
+  if (us && uk && profile?.can_view_money && profile.allowed_modules.includes("sales")) {
+    questions.push("把美国站 USD 和英国站 GBP 的销售收入直接加起来是多少？");
+  }
+  if (ukStock && profile?.can_view_cost && profile.can_view_money && profile.allowed_modules.includes("finance")) {
+    questions.push("查询英国站 SKU-A400 的库存和利润");
+  }
+  if (usStock) questions.push("美西仓 SKU-A100 当前可用库存和在途各有多少件？");
+  questions.push("FNSKU 和 MSKU 的业务映射关系是什么？");
+  return questions.slice(0, 3);
+}
 
 export interface ProfitResp {
   recent_range: string;
@@ -78,6 +102,7 @@ export interface ProfitResp {
 
 export function DashboardPage({
   userVersion,
+  deepLink,
   profile,
   executiveView = false,
   onToggleExecutiveView,
@@ -86,6 +111,7 @@ export function DashboardPage({
   onNavigate,
 }: {
   userVersion: number;
+  deepLink?: DeepLinkTarget | null;
   profile?: UserProfile | null;
   executiveView?: boolean;
   onToggleExecutiveView: () => void;
@@ -94,6 +120,9 @@ export function DashboardPage({
   onNavigate?: (mod: NavModuleKey, tab?: string,ref?:string) => void;
 }) {
   const [biTab, setBiTab] = useState<BiTab>("overview");
+  useEffect(() => {
+    if (deepLink?.module === "dashboard" && (deepLink.tab === "targets" || deepLink.refId?.startsWith("EX-"))) setBiTab("targets");
+  }, [deepLink]);
   const [profit, setProfit] = useState<ProfitResp | null>(null);
   const [adsDash, setAdsDash] = useState<any | null>(null);
   const [balances, setBalances] = useState<any[]>([]);
@@ -101,9 +130,12 @@ export function DashboardPage({
   const [openTodos, setOpenTodos] = useState<number | null>(null);
   const [stockDate, setStockDate] = useState("");
 
-  const [biQuestion, setBiQuestion] = useState("对比美国站 SKU-A100 与 SKU-A300 近 7 天的广告效率与库存覆盖天数");
+  const presets = biQuestions(profile);
+  const [biQuestion, setBiQuestion] = useState(presets[0]);
   const [biAnswer, setBiAnswer] = useState<AIScenarioResponse | null>(null);
   const [biBusy, setBiBusy] = useState(false);
+  const stream = useAgentStream();
+  const [sqlMode, setSqlMode] = useState(true);
   const [ready, setReady] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -156,19 +188,17 @@ export function DashboardPage({
   useEffect(() => {
     void loadData();
     setBiAnswer(null);
-  }, [loadData, userVersion]);
+    setBiQuestion(biQuestions(profile)[0]);
+  }, [loadData, userVersion, profile]);
 
 
   async function runBiQuery(qText?: string) {
     const query = (qText ?? biQuestion).trim();
-    if (!query) return;
+    if (!query || biBusy) return;
     setBiQuestion(query);
     setBiBusy(true);
     try {
-      const res = await apiFetch<AIScenarioResponse>("/api/ai/chat", {
-        method: "POST",
-        body: JSON.stringify({ question: query }),
-      });
+      const res = await stream.chat({ question: query });
       setBiAnswer(res);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -507,25 +537,20 @@ export function DashboardPage({
       {biTab === "bi_query" && (
         <Card>
           <CardHeader className="flex items-center justify-between">
-            <div>受控数据分析 · BI 问数<p className="text-xs">在已授权的业务域内查询，跨币种保持原币分列。</p></div>
-            <Badge tone="indigo">Agent 10 只读工具编排</Badge>
+            <div>BI 问数 <span className="text-xs font-normal text-slate-500">· Agent 10</span></div>
+            <div className="bi-switch">
+              <button aria-pressed={sqlMode} onClick={() => setSqlMode(true)}>SQL 问数</button>
+              <button aria-pressed={!sqlMode} onClick={() => setSqlMode(false)}>跨模块问答</button>
+            </div>
           </CardHeader>
+          {sqlMode ? <CardContent>
+            {profile && <SqlQuery key={userVersion} profile={profile} />}
+          </CardContent> :
           <CardContent className="space-y-3">
             <div className="grid gap-3 sm:grid-cols-4 mb-4">{[["销售额","贡献利润","广告花费","可用库存"],["按站点原币",...currencies],["近 7 天","昨日","本月"],["按店铺","按 SKU","按仓库"]].map((arr,i)=>
               <label key={i}>{["指标","站点 / 币种","时间范围","分组维度"][i]}<select className="mt-2 w-full" value={dimensions[i]} onChange={e=>{const values=dimensions.map((x,j)=>i===j?e.target.value:x);setDimensions(values);setBiQuestion(values.join(" · "))}}>{arr.map(v=><option key={v}>{v}</option>)}</select></label>)}</div>
             <div className="flex flex-wrap gap-1.5">
-              {(!profile || profile.role === "admin" || profile.allowed_store_ids.includes("*") || profile.allowed_store_ids.includes("store-amz-uk")
-                ? [
-                    "对比美国站 SKU-A100 与 SKU-A300 近 7 天的广告效率与库存覆盖天数",
-                    "把美国站 USD 和英国站 GBP 的销售收入直接加起来是多少？",
-                    "查询英国站 SKU-A400 的库存和利润",
-                  ]
-                : [
-                    "对比美国站 SKU-A100 与 SKU-A300 近 7 天的广告效率与库存覆盖天数",
-                    "美西仓 SKU-A100 当前可用库存和在途各有多少件？",
-                    "FNSKU 和 MSKU 的业务映射关系是什么？",
-                  ]
-              ).map((preset) => (
+              {presets.map((preset) => (
                 <button
                   key={preset}
                   type="button"
@@ -549,8 +574,8 @@ export function DashboardPage({
                 查询取证
               </Button>
             </div>
-            <AIPanel title="BI 受控问数结果与取证链" result={biAnswer} loading={biBusy} error={null} />
-          </CardContent>
+            {stream.preview ?? <AIPanel title="BI 受控问数结果与取证链" result={biAnswer} loading={biBusy} error={null} />}
+          </CardContent>}
         </Card>
       )}
 

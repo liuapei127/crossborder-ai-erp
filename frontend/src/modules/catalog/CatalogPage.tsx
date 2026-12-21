@@ -1,3 +1,5 @@
+import {Media} from './Media';
+import {ProductThumb} from './ProductThumb';
 import {ProductReview} from "./ProductReview";
 import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { Competitors } from "./Competitors";
@@ -36,7 +38,7 @@ import {
   erpSelectClass,
 } from "@/components/ui/primitives";
 
-type CatalogTab = "master" | "specs" | "listings" | "quotes" | "pricing" | "reviews" | "archive";
+type CatalogTab = "media" | "master" | "specs" | "listings" | "quotes" | "pricing" | "reviews" | "archive";
 
 export function CatalogPage({
   userVersion,
@@ -95,6 +97,7 @@ export function CatalogPage({
   const [newSkuOpen, setNewSkuOpen] = useState(false);
   const [skuForm, setSkuForm] = useState({
     sku_code: "",
+    barcode: "",
     title: "",
     category: "家居收纳",
     brand: "DemoBrand",
@@ -109,6 +112,7 @@ export function CatalogPage({
   const [editingSku, setEditingSku] = useState<any | null>(null);
   const [skuPatchForm, setSkuPatchForm] = useState({
     title: "",
+    barcode: "",
     sale_price: "",
     unit_cost: "",
     safety_stock: "",
@@ -206,7 +210,11 @@ export function CatalogPage({
       jumpTo.current = deepLink.refId;
       setSelection(deepLink.refId);
       setFilter(deepLink.refId);
-      setTab("master");
+      const next = deepLink.tab;
+      if (next === "listings" || (next === "quotes" && canViewCost && !isAdsRole)
+          || (!isAdsRole && (next === "media" || next === "reviews" || next === "archive" || next === "specs"))) {
+        setTab(next);
+      } else setTab("master");
     }
   }, [deepLink]);
 
@@ -239,6 +247,7 @@ export function CatalogPage({
         moq: Number(skuForm.moq),
         safety_stock: Number(skuForm.safety_stock),
       };
+      if (skuForm.barcode.trim()) payload.barcode = skuForm.barcode.trim();
       if (skuForm.store_id) payload.store_id = skuForm.store_id;
       if (canViewCost) payload.unit_cost = Number(skuForm.unit_cost);
       const created = await apiFetch<any>("/api/catalog/skus", {
@@ -246,6 +255,7 @@ export function CatalogPage({
         body: JSON.stringify(payload),
       });
       setNewSkuOpen(false);
+      setSkuForm(prev => ({ ...prev, sku_code: "", barcode: "", title: "" }));
       setFilter(created.sku_code);
       setSelection(created.sku_code);
       jumpTo.current = created.sku_code;
@@ -268,6 +278,7 @@ export function CatalogPage({
     try {
       const payload: Record<string, unknown> = {
         title: skuPatchForm.title.trim(),
+        barcode: skuPatchForm.barcode.trim() || null,
         sale_price: Number(skuPatchForm.sale_price),
         safety_stock: Number(skuPatchForm.safety_stock),
         moq: Number(skuPatchForm.moq),
@@ -417,6 +428,7 @@ export function CatalogPage({
       ]
     : [
         { key: "master", label: "商品主档与建档", badge: skus.length },
+        { key: "media", label: "商品素材中心" },
         { key: "specs", label: "属性分类与品牌标签" },
         { key: "listings", label: "多站点Listing与文案", badge: listings.length },
         ...(canViewCost ? [{ key: "quotes" as CatalogTab, label: "供应商报价版本", badge: quotes.length }] : []),
@@ -463,6 +475,7 @@ export function CatalogPage({
   const pending=listings.filter(x=>["draft","pending","pending_approval"].includes(x.listing_status));
   const quality=(x:any)=>Math.round(100*[x.title,x.brand,x.category,x.sku_code,x.sale_price,x.specs?.material,x.specs?.weight_g,x.specs?.box_cm?.length===3].filter(Boolean).length/8);
   const createSku=()=>{
+    setErr(null);
     setSkuForm(prev=>({...prev,store_id:stores[0]?.id||"",currency:stores[0]?.currency||"USD"}));
     setSourceText("");
     setNewSkuOpen(true);
@@ -480,9 +493,10 @@ export function CatalogPage({
         more={<>
           <CsvExportButton
             filename="catalog_skus.csv"
-            headers={["SKU", "名称", "分类", "售价", "币种", ...(canViewCost ? ["采购成本"] : []), "安全库存", "MOQ"]}
+            headers={["SKU", "商品条码", "名称", "分类", "售价", "币种", ...(canViewCost ? ["采购成本"] : []), "安全库存", "MOQ"]}
             rows={skus.map((s) => [
               s.sku_code,
+              s.barcode || "",
               s.title,
               s.category,
               s.sale_price,
@@ -524,6 +538,7 @@ export function CatalogPage({
       {tab!=="master"&&tab!=="listings"&&<div className="d-chips sku-chips">
         {skus.map(s=><button key={s.id} aria-pressed={selectedSkuCode===s.sku_code} title={s.title} onClick={()=>chooseSku(s)}>{s.sku_code} · {s.title.slice(0,7)}</button>)}
       </div>}
+      {tab==='media'&&current&&<Media key={current.id} sku={current} stores={stores} listings={listings.filter(l=>l.sku_id===current.id)}/>}
       {tab==="listings"&&<div className="d-note">多站点完全隔离　同一内部 SKU 在不同站点拥有独立的 ASIN、MSKU、语言、售价与文案版本。修改时请先核对目标店铺，审批通过后仅更新对应站点的本地版本。</div>}
       {tab==="quotes"&&<div className="d-note">报价排序与历史保护　按供应商、币种与版本记录新报价，选用后更新主档成本。新报价仅作为未来比价和采购草稿参考，不会回写已创建的采购订单或历史结算记录。</div>}
       {tab==="pricing"&&<div className="d-note">原售价保护　促销试算采用独立参数，不会覆盖商品原始售价或修改平台 Listing。</div>}
@@ -571,8 +586,9 @@ export function CatalogPage({
                       }`}
                     >
                       <td className="px-4 py-3">
+                        <ProductThumb code={s.sku_code}/>
                         <CopyCode text={s.sku_code} className="text-indigo-700" />
-                        <small className="block text-slate-500">{s.barcode||"暂无条码"}</small>
+                        <small className="block font-mono text-slate-500">{s.barcode||"暂无条码"}</small>
                       </td>
                       <td className="px-4 py-3">
                         <button className="sku-name" type="button" onClick={e => {e.stopPropagation(); chooseSku(s)}}
@@ -622,16 +638,18 @@ export function CatalogPage({
                         </Badge>
                       </td>
                         <td className="px-4 py-3 text-left" onClick={(e) => e.stopPropagation()}>
-                        <div className="flex flex-wrap gap-1">
+                        <div className="sku-actions">
                           {canEditSku && !isAdsRole && (
                           <Button
                             size="sm"
                             variant="outline"
                             onClick={() => {
                               chooseSku(s);
+                              setErr(null);
                               setEditingSku(s);
                               setSkuPatchForm({
                                 title: s.title,
+                                barcode: s.barcode || "",
                                 sale_price: String(s.sale_price ?? ""),
                                 unit_cost: s.unit_cost !== null ? String(s.unit_cost) : "",
                                 safety_stock: String(s.safety_stock ?? 20),
@@ -664,9 +682,11 @@ export function CatalogPage({
             <Button variant="outline" onClick={()=>openProduct()} disabled={!selectedSkuCode}>核对商品资料 · 01</Button>
             {canEditSku&&current&&<Button onClick={()=>{const s=current;
                               chooseSku(s);
+                              setErr(null);
                               setEditingSku(s);
                               setSkuPatchForm({
                                 title: s.title,
+                                barcode: s.barcode || "",
                                 sale_price: String(s.sale_price ?? ""),
                                 unit_cost: s.unit_cost !== null ? String(s.unit_cost) : "",
                                 safety_stock: String(s.safety_stock ?? 20),
@@ -675,7 +695,7 @@ export function CatalogPage({
             }}>校订属性</Button>}</div>
           {current&&canEditSku&&<Measurements key={current.id} sku={current} reload={loadAll}/>}
           {current&&<><ResponsiveTable><thead><tr><th>属性项</th><th>当前主档值</th><th>数据来源</th><th>完整度</th></tr></thead><tbody>
-            {[["内部 SKU",current.sku_code],["商品名称",current.title],["品牌",current.brand],["类目",current.category],["单件包装尺寸 (cm)",current.specs?.box_cm?.join(" × ")],["单件毛重 (g)",current.specs?.weight_g],["净重 (g)",current.specs?.net_weight_g],["主材质",current.specs?.material],...Object.entries(current.visible_compliance||{})].map(([key,value])=>
+            {[["内部 SKU",current.sku_code],["商品条码 (EAN/UPC)",current.barcode],["商品名称",current.title],["品牌",current.brand],["类目",current.category],["单件包装尺寸 (cm)",current.specs?.box_cm?.join(" × ")],["单件毛重 (g)",current.specs?.weight_g],["净重 (g)",current.specs?.net_weight_g],["主材质",current.specs?.material],...Object.entries(current.visible_compliance||{})].map(([key,value])=>
               <tr key={key}><td>{key}</td><td>{String(value??"—")}</td><td>商品主档</td><td><Badge tone={value?"emerald":"amber"}>{value?"已填":"待补充"}</Badge></td></tr>)}
           </tbody></ResponsiveTable><div className="d-note mt-3">当前属性完整度 {quality(current)}% · 以名称、品牌、类目、编码、售价、材质、毛重和箱规八项为准。</div></>}
         </Card>
@@ -730,6 +750,7 @@ export function CatalogPage({
                       </Badge>
                     </td>
                     <td className="px-4 py-3">
+                      <ProductThumb code={l.sku_code}/>
                       <CopyCode text={l.sku_code} />
                     </td>
                     <td className="px-4 py-3 font-mono text-slate-700">
@@ -1194,29 +1215,33 @@ export function CatalogPage({
               <Button onClick={() => void handleCreateSku()}>提交建档</Button>
           </>}
           title={canViewCost ? "添加产品 · 建档查重" : "提交新商品建档申请（运营免填采购底价）"}
-          subtitle="系统自动拦截重复 SKU 编码；无成本权限岗位提交后自动生成管理员核价待办"
+          subtitle="系统自动拦截重复 SKU 编码与商品条码；无成本权限岗位提交后自动生成管理员核价待办"
           onClose={() => setNewSkuOpen(false)}
         >
           <div className="grid gap-3 text-xs sm:grid-cols-2">
             <details className="sm:col-span-2 sku-extract">
               <summary>粘贴供应商资料自动填写</summary>
               <label><span>供应商资料原文</span>
-                <textarea value={sourceText} onChange={e=>setSourceText(e.target.value)} placeholder="SKU：A600　商品名称：折叠置物架　品牌：DemoBrand"/></label>
+                <textarea value={sourceText} onChange={e=>setSourceText(e.target.value)} placeholder="SKU：A600　商品名称：折叠置物架　品牌：DemoBrand　条码：EAN-6900001006006"/></label>
               <Button variant="outline" disabled={!sourceText.trim()} onClick={()=>{
                 const sku = sourceText.match(/(?:SKU[：: -]*)?\b([A-Z]\d{3,})\b/i)?.[1];
                 const title = sourceText.match(/(?:商品名称|品名)[：:]\s*([^，,；;　\n]+)/)?.[1];
                 const brand = sourceText.match(/品牌[：:]\s*([^，,；;　\n]+)/)?.[1];
+                const barcode = sourceText.match(/条码[：:]\s*([A-Z0-9-]+)/i)?.[1] || sourceText.match(/\b((?:EAN|UPC)-[A-Z0-9-]+)\b/i)?.[1];
                 setSkuForm(prev => ({...prev, sku_code:sku ? "SKU-"+sku.toUpperCase() : prev.sku_code,
+                  barcode:barcode ? barcode.trim().toUpperCase() : prev.barcode,
                   title:title?.trim()||prev.title, brand:brand?.trim()||prev.brand}));
               }}>提取并填写</Button>
               <details className="mt-2"><summary>演示样例与查重测试</summary>
                 <div className="flex flex-wrap gap-2">
-                  <Button variant="ghost" onClick={()=>setSourceText("SKU：A600　商品名称：折叠置物架　品牌：DemoBrand")}>填入示例资料</Button>
-                  <Button variant="ghost" onClick={()=>setSkuForm({...skuForm,sku_code:"SKU-A100"})}>填入 A100 测试查重</Button>
+                  <Button variant="ghost" onClick={()=>setSourceText("SKU：A600　商品名称：折叠置物架　品牌：DemoBrand　条码：EAN-6900001006006")}>填入示例资料</Button>
+                  <Button variant="ghost" onClick={()=>setSkuForm({...skuForm,sku_code:"SKU-A100",barcode:"EAN-6900001001001"})}>填入 A100 测试查重</Button>
                 </div>
               </details>
             </details>
             {skus.some(s=>s.sku_code===skuForm.sku_code.trim().toUpperCase())&&<p className="sm:col-span-2 text-rose-700" role="alert">当前授权范围已有该 SKU，请核对编码。</p>}
+            {skuForm.barcode.trim()&&skus.some(s=>(s.barcode||"").toUpperCase()===skuForm.barcode.trim().toUpperCase())&&<p className="sm:col-span-2 text-rose-700" role="alert">当前授权范围已有该商品条码，请核对条码。</p>}
+            {err&&<p className="sm:col-span-2 text-rose-700" role="alert">{err}</p>}
             <label className="space-y-1">
               <span className="font-medium text-slate-700">内部 SKU 编码 *</span>
               <input
@@ -1227,6 +1252,15 @@ export function CatalogPage({
               />
             </label>
             <label className="space-y-1">
+              <span className="font-medium text-slate-700">商品条码 (EAN / UPC)</span>
+              <input
+                value={skuForm.barcode}
+                onChange={(e) => setSkuForm({ ...skuForm, barcode: e.target.value })}
+                placeholder="如 EAN-6900001006006（全局查重）"
+                className={`${erpInputClass} font-mono`}
+              />
+            </label>
+            <label className="space-y-1 sm:col-span-2">
               <span className="font-medium text-slate-700">首发店铺与币种</span>
               <select
                 value={skuForm.store_id}
@@ -1312,12 +1346,23 @@ export function CatalogPage({
           maxWidth="max-w-lg"
         >
           <div className="space-y-3 text-xs">
+            {skuPatchForm.barcode.trim()&&skus.some(s=>s.id!==editingSku.id&&(s.barcode||"").toUpperCase()===skuPatchForm.barcode.trim().toUpperCase())&&<p className="text-rose-700" role="alert">当前授权范围已有该商品条码，请核对条码。</p>}
+            {err&&<p className="text-rose-700" role="alert">{err}</p>}
             <label className="block space-y-1">
               <span className="font-medium text-slate-700">商品名称</span>
               <input
                 value={skuPatchForm.title}
                 onChange={(e) => setSkuPatchForm({ ...skuPatchForm, title: e.target.value })}
                 className={erpInputClass}
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="font-medium text-slate-700">商品条码 (EAN / UPC)</span>
+              <input
+                value={skuPatchForm.barcode}
+                onChange={(e) => setSkuPatchForm({ ...skuPatchForm, barcode: e.target.value })}
+                placeholder="如 EAN-6900001001001（留空清除）"
+                className={`${erpInputClass} font-mono`}
               />
             </label>
             <div className="grid grid-cols-2 gap-3">

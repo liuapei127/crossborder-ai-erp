@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { apiFetch, type AIScenarioResponse, type BriefIssue, type BriefSchedule, type ExecutiveBrief } from '@/lib/api';
+import { apiFetch, type BriefIssue, type BriefSchedule, type ExecutiveBrief } from '@/lib/api';
+import { useAgentStream } from '@/components/ai/AgentStream';
 
 const initial = {store:'',sku:'',days:7,end:''};
 export function useBrief() {
+  const stream = useAgentStream();
   const [reports,setReports] = useState<ExecutiveBrief[]>([]);
   const [schedule,setSchedule] = useState<BriefSchedule>();
   const [scheduleError,setScheduleError] = useState(false);
@@ -40,10 +42,10 @@ export function useBrief() {
         await apiFetch('/api/ai/briefs/'+report.id+'/'+issue.id+'/confirm',{method:'POST',signal});
         if(!signal.aborted) setMessage('已创建整改单，刷新晨报可查看进度');
       } else if(action==='generate') {
-        const response = await apiFetch<AIScenarioResponse>('/api/ai/scenarios/morning_brief',{
-          method:'POST',signal,body:JSON.stringify({store_id:filters.store.trim()||undefined,
-            sku_code:filters.sku.trim()||undefined,sales_window_days:filters.days,extra:{as_of:filters.end||undefined}})
-        });
+        const response = await stream.run('morning_brief',{
+          store_id:filters.store.trim()||undefined, sku_code:filters.sku.trim()||undefined,
+          sales_window_days:filters.days,extra:{as_of:filters.end||undefined}
+        }, signal);
         const r = response.executive_brief;
         if(!r) throw Error('未取得晨报');
         if(!signal.aborted) {
@@ -98,5 +100,5 @@ export function useBrief() {
     void sync();
     return ()=>{controller.abort(); request.current?.abort(); window.clearTimeout(timer)};
   },[]);
-  return {reports,report,schedule,scheduleError,daily,filters,busy,message,change,show,load};
+  return {reports,report,schedule,scheduleError,daily,filters,busy,message,change,show,load,preview:stream.preview};
 }

@@ -65,7 +65,88 @@ class DraftRef(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
+class SqlResult(BaseModel):
+    sql: str
+    columns: list[str]
+    rows: list[list[str]]
+    details: list[CopilotRecordList] = Field(default_factory=list)
+
+
+class CopilotStock(BaseModel):
+    """Only the authorized display fields for this specific record."""
+    product: str
+    warehouse: str
+    local: bool
+    available: int | None
+    inbound: int | None
+    eta: str | None
+    cover: float | None
+    age: float | None = None
+    risk: str
+    outlook: str
+    sales_through: str | None
+    business_day: str
+    window: int
+
+
+class CopilotRecord(BaseModel):
+    """An internal ERP destination supplied by a scoped reader, never by the model."""
+    title: str
+    detail: str = ""
+    module: str
+    tab: str | None = None
+    ref_id: str
+    todo_id: str | None = None
+    is_read: bool | None = None
+    store_id: str | None = None
+    warehouse_code: str | None = None
+    currency: str | None = None
+    stock: CopilotStock | None = None
+
+
+class CopilotRecordList(BaseModel):
+    heading: str
+    items: list[CopilotRecord]
+    notes: list[str] = Field(default_factory=list)
+    supplement: bool = False
+
+
+class ConditionCheck(BaseModel):
+    metric: str
+    unit: str
+    operator: str
+    threshold: str
+    actual: str | None
+    matched: bool | None
+
+
+class ConditionReport(BaseModel):
+    subject: str
+    expression: str
+    checks: list[ConditionCheck]
+    matched: bool | None
+
+
+class CopilotTaskStatus(BaseModel):
+    condition: ConditionReport | None = None
+    id: int
+    title: str
+    after: list[int]
+    status: Literal["pending", "answered", "partial", "clarify", "refused", "skipped", "blocked"]
+    note: str = ""
+    result_index: int | None = None
+
+
 class AIScenarioResponse(BaseModel):
+    answer_mode: Literal["direct", "query", "decision", "knowledge"] | None = None
+    copilot_plan: list[CopilotTaskStatus] = Field(default_factory=list)
+    # Request-local facts for conditions. Never put warehouse rows into history or the API.
+    stock_levels: list[dict] = Field(default_factory=list, exclude=True)
+    copilot_highlights: list[str] = Field(default_factory=list)
+    follow_up_questions: list[str] = Field(default_factory=list)
+    copilot_parts: list[AIScenarioResponse] = Field(default_factory=list)
+    record_list: CopilotRecordList | None = None
+    sql_result: SqlResult | None = None
     product_analysis: dict[str, Any] | None = None
     stock_health: dict[str, Any] | None = None
     listing_analysis: dict[str, Any] | None = None

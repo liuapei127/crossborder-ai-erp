@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/primitives";
 import type { ReplenishmentStrategy, StrategyOptions } from "@/lib/api";
 import { inputClass, money } from "./ui";
+import { CostCharts } from "./ReplenishmentCharts";
 
 function Assumptions({ data, transit, disabled, checking, onApply }: Props) {
   const o = data.options;
@@ -79,15 +80,16 @@ export function StrategyPanel(props: Props) {
       <h3 className="text-sm font-semibold text-slate-900">销量预测与采购成本</h3>
       <span className="text-slate-500">未来 {d.horizon} 天 · {d.demand == null ? "需求待核" : `预测需求 ${d.demand} 件`}</span>
     </div>
-    <div className="space-y-1 rounded-md bg-slate-50 px-3 py-2" aria-label="成本核对">
-      <strong>{d.cost_complete ? "成本项目齐全" : "成本待补齐 · 暂不能采用成本方案"}</strong>
+    <details className="rp-more" aria-label="成本核对" open={!d.cost_complete}>
+      <summary>{d.cost_complete ? "成本核对 · 项目齐全" : "成本待补齐 · 暂不能采用成本方案"} · {d.live_enabled ? "可询价" : "非实时运价"}</summary>
+
       <ul className="grid gap-x-4 sm:grid-cols-2">
         {d.cost_checks?.map(c => <li key={c.name} className={c.ok ? "" : "font-medium text-amber-900"}>
           {c.ok ? "✓" : "待补"} {c.name} · {c.source}
         </li>)}
       </ul>
       <p className="text-slate-500">{d.live_enabled ? "已配置询价服务，可按单店单仓询价。EasyPost 需商品外箱尺寸、毛重、装箱数和仓库地址，按整箱估算。" : "尚未接入实时物流报价。"}补录报价或调整运费后请重新比较，审批时会复核所选版本。</p>
-    </div>
+    </details>
     {d.options.adaptive && <p className="font-medium">动态安全库存 {d.destinations.reduce((n,w) => n + (w.safety ?? 0), 0)} 件 · 交期标准差 {d.options.lead_deviation} 天</p>}
     {d.options.budget != null && <p>本次成本方案货款上限 {price(d.options.budget)}</p>}
     {best && <div className="space-y-1 rounded-lg bg-emerald-50 px-3 py-2 text-emerald-950">
@@ -98,6 +100,7 @@ export function StrategyPanel(props: Props) {
       {adopt(best, "采用成本优选")}
     </div>}
     {!!d.issues.length && <p className="border-l-2 border-amber-500 pl-3 text-amber-900">暂不推荐采购方案。{d.issues.join("。")}</p>}
+    <CostCharts data={d} selected={selected} onSelect={select}/>
     <details>
       <summary className="cursor-pointer font-medium text-indigo-700">预测依据与分仓明细 · {d.forecasts.length} 家店铺 / {d.destinations.length} 个仓</summary>
       {d.forecasts.map(f => <div key={f.store_id} className="mt-2 border-b border-slate-100 pb-2">

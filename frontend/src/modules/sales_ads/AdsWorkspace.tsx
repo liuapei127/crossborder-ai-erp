@@ -1,3 +1,4 @@
+import { useAgentStream } from "@/components/ai/AgentStream";
 import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { RuleDialog } from "./RuleDialog";
 import { DataState, ChartCard, Head, Metrics, Delta, Plot, Ring, Switch } from "@/components/ui/Workspace";
@@ -14,7 +15,6 @@ import {
   approveDraft,
   fmtMoney,
   fmtPct,
-  runAIScenario,
   type AIScenarioResponse,
   type DeepLinkTarget,
   type UserProfile,
@@ -35,8 +35,11 @@ import {
 } from "@/components/ui/primitives";
 
 import { AIPanel } from "@/components/ai/AIPanel";
-import { AdDecisionPanel, type BudgetDraftPrefill, type PostApprovalReviewItem } from "./AdDecisionPanel";
+import { AgentDialog } from "@/components/ai/AgentDialog";
+import { AdDecisionPanel, defaultAdQuestion, type BudgetDraftPrefill, type PostApprovalReviewItem } from "./AdDecisionPanel";
 import { AdReviewPanel } from "./AdReviewPanel";
+
+import { useLinkedRecord } from "@/lib/useLinkedRecord";
 
 type AdsTab =
   | "dashboard"
@@ -97,8 +100,12 @@ export function AdsWorkspace({
   const [aiResult, setAiResult] = useState<AIScenarioResponse | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiOpen, setAiOpen] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [questionEdited, setQuestionEdited] = useState(false);
+  const [aiCampaign, setAiCampaign] = useState<{ id: string; campaign_name: string; sku_code: string; ad_type: string }>();
   const [aiQuestion, setAiQuestion] = useState("");
   const [aiMode, setAiMode] = useState<"auto" | "quick">("auto");
+  const stream = useAgentStream();
   const [loadingAi, setLoadingAi] = useState(false);
   const aiReqSeq = useRef(0);
   const [reviews, setReviews] = useState<PostApprovalReviewItem[]>([]);
@@ -220,6 +227,8 @@ export function AdsWorkspace({
 
   useEffect(() => {
     aiReqSeq.current += 1;
+    setAiOpen(false);
+    setAiCampaign(undefined);
     setAiResult(null);
     setAiError(null);
     setLoadingAi(false);
@@ -236,40 +245,65 @@ export function AdsWorkspace({
 
   useEffect(() => {
     if (!deepLink || deepLink.module !== "ads") return;
+    if (deepLink.scope?.store_id) setStoreId(deepLink.scope.store_id);
     if (deepLink.tab === "keywords") {
+      setKwSkuFilter(deepLink.refId?.startsWith("SKU-") ? deepLink.refId : "");
       if(deepLink.refId?.includes("|")){
         const [store,sku]=deepLink.refId.split("|");
         setStoreId(store);setKwSkuFilter(sku);
       }
       setTab("keywords");
       setKwPill("search_term");
-    } else if (deepLink.tab === "billing") {
-      setTab("billing");
+    } else if (deepLink.tab === "campaigns" || deepLink.tab === "dayparting") {
+      if (deepLink.refId && !deepLink.refId.startsWith("SKU-")) setSelectedCampId(deepLink.refId);
+      setTab(deepLink.tab);
+    } else if (deepLink.tab === "billing" || deepLink.tab === "offsite" || deepLink.tab === "rules") {
+      setTab(deepLink.tab);
     }
   }, [deepLink]);
+  const linkedSku = deepLink?.tab === "campaigns" && deepLink.refId?.startsWith("SKU-") ? deepLink.refId : null;
+  useEffect(() => {
+    if (linkedSku && !loading) {
+      const match = campaigns.find(c => c.sku_code === linkedSku);
+      if (match) setSelectedCampId(match.id);
+    }
+  }, [campaigns, linkedSku, loading]);
+  useLinkedRecord(deepLink, ready && !loading);
 
-  async function runAdAgent(override?: { campaignId?: string; skuCode?: string; question?: string }) {
-    const seq = ++aiReqSeq.current;
+  function openDiagnosis(campaign?: typeof aiCampaign) {
+    setQuestionEdited(false);
+    setNotice(null);
+    setErr(null);
+    setAiCampaign(campaign);
+    setAiQuestion(defaultAdQuestion);
+    setAiResult(null);
+    setAiError(null);
     setAiOpen(true);
+  }
+
+  async function runAdAgent() {
+    if (loadingAi || !storeId || !aiQuestion.trim()) return;
+    const seq = ++aiReqSeq.current;
+    setAiResult(null);
     setLoadingAi(true);
     setAiError(null);
     setErr(null);
     try {
-      const effectiveQuestion = override?.question !== undefined ? override.question : aiQuestion;
       const payload: Record<string, unknown> = {
         store_id: storeId,
         sales_window_days: days,
-        question: effectiveQuestion.trim() || undefined,
+        question: aiQuestion.trim(),
         extra: {
           ad_type: tab === "dashboard" ? adType : "ALL",
           analysis_mode: aiMode,
-          ...(override?.campaignId ? { campaign_id: override.campaignId } : {}),
+          ...(aiCampaign ? { campaign_id: aiCampaign.id } : {}),
         },
       };
-      if (override?.skuCode) payload.sku_code = override.skuCode;
-      const res = await runAIScenario("ad_diagnosis", payload);
+      if (aiCampaign?.sku_code) payload.sku_code = aiCampaign.sku_code;
+      const res = await stream.run("ad_diagnosis", payload);
       if (seq !== aiReqSeq.current) return;
       setAiResult(res);
+      setQuestionEdited(false);
     } catch (e) {
       if (seq === aiReqSeq.current) {
         const msg = e instanceof Error ? e.message : String(e);
@@ -315,6 +349,7 @@ export function AdsWorkspace({
     reason: string;
     requestKey: string;
   }) {
+    setSavingDraft(true);
     setErr(null);
     setNotice(null);
     try {
@@ -335,6 +370,8 @@ export function AdsWorkspace({
       await loadTabSpecific();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSavingDraft(false);
     }
   }
 
@@ -375,7 +412,8 @@ export function AdsWorkspace({
   }
 
   async function handleSubmitBudgetDraft() {
-    if (!budgetModalCamp) return;
+    if (!budgetModalCamp || savingDraft) return;
+    setSavingDraft(true);
     setErr(null);
     setNotice(null);
     try {
@@ -398,6 +436,8 @@ export function AdsWorkspace({
       await loadBase();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSavingDraft(false);
     }
   }
 
@@ -581,40 +621,71 @@ export function AdsWorkspace({
               <p>3. 广告预算、否词、分时绑定均只出 AIActionDraft 草稿，经终审批准后落库。</p>
         <p>活动及广告位分布按接口的近 7 天快照展示。环比基期缺失时保留空值。</p>
       </>}>
-        <button className="bi-ai" onClick={()=>void runAdAgent()} disabled={loadingAi}>✦ Agent 05 诊断</button>
+        <button className="bi-ai" onClick={() => openDiagnosis()} disabled={aiOpen || loadingAi || !storeId}>✦ Agent 05 诊断</button>
         {canWriteAds&&<button className="bi-primary" onClick={()=>setNewCampOpen(true)}>新建广告活动</button>}
       </Head>
-      {(aiOpen || aiResult || loadingAi || aiError) && (
-        aiResult && !aiResult.ad_analysis ? (
-          <AIPanel title="Agent 05 · 广告词效与库存联动诊断" result={aiResult} loading={loadingAi} error={aiError} />
+      {aiOpen && <AgentDialog title="Agent 05 · 广告投放诊断" scenario="ad_diagnosis" busy={loadingAi} locked={savingDraft}
+        dirty={questionEdited || !!(budgetModalCamp && budgetRequestKey)}
+        onClose={() => {
+          aiReqSeq.current++;
+          setAiOpen(false);
+          setAiResult(null);
+          setAiError(null);
+          setLoadingAi(false);
+          if (budgetRequestKey) setBudgetModalCamp(null);
+        }}>
+        {notice && <p role="status" className="mb-3 text-sm text-emerald-800">{notice}</p>}
+        {err && <p role="alert" className="mb-3 text-sm text-rose-700">{err}</p>}
+        <div hidden={!!(budgetModalCamp && budgetRequestKey)} className="v214 ads">
+        {aiResult && !aiResult.ad_analysis ? (
+          <AIPanel
+            title="Agent 05 · 广告词效与库存联动诊断"
+            result={aiResult}
+            loading={loadingAi}
+            error={aiError}
+          />
         ) : (
           <AdDecisionPanel
+            preview={stream.preview}
             result={aiResult}
             loading={loadingAi}
             error={aiError}
             question={aiQuestion}
-            onQuestionChange={setAiQuestion}
+            onQuestionChange={(q) => { setQuestionEdited(true); setAiQuestion(q); setAiResult(null); setAiError(null); }}
             analysisMode={aiMode}
-            onModeChange={setAiMode}
-            scopeLabel={`${stores.find((s) => s.id === storeId)?.store_name || storeId} · ${tab === "dashboard" ? adType : "ALL"} · 近 ${days} 天`}
+            onModeChange={(mode) => { setAiMode(mode); setAiResult(null); setAiError(null); }}
+            scopeLabel={`${stores.find((s) => s.id === storeId)?.store_name || storeId} · 近 ${days} 天 · ${
+              aiCampaign ? `${aiCampaign.ad_type} 活动：${aiCampaign.campaign_name} · ${aiCampaign.sku_code}`
+                : tab === "dashboard" && adType !== "ALL" ? `全部 ${adType} 活动` : "全部广告活动"
+            }`}
             canWriteAds={canWriteAds}
-            onRun={(override) => void runAdAgent(override)}
-            onClose={() => {
-              aiReqSeq.current += 1;
-              setAiOpen(false);
-              setAiResult(null);
-              setAiError(null);
-              setLoadingAi(false);
-            }}
+            onRun={runAdAgent}
             onPrefillBudget={handlePrefillBudgetFromAi}
             onSubmitNegative={handleSubmitNegativeFromAi}
           />
-        )
-      )}
+        )}
+        </div>
+        {budgetModalCamp && budgetRequestKey && <div className="mx-auto max-w-2xl space-y-4 rounded-xl bg-white p-5">
+          <Button size="sm" variant="outline" disabled={savingDraft} onClick={() => setBudgetModalCamp(null)}>← 返回广告诊断</Button>
+          <h2 className="font-semibold">预算变更草稿 · {budgetModalCamp.campaign_name}</h2>
+          <p className="text-sm">当前日预算 {fmtMoney(budgetModalCamp.daily_budget, budgetModalCamp.currency)}，仅提交审批，不直接修改投放。</p>
+          {budgetCaveat && <p className="text-sm text-amber-800">{budgetCaveat}</p>}
+          <label>申请新日预算 ({budgetModalCamp.currency})<input type="number" step="0.5" className={erpInputClass} value={newBudgetVal} onChange={e=>setNewBudgetVal(e.target.value)}/></label>
+          <label>调整依据<textarea className={erpInputClass} value={budgetReason} onChange={e=>setBudgetReason(e.target.value)}/></label>
+          <Button disabled={savingDraft || !newBudgetVal || !budgetReason.trim()} onClick={()=>void handleSubmitBudgetDraft()}>提交审批草稿</Button>
+        </div>}
+      </AgentDialog>}
 
       <SubTabs
         active={tab}
-        onChange={setTab}
+        onChange={(next) => {
+          aiReqSeq.current += 1;
+          setAiOpen(false);
+          setAiResult(null);
+          setAiError(null);
+          setLoadingAi(false);
+          setTab(next);
+        }}
         ariaLabel="广告中心 8 页签"
         tabs={[
           { key: "dashboard", label: "仪表盘与 TACOS" },
@@ -756,6 +827,7 @@ export function AdsWorkspace({
                   return (
                     <tr
                       key={`${c.id}-${c.attribution_window}`}
+                      data-erp-ref={linkedSku === c.sku_code ? linkedSku : c.id}
                       onClick={() => setSelectedCampId(c.id)}
                       className={`cursor-pointer transition ${
                         isSelected ? "border-l-[3px] border-l-indigo-600 bg-indigo-50/70" : "hover:bg-slate-50/70"
@@ -795,8 +867,8 @@ export function AdsWorkspace({
                             <Button
                               size="sm"
                               variant="outline"
-                              onClick={() => void runAdAgent({ campaignId: c.id, skuCode: c.sku_code })}
-                              disabled={loadingAi}
+                              onClick={() => openDiagnosis(c)}
+                              disabled={aiOpen || loadingAi}
                             >
                               AI 诊断
                             </Button>
@@ -1103,7 +1175,7 @@ export function AdsWorkspace({
               <div className="overflow-auto"><ResponsiveTable><thead><tr><th>名称</th><th>条件与动作</th><th>状态</th><th>操作</th></tr></thead>
                 <tbody>{rules.map(r => (
                   <tr key={r.id}>
-                    <td title={r.rule_code}>{r.name}</td>
+                    <td data-erp-ref={r.rule_code} title={r.rule_code}>{r.name}</td>
                     <td>{r.condition_text}{r.action_type === "negative_keyword" ? " → 否词"
                       : r.action_type === "skip" || /预算[上下]调/.test(r.condition_text) || r.params?.percent == null ? ""
                       : " → " + (r.action_type === "decrease_budget" ? "降" : "加") + "预算 " + r.params.percent + "%"}</td>
@@ -1249,7 +1321,7 @@ export function AdsWorkspace({
                 {(offsiteData.items || []).map((r: any) => (
                   <tr key={r.id}>
                     <td className="px-4 py-2.5">
-                      <span className="font-mono font-semibold">{r.record_code}</span>
+                      <span data-erp-ref={r.record_code} className="font-mono font-semibold">{r.record_code}</span>
                       <Badge tone="sky" className="ml-2">
                         {r.channel}
                       </Badge>
@@ -1343,7 +1415,7 @@ export function AdsWorkspace({
                   {billingData.batches.map((b) => (
                     <tr key={b.id}>
                       <td className="px-4 py-3">
-                        <CopyCode text={b.batch_no} />
+                        <span data-erp-ref={b.batch_no}><CopyCode text={b.batch_no} /></span>
                       </td>
                       <td className="px-4 py-3">{b.period_label}</td>
                       <td className="px-4 py-3 text-right tabular-nums">{fmtMoney(b.expected_amount, b.currency)}</td>
@@ -1372,7 +1444,7 @@ export function AdsWorkspace({
       )}
 
       {/* Modals */}
-      {budgetModalCamp && (
+      {budgetModalCamp && !(aiOpen && budgetRequestKey) && (
         <AccessibleModal footer={<>
 <Button variant="outline" onClick={() => setBudgetModalCamp(null)}>
                 取消

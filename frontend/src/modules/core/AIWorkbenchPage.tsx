@@ -1,10 +1,14 @@
+import { useAgentStream } from "@/components/ai/AgentStream";
 import { TransferActions } from "../inventory/TransferActions";
+import { AgentDialog } from "@/components/ai/AgentDialog";
 import { UsageTable } from "../../UsageTable";
 import { ResponsiveTable } from "@/components/ui/ResponsiveTable";
 import { KnowledgeCenter } from "./KnowledgeCenter";
 import { IndexDialog, BatchPanel } from "./WorkbenchTools";
 import type { NavModuleKey } from "@/lib/api";
-import { useWorkspace } from "@/components/ui/WorkspaceContext";
+import type { Navigate } from "@/components/ui/WorkspaceContext";
+import { WorkbenchReport } from "./WorkbenchReport";
+import { WorkbenchSkuInput, type WorkbenchSku } from "./WorkbenchSkuInput";
 import { DataState, Head, actor } from "@/components/ui/Workspace";
 import { initialProfitFilters, ProfitControls, profitPayload } from "@/components/ai/ProfitAnalysisPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -34,10 +38,23 @@ import {
   CardHeader,
   CopyCode,
 } from "@/components/ui/primitives";
-import { ReplenishmentDecision } from "./procurement/ReplenishmentDecision";
 import type { SupplierEvalQuery } from "./procurement/SupplierEvaluationPanel";
 import type { LogisticsRerunParams } from "../inventory/LogisticsRiskPanel";
-import { AIPanel } from "@/components/ai/AIPanel";
+import "./execution-traces.css";
+
+function TraceSummary({ text }: { text?: string }) {
+  if (!text || text.length <= 56) return text || "—";
+
+  return (
+    <details className="trace-summary">
+      <summary>
+        <span className="trace-preview">{text.slice(0, 40)}… <span>展开摘要</span></span>
+        <span className="trace-collapse">收起摘要</span>
+      </summary>
+      <div>{text}</div>
+    </details>
+  );
+}
 
 interface RegistryResp {
   qwen_enabled: boolean;
@@ -81,16 +98,16 @@ const CHECK_TITLES = [
   "Agent 11 并行晨报与 Trace 落库"
 ];
 
-import {Executive} from './brief/Executive';
 export function AIWorkbenchPage({
-  ask,go:briefNavigate,
   userVersion,
   profile,
   deepLink,
+  go,
+  ask,
 }: {
   deepLink?: DeepLinkTarget | null;
   ask?:(prompt:string)=>void;
-  go?:(m:import('@/lib/api').NavModuleKey,tab?:string,ref?:string)=>void;
+  go: Navigate;
   userVersion: number;
   profile?: UserProfile | null;
 }) {
@@ -115,7 +132,7 @@ export function AIWorkbenchPage({
   const [profitStores,setProfitStores]=useState<{id:string;name:string;currency:string}[]>([]);
   const scenarioSeq=useRef(0);
   function clearAnalysis() {
-    scenarioSeq.current++; setRunResult(null); setRunBusy(false); setErr(null);
+    scenarioSeq.current++; setRunResult(null); setRunPrompt(null); setRunBusy(false); setErr(null);
   }
   useEffect(()=>{
     let active=true;
@@ -126,18 +143,20 @@ export function AIWorkbenchPage({
     return ()=>{active=false;scenarioSeq.current++};
   },[userVersion,profile?.can_view_cost]);
   const [skuParam, setSkuParam] = useState("SKU-A100");
+  const [cardSkus, setCardSkus] = useState<Record<string, string>>({});
   const [listingRows,setListingRows]=useState<ListingRow[]>([]);
   const [productCode,setProductCode]=useState("");
   const [productStore,setProductStore]=useState("");
-  const [productSkus,setProductSkus]=useState<string[]>([]);
+  const [products, setProducts] = useState<WorkbenchSku[] | null>(null);
+  const productSkus = products?.map(item => item.sku_code) ?? [];
   useEffect(()=>{
     let active=true;
-    setProductSkus([]);setProductStore("");setProductCode("");
-    if(profile?.allowed_modules.includes("catalog")) void apiFetch<{items:{sku_code:string;status:string}[]}>("/api/catalog/skus")
-      .then(r=>{if(active)setProductSkus(r.items.filter(s=>s.status!=="archived").map(s=>s.sku_code))})
-      .catch(()=>{if(active)setProductSkus([])});
+    setProducts(null);setProductStore("");setProductCode("");setCardSkus({});
+    if(profile?.allowed_modules.includes("catalog")) void apiFetch<{items:WorkbenchSku[]}>("/api/catalog/skus")
+      .then(r=>{if(active)setProducts(r.items.filter(s=>s.status!=="archived"))})
+      .catch(()=>{if(active)setProducts(null)});
     return ()=>{active=false};
-  },[userVersion,profile?.user_id]);
+  },[userVersion,profile?.user_id,profile?.allowed_modules.includes("catalog")]);
   const [listingId,setListingId]=useState('');
   useEffect(()=>{
     let active=true;
@@ -147,7 +166,27 @@ export function AIWorkbenchPage({
     return ()=>{active=false};
   },[userVersion,profile]);
   const candidates=listingRows.filter(r=>r.sku_code===skuParam.trim());
+  // Card overrides are independent. Changing the workbench target explicitly resets both.
+  function cardTarget(scenario: string) {
+    const required = scenario === "smart_replenishment";
+    if (!required && scenario !== "profit_attribution") return null;
+    const value = cardSkus[scenario] ?? skuParam;
+    const store = required ? "" : profitFilters.store;
+    const listed = new Set(listingRows.filter(row => !store || row.store_id === store).map(row => row.sku_code));
+    const options = products && listingRows.length && (required || store)
+      ? products.filter(item => listed.has(item.sku_code)) : products;
+    const raw = value.trim().toUpperCase();
+    const match = options?.find(item => item.sku_code.toUpperCase() === raw);
+    const code = match?.sku_code ?? raw;
+    const error = required && !code ? "请选择补货商品"
+      : code && options && !match
+        ? "请从当前范围内选择商品" : "";
+    return { value, code, options, error, required };
+  }
   const [runResult, setRunResult] = useState<AIScenarioResponse | null>(null);
+  const [runPrompt, setRunPrompt] = useState<string | null>(null);
+  const [copilotQuestion, setCopilotQuestion] = useState("");
+  const stream = useAgentStream();
   const [runBusy, setRunBusy] = useState(false);
 
   const [initialQuery, setInitialQuery] = useState('');
@@ -192,16 +231,23 @@ export function AIWorkbenchPage({
   useEffect(() => {
     setTab(deepLink?.tab === "runner" && isAdmin ? "runner" : deepLink?.tab === "agents" ? "agents" :
       deepLink?.tab === "approvals" || profile?.role === "approver" ? "approvals" : "agents");
-    if (deepLink?.tab === "agents" && deepLink.refId) setSelectedScenario(deepLink.refId);
+    if (deepLink?.tab === "agents" && deepLink.refId && !deepLink.refId.startsWith("COORD-")) setSelectedScenario(deepLink.refId);
     clearAnalysis();
     void loadAll();
   }, [loadAll, profile?.role, userVersion, deepLink, isAdmin]);
 
   useEffect(() => {
     if (tab === "agents" && deepLink?.refId && registry) {
-      document.getElementById("scenario-" + deepLink.refId)?.scrollIntoView({block: "center"});
+      const prefix = deepLink.refId.startsWith("COORD-") ? "coord-" : "scenario-";
+      document.getElementById(prefix + deepLink.refId)?.scrollIntoView({block: "center"});
     }
-  }, [deepLink, registry, tab]);
+  }, [deepLink, registry, coordCases, tab]);
+
+  useEffect(() => {
+    if (tab === "approvals" && deepLink?.refId) {
+      document.getElementById("approval-" + deepLink.refId)?.scrollIntoView({block: "center"});
+    }
+  }, [deepLink, drafts, submittedPos, transfers, tab]);
 
   async function handleDraftDecision(id: string, approved: boolean) {
     setMsg(null);
@@ -262,12 +308,19 @@ export function AIWorkbenchPage({
     setRunResult(null);
     setSelectedScenario(scenarioKey);
     setRunBusy(true);
-    requestAnimationFrame(()=>document.getElementById("agent-result")?.scrollIntoView({block:"center"}));
     setErr(null);
     try {
       const payload: Record<string, unknown> = {};
-      if(scenarioKey==="profit_attribution") Object.assign(payload,profitPayload(profitFilters));
-      if(scenarioKey==="product_enrichment"){
+      let promptText: string | null = null;
+      if(scenarioKey==="profit_attribution"){
+        Object.assign(payload,profitPayload(profitFilters));
+        if (profitFilters.question?.trim()) promptText = profitFilters.question.trim();
+      }
+      const target = cardTarget(scenarioKey);
+      if (target) {
+        if (target.error) throw new Error(target.error);
+        if (target.code) payload.sku_code = target.code;
+      } else if(scenarioKey==="product_enrichment"){
         if(!productSkus.includes(productCode))throw Error("请选择要核查的内部 SKU");
         payload.sku_code=productCode;
         if(productStore)payload.store_id=productStore;
@@ -282,14 +335,15 @@ export function AIWorkbenchPage({
         if(!row)throw Error('请选择匹配的店铺及 MSKU');
         Object.assign(payload,rowParams(row));
       }
-      if (scenarioKey === "smart_replenishment") {
-        if (!skuParam.trim()) throw new Error("请选择补货商品");
-        payload.mode = "diagnose";
-      }
+      if (scenarioKey === "smart_replenishment") payload.mode = "diagnose";
       if (scenarioKey === "global_copilot") {
-        payload.question = `请综合分析 ${skuParam || "SKU-A100"} 的库存覆盖与利润表现`;
+        const q = String(extraOverrides?.question ?? copilotQuestion).trim()
+          || `请综合分析 ${skuParam.trim() || "SKU-A100"} 的库存覆盖与利润表现`;
+        payload.question = q;
+        promptText = q;
       }
-      const res = await runAIScenario(scenarioKey, payload);
+      setRunPrompt(promptText);
+      const res = await stream.run(scenarioKey, payload);
       if(seq!==scenarioSeq.current) return;
       if(scenarioKey==="profit_attribution"&&!res.profit_analysis) throw new Error("当前服务尚未加载 Agent 08 自主分析，未展示旧版归因。");
       setRunResult(res);
@@ -427,7 +481,6 @@ export function AIWorkbenchPage({
   const pendingPayments = paymentReqs.filter((p) => p.status === "pending_approval");
   const totalPendingForBoss = pendingDrafts.length + submittedPos.length + pendingPayments.length + transfers.length;
 
-  const {go}=useWorkspace();
   const [index,setIndex]=useState<"points"|"packs"|null>(null);
   const [owner,setOwner]=useState("");
   const [priority,setPriority]=useState("");
@@ -514,12 +567,17 @@ export function AIWorkbenchPage({
       setCoordBusy(false);
     }
   }
+  const visibleCoordCases = coordCases.filter(
+    (c) => c.can_manage || (c.tasks || []).some((t: any) => t.can_submit_receipt),
+  );
   const routes:NavModuleKey[]=["catalog","procurement","catalog","sales","ads","inventory","logistics","finance","rma","dashboard","dashboard","procurement"];
   const linkNames=["商品中心","采购供应链","商品中心","销售中心","广告中心","库存仓储","物流履约","财务中心","售后中心","经营驾驶舱","经营驾驶舱","采购供应链"];
   const roles=["商品运营","采购","商品运营","客服","广告专员","仓库","物流","财务","客服","管理层","管理层","采购"];
   const numberOf=(id:string)=>Number(id.slice(-2))-1;
+  const activeAgent = visibleAgents.find(a => a.scenario_key === selectedScenario);
   const filtered=visibleAgents.filter(a=>(!owner||owner===a.owner)&&(!priority||a.priority===priority)&&(!scope||roles[numberOf(a.agent_id)]===scope));
   const descriptions: Record<string, string> = {
+    product_enrichment: "核对商品主档、装箱规格与合规缺口；部分字段欠缺时可直达商品资料复核上传凭证。",
     global_copilot: "根据当前岗位权限查询经营数据和知识库，回答时列出依据。",
     supplier_evaluation: "核对真实采购履约凭证、多供应商同口径比价、MOQ/产能/预算约束与分单试算。",
     smart_replenishment: "查看补货量和断货推演。需要拟单时，请在采购页确认收货仓。",
@@ -581,7 +639,7 @@ export function AIWorkbenchPage({
                   </div>
                 ) : (
                   drafts.map((d) => (
-                    <div key={d.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-3">
+                    <div key={d.id} id={"approval-" + d.id} className={"flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-3 " + (d.id === deepLink?.refId ? "ring-2 ring-indigo-500" : "")}>
                       <div>
                         <div className="font-bold text-[#171826]">{d.title}</div>
                         <div className="mt-0.5 font-mono text-[11px] text-[#64748B]">
@@ -623,7 +681,7 @@ export function AIWorkbenchPage({
                   <div className="py-6 text-center text-[#64748B]">当前暂无待终审业务单据</div>
                 ) : (
                   <>
-                    {transfers.map(p => <div key={p.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3">
+                    {transfers.map(p => <div key={p.id} id={"approval-" + p.plan_no} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3">
                       <div><CopyCode text={p.plan_no}/>　{p.from_warehouse_id} → {p.to_warehouse_id}
                         <p>{p.items.map((i:any)=>i.sku_code+" × "+i.planned_qty+(i.shortage_qty?"（缺 "+i.shortage_qty+" 件）":"")).join("，")}</p>
                       </div>
@@ -653,7 +711,7 @@ export function AIWorkbenchPage({
                       </div>
                     ))}
                     {submittedPos.map((po) => (
-                      <div key={po.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-3">
+                      <div key={po.id} id={"approval-" + po.po_no} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-3">
                         <div>
                           <CopyCode text={po.po_no} />
                           <div className="mt-1 text-[#64748B] tabular-nums">
@@ -715,17 +773,15 @@ export function AIWorkbenchPage({
           <div className="v-row" style={{marginBottom:22}}>
             <button className="v-button active" onClick={()=>document.getElementById("agent-list")?.scrollIntoView({block:"center"})}>查看全部 {visibleAgents.length} 个助手</button>
             <button className="v-button" onClick={()=>setTab("traces")}>查看执行记录</button>
-            {profile?.can_view_cost && profile.can_view_money &&
-              <button className="v-button" onClick={()=>document.getElementById("executive-brief")?.scrollIntoView()}>经营晨报 ↓</button>}
             {isAdmin && <button className="v-button" onClick={() => {
               const panel = document.querySelector<HTMLDetailsElement>("#model-usage");
               if (panel) { panel.open = true; panel.scrollIntoView({block:"start"}); }
             }}>模型用量与参考费用 ↓</button>}
           </div>
-          {coordCases.length > 0 && (
+          {visibleCoordCases.length > 0 && (
             <div className="space-y-3">
-              {coordCases.map((c) => (
-                <Card key={c.id}>
+              {visibleCoordCases.map((c) => (
+                <Card key={c.id} id={"coord-" + c.case_no} className={deepLink?.refId === c.case_no ? "ring-2 ring-indigo-500" : ""}>
                   <CardHeader className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
@@ -749,7 +805,7 @@ export function AIWorkbenchPage({
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
-                      {canCreateCoord && c.id === coordCases[0]?.id && (
+                      {canCreateCoord && c.id === visibleCoordCases[0]?.id && (
                         <Button size="sm" variant="outline" disabled={coordBusy} onClick={() => void handleCreateCoordCase()}>
                           + 发起协同单
                         </Button>
@@ -832,25 +888,21 @@ export function AIWorkbenchPage({
             </div>
           )}
 
-          {profile?.can_view_cost && profile.can_view_money &&
-            <Executive key={userVersion} profile={profile} ask={ask} go={briefNavigate}/>}
           {(runResult || runBusy) && (
-            <div id="agent-result">
-              {!runBusy && runResult?.decision && <ReplenishmentDecision key={runResult.trace_id} decision={runResult.decision} asOf={runResult.data_as_of}
-                evidence={runResult.evidence} onChecked={next => setRunResult(prev => prev?.trace_id === runResult.trace_id ? next : prev)}/>}
-              <AIPanel
-              title={`执行结果 · ${visibleAgents.find(a=>a.scenario_key===selectedScenario)?.name || "智能助手"}`}
-              result={runResult}
-              loading={runBusy}
-              error={null}
-              canApprove={canFinal}
-              supplierBusy={runBusy}
-              onRerunSupplier={(q: SupplierEvalQuery) => void executeScenario("supplier_evaluation", q as Record<string, unknown>)}
-              logisticsBusy={runBusy}
-              onRerunLogistics={(q: LogisticsRerunParams) => void executeScenario("logistics_eta_risk", q as Record<string, unknown>)}
-              onOpenShipment={(id) => go("logistics", "tracking", id)}
-              onDraftExecuted={() => void loadAll()}
-            /></div>
+            <AgentDialog title={activeAgent ? `${activeAgent.agent_id} · ${activeAgent.name}` : "智能助手"}
+              scenario={selectedScenario} busy={runBusy} onClose={clearAnalysis}>
+              <div id="agent-result" className={`v214 ${activeAgent ? routes[numberOf(activeAgent.agent_id)] : ""}`}>
+                {runBusy && stream.preview ? stream.preview : <WorkbenchReport scenario={selectedScenario} result={runResult} profile={profile} go={go}
+                  title={`执行结果 · ${activeAgent?.name || "智能助手"}`}
+                  prompt={runPrompt} loading={runBusy} canApprove={canFinal}
+                  onFollowUp={selectedScenario === "global_copilot" && ask && runPrompt ? () => ask(runPrompt) : undefined}
+                  onChecked={next => setRunResult(prev => prev && prev.trace_id === runResult?.trace_id ? next : prev)}
+                  onRerunSupplier={(q: SupplierEvalQuery) => void executeScenario("supplier_evaluation", q as Record<string, unknown>)}
+                  onRerunLogistics={(q: LogisticsRerunParams) => void executeScenario("logistics_eta_risk", q as Record<string, unknown>)}
+                  onDraftExecuted={() => void loadAll()}
+                />}
+              </div>
+            </AgentDialog>
           )}
 
           {isAdmin && <UsageTable key={`usage-${userVersion}`}/>}
@@ -859,8 +911,8 @@ export function AIWorkbenchPage({
               <CardHeader className="flex flex-wrap items-center justify-between gap-2">
                 <div>智能助手 · {visibleAgents.length} 个<p className="text-xs">选择商品和任务，查看授权范围内的分析与建议。</p></div>
                 <div className="flex flex-wrap gap-2">
-                  <input style={{width:105}} list="sku-targets" aria-label="分析目标 SKU" value={skuParam} onChange={e=>{clearAnalysis();setSkuParam(e.target.value);setProductCode(e.target.value.trim());setProductStore("");setListingId("")}}/>
-                  <datalist id="sku-targets">{["SKU-A100","SKU-A200","SKU-A300","SKU-A500",...(profile?.allowed_store_ids.some(v=>v==="*"||v==="store-amz-uk")?["SKU-A400"]:[])].map(k=><option value={k} key={k}/>)}</datalist>
+                  <input style={{width:105}} list="sku-targets" aria-label="分析目标 SKU" value={skuParam} onChange={e=>{clearAnalysis();setSkuParam(e.target.value);setCardSkus({});setProductCode(e.target.value.trim());setProductStore("");setListingId("")}}/>
+                  <datalist id="sku-targets">{products?.map(s=><option value={s.sku_code} key={s.sku_code}>{s.title}</option>)}</datalist>
                   <select aria-label="任务域" value={owner} onChange={e=>{clearAnalysis();setOwner(e.target.value)}}><option value="">全部任务域</option>
                     {Array.from(new Set(visibleAgents.map(a=>a.owner))).map(k=><option key={k} value={k}>{taskDomains[k]||k}</option>)}</select>
                   <select aria-label="适用岗位" value={scope} onChange={e=>{clearAnalysis();setScope(e.target.value)}}><option value="">全部适用岗位</option>
@@ -871,9 +923,21 @@ export function AIWorkbenchPage({
               <CardContent className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {filtered.map(a=>{
                   const i=numberOf(a.agent_id);
+                  const target = cardTarget(a.scenario_key);
+                  const linkSku = target?.error ? undefined : (target?.code ?? skuParam) || undefined;
                   return <div key={a.scenario_key} id={"scenario-"+a.scenario_key} className={"flex min-h-[180px] flex-col gap-2 rounded-xl border border-[#dfe6f4] bg-white p-4 "+(deepLink?.refId===a.scenario_key?"ring-2 ring-indigo-500":"")}>
                     <div className="flex items-center gap-2"><Badge tone="indigo">{a.agent_id.slice(-2)}</Badge><b className="text-[14px]">{a.name}</b><Badge>{a.priority}</Badge></div>
                     <p className="grow text-slate-600">{descriptions[a.scenario_key] ?? a.description}</p>
+                    {a.scenario_key==="global_copilot"&&(
+                      <input
+                        className="w-full min-w-0 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-indigo-400"
+                        aria-label="Copilot 提问内容"
+                        value={copilotQuestion}
+                        onChange={e=>setCopilotQuestion(e.target.value)}
+                        onKeyDown={e=>{if(e.key==="Enter"&&!runBusy)void executeScenario("global_copilot")}}
+                        placeholder={`默认：请综合分析 ${skuParam.trim() || "SKU-A100"} 的库存覆盖与利润表现`}
+                      />
+                    )}
                     {a.scenario_key==="product_enrichment"&&<>
                       <select className="min-w-0 w-full" aria-label="资料目标 SKU" value={productCode}
                         onChange={e=>{clearAnalysis();setProductCode(e.target.value);setProductStore("");setSkuParam(e.target.value);setListingId("")}}>
@@ -887,6 +951,14 @@ export function AIWorkbenchPage({
                     {a.scenario_key==='listing_optimization'&&<select className="w-full min-w-0" aria-label="目标 Listing" value={candidates.length===1?candidates[0].id:listingId} onChange={e=>{clearAnalysis();setListingId(e.target.value)}}>
                       <option value="">选择店铺与 MSKU</option>{candidates.map(r=><option key={r.id} value={r.id}>{rowLabel(r)}</option>)}
                     </select>}
+                    {target && <WorkbenchSkuInput
+                      label={target.required ? "补货商品 SKU" : "利润分析商品 SKU"}
+                      value={target.value} required={target.required} options={target.options} error={target.error}
+                      onChange={value => {
+                        clearAnalysis();
+                        setCardSkus(prev => ({ ...prev, [a.scenario_key]: value }));
+                      }}
+                    />}
                     {a.scenario_key==="profit_attribution"&&<details>
                       <summary className="cursor-pointer text-xs font-medium text-teal-800">分析条件与提问 · 每期 {profitFilters.days} 天</summary>
                       <ProfitControls value={profitFilters} stores={profitStores}
@@ -895,8 +967,8 @@ export function AIWorkbenchPage({
                     </details>}
                     <p className="text-xs text-slate-500">{roles[i]} · {taskDomains[a.owner] || a.owner}</p>
                     <div className="flex items-center justify-between gap-2">
-                      {profile?.allowed_modules.includes(routes[i])&&<button className="v-link" onClick={()=>a.scenario_key==="product_enrichment"?go("catalog","product-review/"+productStore,productCode):go(routes[i],undefined,skuParam)}>{linkNames[i]} ↗</button>}
-                      <Button variant="outline" disabled={runBusy} onClick={()=>void executeScenario(a.scenario_key)} aria-label={"运行" + a.name}>运行助手</Button>
+                      {profile?.allowed_modules.includes(routes[i])&&<button className="v-link" onClick={()=>a.scenario_key==="product_enrichment"?go("catalog","product-review/"+productStore,productCode||skuParam||"SKU-A100"):go(routes[i],undefined,linkSku)}>{a.scenario_key==="product_enrichment"?"商品资料复核":linkNames[i]} ↗</button>}
+                      <Button variant="outline" disabled={runBusy || !!target?.error} onClick={()=>void executeScenario(a.scenario_key)} aria-label={"运行" + a.name}>运行助手</Button>
                     </div>
                   </div>
                 })}
@@ -939,33 +1011,38 @@ export function AIWorkbenchPage({
             </div>
             <Badge tone="slate">最近 {traces.length} 条</Badge>
           </CardHeader>
-          <CardContent className="overflow-x-auto p-0">
-            <ResponsiveTable className="w-full min-w-[760px] text-left text-xs">
-              <thead className="bg-slate-50 text-[#64748B]">
+          <CardContent>
+            <ResponsiveTable className="execution-traces text-left" aria-label="AI 调用与权限拦截记录">
+              <thead>
                 <tr>
-                  <th className="px-4 py-2.5">执行编号</th>
-                  <th className="px-4 py-2.5">场景</th>
-                  <th className="px-4 py-2.5">模型 / 引擎</th>
-                  <th className="px-4 py-2.5 text-right">耗时</th>
-                  <th className="px-4 py-2.5">状态</th>
-                  <th className="px-4 py-2.5">摘要</th>
+                  <th scope="col">执行编号</th>
+                  <th scope="col">场景</th>
+                  <th scope="col">模型 / 引擎</th>
+                  <th scope="col" className="text-right">耗时</th>
+                  <th scope="col">状态</th>
+                  <th scope="col">摘要</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {traces.map((t) => (
                   <tr key={t.id}>
-                    <td className="px-4 py-2.5">
-                      <CopyCode text={t.trace_id} />
+                    <td>
+                      <CopyCode text={t.trace_id} className="trace-id" />
                     </td>
-                    <td className="px-4 py-2.5 font-mono text-indigo-700">{t.scenario}</td>
-                    <td className="px-4 py-2.5 font-mono text-[#64748B]">{t.model_name}</td>
-                    <td className="px-4 py-2.5 text-right tabular-nums">{t.latency_ms} ms</td>
-                    <td className="px-4 py-2.5">
-                      <Badge tone={t.status === "success" ? "emerald" : "rose"}>{t.status}</Badge>
+                    <td title={t.scenario}>
+                      {registry.agents.find(a => a.scenario_key === t.scenario)?.name ?? t.scenario}
                     </td>
-                    <td className="px-4 py-2.5 text-[#4A4D63]">{t.summary}</td>
+                    <td><code>{t.model_name || "—"}</code></td>
+                    <td className="text-right tabular-nums">{t.latency_ms == null ? "—" : `${t.latency_ms} ms`}</td>
+                    <td title={t.status}>
+                      <Badge tone={t.status === "success" ? "emerald" : "rose"}>
+                        {t.status === "success" ? "成功" : t.status === "denied_or_failed" ? "拦截或失败" : t.status}
+                      </Badge>
+                    </td>
+                    <td><TraceSummary text={t.summary} /></td>
                   </tr>
                 ))}
+                {traces.length === 0 && <tr><td colSpan={6}>暂无执行记录</td></tr>}
               </tbody>
             </ResponsiveTable>
           </CardContent>

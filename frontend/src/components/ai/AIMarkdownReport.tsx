@@ -154,14 +154,14 @@ function parseMarkdown(raw: string): Block[] {
 }
 
 function renderInline(text: string): ReactNode {
-  const tokenRegex = /(\*\*[^*]+\*\*|`[^`]+`|【演示数据】)/g;
+  const tokenRegex = /(\*\*[^*]+\*\*|`[^`]+`|【演示数据[^】]*】|\b(?:SKU-[A-Z0-9-]+|FBA-[A-Z0-9-]+|PO-[A-Z0-9-]+|SO-[A-Z0-9-]+|RMA-[A-Z0-9-]+|SHP-[A-Z0-9-]+|TRF-[A-Z0-9-]+)\b)/g;
   const parts = text.split(tokenRegex);
   return parts.map((part, idx) => {
     if (!part) return null;
-    if (part === "【演示数据】") {
+    if (part.startsWith("【演示数据") && part.endsWith("】")) {
       return (
         <Badge key={idx} tone="amber" className="mr-1.5 align-middle text-[11px]">
-          演示数据
+          {part.slice(1, -1)}
         </Badge>
       );
     }
@@ -182,8 +182,47 @@ function renderInline(text: string): ReactNode {
         </code>
       );
     }
+    if (/^(?:SKU|FBA|PO|SO|RMA|SHP|TRF)-[A-Z0-9-]+$/.test(part)) {
+      return (
+        <span
+          key={idx}
+          className="mx-0.5 inline-block rounded bg-slate-100/90 px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-slate-800"
+        >
+          {part}
+        </span>
+      );
+    }
     return <Fragment key={idx}>{part}</Fragment>;
   });
+}
+
+type BriefLineKind = "lead" | "risk" | "action" | "focus" | "metric" | "plain";
+
+function parseBriefLine(line: string): { kind: BriefLineKind; label?: string; body: string } {
+  const trimmed = line.trim();
+  if (/^【演示数据[^】]*】/.test(trimmed)) {
+    return { kind: "lead", body: trimmed };
+  }
+  const focusMatch = trimmed.match(/^(首要关注|重点关注|高危货件|核心异常)\s+(.+)$/);
+  if (focusMatch) {
+    return { kind: "focus", label: focusMatch[1], body: focusMatch[2] };
+  }
+  const labelMatch = trimmed.match(/^([^\s：:（(【]{2,14})[：:]\s*(.+)$/);
+  if (labelMatch && !/^https?$/i.test(labelMatch[1])) {
+    const label = labelMatch[1].replace(/\*\*/g, "").trim();
+    const body = labelMatch[2].trim();
+    if (/风险|预警|警告|异常|缺口|红线|注意/.test(label)) {
+      return { kind: "risk", label, body };
+    }
+    if (/建议|决策|动作|方案|下一步|处置|应对/.test(label)) {
+      return { kind: "action", label, body };
+    }
+    if (/首要|重点|关注|核心|结论|摘要/.test(label)) {
+      return { kind: "focus", label, body };
+    }
+    return { kind: "metric", label, body };
+  }
+  return { kind: "plain", body: trimmed };
 }
 
 function detectCellBadge(raw: string): { label: string; tone: BadgeTone } | null {
@@ -342,11 +381,76 @@ export function AIMarkdownReport({ content }: { content: string }) {
           );
         }
 
+        const parsedLines = block.lines.map(parseBriefLine);
+        const hasLabeledBrief = parsedLines.some(
+          (item) => item.kind !== "plain" && item.kind !== "lead",
+        );
+        if (!hasLabeledBrief) {
+          return (
+            <div key={idx} className="space-y-1.5">
+              {block.lines.map((l, lIdx) => (
+                <p key={lIdx}>{renderInline(l)}</p>
+              ))}
+            </div>
+          );
+        }
+
         return (
-          <div key={idx} className="space-y-1">
-            {block.lines.map((l, lIdx) => (
-              <p key={lIdx}>{renderInline(l)}</p>
-            ))}
+          <div key={idx} className="space-y-2.5">
+            {parsedLines.map((item, lIdx) => {
+              if (item.kind === "lead") {
+                return (
+                  <div
+                    key={lIdx}
+                    className="rounded-lg border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 text-[13px] font-medium leading-relaxed text-slate-800"
+                  >
+                    {renderInline(item.body)}
+                  </div>
+                );
+              }
+              if (item.kind === "plain") {
+                return (
+                  <p key={lIdx} className="px-0.5 leading-relaxed text-slate-700">
+                    {renderInline(item.body)}
+                  </p>
+                );
+              }
+              const styleByKind: Record<
+                Exclude<BriefLineKind, "lead" | "plain">,
+                { box: string; pill: BadgeTone }
+              > = {
+                risk: {
+                  box: "border-l-amber-400 bg-amber-50/45 border-amber-200/70",
+                  pill: "amber",
+                },
+                action: {
+                  box: "border-l-indigo-500 bg-indigo-50/35 border-indigo-200/70",
+                  pill: "indigo",
+                },
+                focus: {
+                  box: "border-l-rose-500 bg-rose-50/30 border-rose-200/70",
+                  pill: "rose",
+                },
+                metric: {
+                  box: "border-l-slate-300 bg-slate-50/50 border-slate-200/80",
+                  pill: "slate",
+                },
+              };
+              const style = styleByKind[item.kind];
+              return (
+                <div
+                  key={lIdx}
+                  className={`flex flex-col gap-1.5 rounded-lg border border-l-[3px] px-3.5 py-2.5 sm:flex-row sm:items-start sm:gap-3 ${style.box}`}
+                >
+                  <Badge tone={style.pill} className="mt-0.5 shrink-0 self-start">
+                    {item.label}
+                  </Badge>
+                  <div className="min-w-0 flex-1 text-[13px] leading-relaxed text-slate-700">
+                    {renderInline(item.body)}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         );
       })}

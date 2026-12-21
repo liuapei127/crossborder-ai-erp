@@ -5,14 +5,17 @@ from time import perf_counter
 
 from app.ai.rag.deadline import reads
 from app.ai.rag.library import recheck_hits
+from app.ai.rag import focus
 from app.core.security import UserContext
 
 
 def lookup(search, query: str, user: UserContext, pinned: tuple[str, ...], deadline: float | None,
-           *, supplement: bool = False) -> dict:
+           *, supplement: bool = False, manual: bool = False) -> dict:
     start = perf_counter()
+    section = focus.topic(query) if manual else None
+    expanded = f"{section.topic} {section.headings} {query}" if section else query
     try:
-        result = reads.call(lambda: search(query, user, top_k=4), deadline)
+        result = reads.call(lambda: search(expanded, user, top_k=10 if section else 4), deadline)
     except (TimeoutError, ConnectionError, FileNotFoundError):
         return {"found": False, "hits": [], "rag_backend": "unavailable", "unavailable": True,
                 "elapsed_ms": round((perf_counter() - start) * 1000)}
@@ -23,6 +26,10 @@ def lookup(search, query: str, user: UserContext, pinned: tuple[str, ...], deadl
         # A follow-up must establish its original sources first. An empty optional
         # second search says nothing about the validity of the first search.
         unresolved = not supplement and not set(pinned).issubset(h["chunk_id"].partition("#")[0] for h in hits)
+    if section:
+        hits = focus.rank(hits, section)
+    if manual:
+        hits = focus.require_subject(query, hits)
     degraded = bool(result["rag_backend"] == "fallback" or result.get("partial_fallback"))
     return {**result, "found": bool(hits), "hits": [{**h, "degraded": degraded} for h in hits],
             "elapsed_ms": round((perf_counter() - start) * 1000),

@@ -129,6 +129,9 @@ _query_cache = _QueryCache(capacity=256, ttl=300)
 
 @lru_cache(maxsize=2)
 def _cached_encoder(path: str, fingerprint: str) -> LocalBGE:
+    if settings.rag_online_demo:
+        from .online_demo import Encoder
+        return Encoder()
     return LocalBGE(path)
 
 
@@ -143,6 +146,10 @@ def encoder_fingerprint() -> str:
 
 
 def _model_snapshot() -> tuple[str, str]:
+    if settings.rag_online_demo:
+        from .online_demo import MODEL, check
+        check()
+        return MODEL, hashlib.sha256((MODEL + ':1024:v1').encode()).hexdigest()[:16]
     path = settings.bge_model_path
     return path, _fingerprint(path, settings.bge_model_revision)
 

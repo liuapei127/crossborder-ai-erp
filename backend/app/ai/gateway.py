@@ -18,10 +18,10 @@ from decimal import Decimal
 from hashlib import sha256
 import json
 import time
-from typing import Literal
+from typing import Annotated, Literal
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import desc, select, update
 from sqlalchemy.orm import Session
@@ -39,14 +39,14 @@ from app.ai.agents import register_all_agents_and_tools
 from app.ai.graphs import register_all_graphs
 from app.ai.graphs.copilot_graph import sku_in_scope
 from app.ai.graphs.replenishment_graph import resume_replenishment_graph
-from app.ai.memory import check_rate_limit, clear_session_history
+from app.ai.memory import check_rate_limit, clear_session_history, save_offer
 from app.ai.rag.deadline import reads
 from app.ai.rag.hybrid_rag import hybrid_rag
 from app.ai.rag.library import catalog, current, search_library, visible
 from app.ai.registry import agent_registry, tool_registry
 from app.ai.schemas import AIScenarioResponse
 from app.core.audit import write_audit_log
-from app.ai import meter
+from app.ai import meter, streaming
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import UserContext, get_current_user
@@ -65,6 +65,7 @@ router = APIRouter(prefix="/api/ai", tags=["统一 AI Gateway · LangChain / Lan
 
 
 class ScenarioRunRequest(BaseModel):
+    query_mode: Literal["nl2sql"] | None = None
     listing_id: str | None = Field(None, min_length=1, max_length=64)
     msku: str | None = Field(None, min_length=1, max_length=64)
     asin: str | None = Field(None, min_length=1, max_length=32)
@@ -102,6 +103,7 @@ class ScenarioRunRequest(BaseModel):
 
 
 class ChatRequest(BaseModel):
+    query_mode: Literal["nl2sql"] | None = None
     question: str = Field(min_length=1)
     sku_code: str | None = None
     warehouse_id: str | None = None
@@ -144,7 +146,16 @@ def _record_trace(
                         "_scope": chat_history.scope_key(user)}
         if input_payload.get("session_id"):
             stored_input["session_id"] = chat_history.clean_session_id(input_payload["session_id"])
+            if settings.local_demo and not managed:
+                # Preserve explicitly selected filters even when absent from the question.
+                for key in ("store_id", "warehouse_id"):
+                    if input_payload.get(key):
+                        stored_input[key] = input_payload[key]
     trace_response = chat_history.placeholder(trace_id, summary) if managed else response
+    if managed and scenario == chat_history.CHAT_SCENARIO and settings.local_demo:
+        # Retain metadata only. Never archive the document text or its citations.
+        trace_response.model_audit = response.model_audit
+        trace_response.route = response.route
     if scenario == 'inventory_health':
         trace_response = response.model_copy(update={'stock_health': None})
     if scenario == "smart_replenishment" and response.decision and not managed:
@@ -194,17 +205,50 @@ def _record_trace(
             redacted.listing_analysis["target_digest"] = digest(source["target"])
         trace_response = redacted
     response_json = trace_response.model_dump_json()
-    if scenario in {"inventory_health", "sales_anomaly", "ad_diagnosis", "supplier_evaluation", "logistics_eta_risk"} and len(response_json.encode()) > 65_535:
+    if scenario == chat_history.CHAT_SCENARIO and len(response_json.encode()) > 65_535:
+        # Large composite reports remain available live. Never truncate serialized JSON.
+        summary = '本轮报告较长，请重新查询以获取完整记录。'
+        compact = chat_history.placeholder(trace_id, summary)
+        compact.model_audit = trace_response.model_audit
+        response_json = compact.model_dump_json()
+        trace_response = compact
+    if scenario == chat_history.CHAT_SCENARIO and settings.local_demo and user.explicit_identity:
+        # Only the gateway stamps accepted turns. Never take memory flags from request.extra.
+        stored_input["_memory_kind"] = "skip"
+        if (trace_response.success and trace_response.model_used != "history-redacted"
+                and trace_response.answer_status in {"answered", "partial"}):
+            stored_input["_memory_at"] = str(time.time_ns())
+            if trace_response.route == "conversation":
+                model = trace_response.model_used
+                stored_input["_memory_kind"] = {
+                    chat_history.MEMORY_RESET: "reset", chat_history.MEMORY_FORGET: "forget",
+                    chat_history.MEMORY_NOTE: "note",
+                }.get(model, "skip" if model in chat_history.MEMORY_CONTROLS else "chat")
+                if any(step.node == "recall" for step in trace_response.graph_trace):
+                    stored_input["_recalled"] = True
+            elif trace_response.route not in {"execution_history", "knowledge_rag", "joint", "permission_denied"}:
+                stored_input["_memory_kind"] = "topic"
+    if scenario in {"inventory_health", "sales_anomaly", "ad_diagnosis", "supplier_evaluation", "logistics_eta_risk", "profit_attribution"} and len(response_json.encode()) > 65_535:
         # Keep the live response intact. Audit summaries fit MySQL TEXT even for many windows.
         digest = sha256(response_json.encode()).hexdigest()
         compact = trace_response.model_copy(update={
-            "ad_analysis": None, "supplier_analysis": None, "logistics_analysis": None, "summary": summary[:2000], "evidence": [], "findings": [],
+            "ad_analysis": None, "supplier_analysis": None, "logistics_analysis": None, "profit_analysis": None, "summary": summary[:2000], "evidence": [], "findings": [],
             "claims": [], "recommendations": [], "evidence_checks": [], "missing_items": [],
             "limitations": [f"大报告仅存审计摘要，完整响应 SHA-256 {digest}",
                             f"证据 {len(response.evidence)} 条，建议 {len(response.recommendations)} 项"],
         })
         response_json = compact.model_dump_json()
         summary = compact.summary
+    # model_used may include a localized reason. Keep the response intact and
+    # use a bounded identifier for the audit index, including on MySQL.
+    model_name = response.model_used
+    limit = AIAnalysis.__table__.c.model_name.type.length
+    if len(model_name) > limit:
+        if model_name.startswith("deterministic-fallback ("):
+            model_name = "deterministic-fallback"
+        else:
+            suffix = "#" + sha256(model_name.encode()).hexdigest()[:12]
+            model_name = model_name[:limit - len(suffix)] + suffix
     record = AIAnalysis(
         id=f"aia-{uuid.uuid4().hex[:10]}",
         trace_id=trace_id,
@@ -213,9 +257,9 @@ def _record_trace(
         input_json=json.dumps(stored_input, ensure_ascii=False, default=str),
         summary=summary,
         response_json=response_json,
-        model_name=response.model_used,
-        prompt_version={"product_enrichment": "product-v2", "profit_attribution": "profit-v2", "sales_anomaly": "sales-v2",
-                        "ad_diagnosis": "ad-opt-v2", "return_insights": "returns-v2",
+        model_name=model_name,
+        prompt_version={"product_enrichment": "product-v2", "profit_attribution": "profit-v3", "sales_anomaly": "sales-v2",
+                        "ad_diagnosis": "ad-opt-v3", "return_insights": "returns-v2",
                         "supplier_evaluation": "supplier-eval-v2",
                         "logistics_eta_risk": "logistics-eta-v2"}.get(scenario, "v1.3"),
         latency_ms=latency_ms,
@@ -227,6 +271,10 @@ def _record_trace(
                         resource_type="ai_scenario", resource_id=scenario, trace_id=trace_id,
                         detail=response.summary)
     db.commit()
+    if (scenario == chat_history.CHAT_SCENARIO and stored_input.get("session_id")
+            and trace_response.route == "conversation" and trace_response.follow_up_questions
+            and any(step.node == "offer" for step in trace_response.graph_trace)):
+        save_offer(user.user_id, user.role, stored_input["session_id"], trace_id)
     return trace_id
 
 
@@ -257,10 +305,10 @@ def get_ai_registry(_user: UserContext = Depends(get_current_user)):
 
 @router.post("/scenarios/profit_attribution", response_model=AIScenarioResponse)
 def run_profit_scenario(body: ProfitInput, db: Session = Depends(get_db),
-                        user: UserContext = Depends(get_current_user)):
+                        user: UserContext = Depends(get_current_user), accept: Annotated[str, Header()] = ""):
     # Strict validation before the generic scenario schema can coerce or discard fields.
     return run_ai_scenario("profit_attribution", ScenarioRunRequest(**body.model_dump(mode="json")),
-                           db=db, user=user)
+                           db=db, user=user, accept=accept)
 
 
 @router.post("/scenarios/{scenario_key}", response_model=AIScenarioResponse)
@@ -269,6 +317,7 @@ def run_ai_scenario(
     body: ScenarioRunRequest,
     db: Session = Depends(get_db),
     user: UserContext = Depends(get_current_user),
+    accept: Annotated[str, Header()] = "",
 ):
     try:
         agent = agent_registry.get(scenario_key)
@@ -363,7 +412,7 @@ def run_ai_scenario(
         extra = params.pop("extra")
         if scenario_key == "global_copilot" and extra.keys() & {
             "sku_code", "warehouse_id", "store_id", "session_id", "question", "user", "user_id", "role",
-            "sales_window_days", "currency", "attribution_window", "as_of"
+            "sales_window_days", "currency", "attribution_window", "as_of", "query_mode"
         }:
             raise HTTPException(400, "请直接在请求中指定 Copilot 的问题和查询范围")
         params.update(extra)
@@ -397,6 +446,30 @@ def run_ai_scenario(
             user.require_scenario(scenario_key)
         if scenario_key == "morning_brief":
             db.rollback()
+    except PermissionError as exc:
+        _deny_scenario(db, user, scenario_key, exc)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def run():
+        return _execute_scenario(agent, db, user, scenario_key, params, t0)
+
+    if accept == streaming.MEDIA_TYPE:
+        return streaming.AnswerStream(run)
+    return run()
+
+
+def _deny_scenario(db, user, scenario_key, exc):
+    db.rollback()
+    write_audit_log(db, user_id=user.user_id, action="ai.permission_denied", result="denied",
+                    resource_type="ai_scenario", resource_id=scenario_key, detail=str(exc))
+    db.commit()
+    raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+def _execute_scenario(agent, db, user, scenario_key, params, t0):
+    try:
         request = meter.Request(scenario_key)
         token = meter.active.set(request)
         state = 'failed'
@@ -408,15 +481,13 @@ def run_ai_scenario(
                      else 'fallback' if request.calls else 'rules')
             resp.model_audit = dict(channel=settings.channel_status, calls=request.calls, failures=request.failures,
                                     adopted=adopted, state=state)
+            if scenario_key == chat_history.CHAT_SCENARIO:
+                resp.model_audit["steps"] = sorted(request.steps, key=lambda step: step["step"])
         finally:
             meter.active.reset(token)
             request.record(0, '', 0, int((time.perf_counter()-t0)*1000), state)
     except PermissionError as exc:
-        db.rollback()
-        write_audit_log(db, user_id=user.user_id, action="ai.permission_denied", result="denied",
-                        resource_type="ai_scenario", resource_id=scenario_key, detail=str(exc))
-        db.commit()
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+        _deny_scenario(db, user, scenario_key, exc)
     except PlanConflict as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -425,6 +496,9 @@ def run_ai_scenario(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     latency_ms = int((time.perf_counter() - t0) * 1000)
+    if scenario_key == chat_history.CHAT_SCENARIO and resp.model_audit is not None:
+        resp.model_audit["elapsed_ms"] = latency_ms
+    streaming.preview(resp.summary)
     _record_trace(db, user=user, scenario=scenario_key, input_payload=params, response=resp, latency_ms=latency_ms)
     return resp
 
@@ -434,9 +508,10 @@ def run_replenishment_v2(
     body: ScenarioRunRequest,
     db: Session = Depends(get_db),
     user: UserContext = Depends(get_current_user),
+    accept: Annotated[str, Header()] = "",
 ):
     # Old servers ignore unknown mode fields and would turn diagnosis into a draft.
-    return run_ai_scenario("smart_replenishment", body, db, user)
+    return run_ai_scenario("smart_replenishment", body, db, user, accept)
 
 
 @router.post("/chat", response_model=AIScenarioResponse)
@@ -444,12 +519,14 @@ def ai_copilot_chat(
     body: ChatRequest,
     db: Session = Depends(get_db),
     user: UserContext = Depends(get_current_user),
+    accept: Annotated[str, Header()] = "",
 ):
     return run_ai_scenario(
         "global_copilot",
         ScenarioRunRequest(**body.model_dump(exclude_none=True)),
         db=db,
         user=user,
+        accept=accept,
     )
 
 

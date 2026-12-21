@@ -1,3 +1,5 @@
+import { useAgentStream } from "@/components/ai/AgentStream";
+import {ProductThumb} from '@/modules/catalog/ProductThumb';
 import { ReturnInspection } from "./ReturnInspection";
 import { TransferActions } from "./TransferActions";
 import { transferRoutes, validPlanQuantity } from "./transferRoutes";
@@ -16,7 +18,6 @@ import {
 } from "lucide-react";
 import {
   apiFetch,
-  runAIScenario,
   type AIScenarioResponse,
   type DeepLinkTarget,
   type UserProfile,
@@ -35,7 +36,10 @@ import {
   erpSelectClass,
 } from "@/components/ui/primitives";
 import { AIPanel } from "@/components/ai/AIPanel";
+import { AgentDialog, DiagnosisStart } from "@/components/ai/AgentDialog";
 import { StockHealth, type StockResult } from './StockHealth';
+
+import { useLinkedRecord } from "@/lib/useLinkedRecord";
 
 type InvTab = "balances" | "age" | "qc" | "transfers" | "stocktakes" | "txns" | "warehouses";
 
@@ -72,7 +76,9 @@ export function InventoryWorkspace({
   const [windowDays, setWindowDays] = useState(7);
   const generation = useRef(0);
   const [follow, setFollow] = useState<{sku_id: string; warehouse_id: string; sku_code: string} | null>(null);
+  const stream = useAgentStream();
   const [loadingAi, setLoadingAi] = useState(false);
+  const [healthOpen, setHealthOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [ready, setReady] = useState(false);
   const loadVersion = useRef(0);
@@ -155,9 +161,9 @@ export function InventoryWorkspace({
 
   useEffect(() => {
     if (!deepLink || deepLink.module !== "inventory") return;
-    if (deepLink.tab === "balances" && deepLink.refId) {
-      setTab("balances");
-      setFilters(["", deepLink.refId, "", ""]);
+    if (deepLink.tab === "balances" || deepLink.tab === "age" || deepLink.tab === "txns" || deepLink.tab === "stocktakes") {
+      setTab(deepLink.tab);
+      setFilters([deepLink.scope?.warehouse_code ?? "", deepLink.refId?.startsWith("SKU-") ? deepLink.refId : "", "", ""]);
     }
     if((deepLink.tab==="plan" || deepLink.tab==="plan-uk") && canPlan){
       setTab("transfers");
@@ -176,6 +182,7 @@ export function InventoryWorkspace({
 
   useEffect(() => {
     generation.current++;
+    setHealthOpen(false);
     setLoadingAi(false);
     setAiResult(null);
     setFollow(null);
@@ -190,7 +197,7 @@ export function InventoryWorkspace({
     try {
       const warehouse = warehouses.find(w => w.code === filters[0]);
       if (filters[0] && !warehouse) throw new Error('仓库已变化，请重选');
-      const response = await runAIScenario('inventory_health', {
+      const response = await stream.run('inventory_health', {
         warehouse_id: warehouse?.id, sku_code: filters[1] || undefined, sales_window_days: windowDays,
         extra: {site: filters[2], risk: filters[3]},
       });
@@ -444,6 +451,7 @@ export function InventoryWorkspace({
     }
   }, [deepLink, ready, filters[1]]);
 
+  useLinkedRecord(deepLink, ready && !loading);
   if (!ready) return <DataState title="库存仓储" loading={loading} error={err} retry={loadAll}/>;
 
   const warehouseName = (w: any) => (w.code === "SZ-CN" ? "深圳仓" : w.name.replace("（演示）", "")) + " · " + w.code;
@@ -505,24 +513,32 @@ export function InventoryWorkspace({
         <select aria-label="动销窗口" value={windowDays} onChange={e=>setWindowDays(Number(e.target.value))}>
           {[7,14,30].map(n=><option key={n} value={n}>{n} 天动销</option>)}
         </select>
-        <button className="bi-ai" onClick={()=>void runInvAgent()} disabled={loadingAi}>✦ 库存健康</button>
+        <button className="bi-ai" onClick={()=>{ setFollow(null); setHealthOpen(true); }} disabled={loadingAi}>✦ 库存健康</button>
         {canStock&&<button onClick={openStocktake}>新建盘点</button>}
         {canPlan&&<button className="bi-primary" onClick={()=>setNewPlanOpen(true)}>新建调拨计划</button>}
       </Head>
-      {aiResult?.stock_health && !follow && <StockHealth result={aiResult}
+      {healthOpen && !follow && <AgentDialog title="Agent 06 · 库存健康诊断" scenario="inventory_health" busy={loadingAi}
+        onClose={()=>{ generation.current++; setHealthOpen(false); setLoadingAi(false); setAiResult(null); }}>
+      <div className="v214 inventory">
+      {!aiResult && !loadingAi && <DiagnosisStart goal="核查各仓库存、断货风险与滞销商品"
+        scope={[filters[0] || "全部授权仓库", filters[1] || "全部商品", ...filters.slice(2), `近 ${windowDays} 天动销`].filter(Boolean).join(" · ")}
+        onStart={()=>void runInvAgent()}/>}
+      {err && <p role="alert">{err}</p>}
+      {aiResult?.stock_health && <StockHealth result={aiResult}
         profile={profile} windowDays={windowDays}
         qc={canStock ? row=>{setFollow(row);setTab('qc')} : undefined}
         plan={canPlan ? (row,m)=>{
           const path = routes.find(t=>t.from_warehouse_id===m.source && t.to_warehouse_id===row.warehouse_id);
           if (!path) return;
           setPlanForm(f=>({...f,...path,sku_id:row.sku_id,planned_qty:String(m.qty)}));
-          setTab('transfers'); setNewPlanOpen(true);
+          setHealthOpen(false); setAiResult(null); setTab('transfers'); setNewPlanOpen(true);
         } : undefined} />}
-      {follow && <p>{follow.sku_code} · {follow.warehouse_id} <button onClick={()=>setFollow(null)}>返回风险排行</button></p>}
-      {loadingAi && <p role="status">核查分仓库存与供给凭证…</p>}
-      {aiResult && !follow && <details><summary>取证步骤与审计 · {aiResult.trace_id}</summary>
+      {loadingAi && (stream.preview ?? <p role="status">核查分仓库存与供给凭证…</p>)}
+      {aiResult && !aiResult.stock_health && <details open><summary>取证步骤与审计</summary>
         <AIPanel title="Agent 06 · 库存断货与滞销双向健康扫描" result={aiResult} loading={false} error={null} />
       </details>}
+      </div></AgentDialog>}
+      {follow && <p>{follow.sku_code} · {follow.warehouse_id} <button onClick={()=>setFollow(null)}>返回风险排行</button></p>}
 
       {tab!=="balances"&&<div className="d-grid inv-metrics">
         <button onClick={()=>setTab("warehouses")}>授权仓库<strong>{warehouses.length}</strong><small>仓库主档</small></button>
@@ -533,7 +549,11 @@ export function InventoryWorkspace({
       </div>}
       <SubTabs
         active={tab}
-        onChange={setTab}
+        onChange={(next) => {
+          setAiResult(null);
+          setFollow(null);
+          setTab(next);
+        }}
         ariaLabel="库存仓储 7 页签"
         tabs={[
           { key: "balances", label: "分仓库存余额", badge: balances.length },
@@ -652,6 +672,7 @@ export function InventoryWorkspace({
                   <tr key={b.id} ref={index === 0 ? targetRow : undefined}
                     className={filters[1] === b.sku_code ? "bg-indigo-50" : "hover:bg-slate-50/70"}>
                     <td className="px-4 py-3">
+                      <ProductThumb code={b.sku_code}/>
                       <CopyCode text={b.sku_code} />
                       <div className="mt-0.5 text-[11px] text-[#64748B]">{b.sku_title}</div>
                     </td>
@@ -683,7 +704,7 @@ export function InventoryWorkspace({
       {tab === "age" && (
         <Card>
           <div className="d-head"><div><h3>批次与库龄</h3><p>按仓库与 SKU 展示账本平均库龄。缺少原始日期的批次不推算库龄。</p></div>
-            <Button variant="outline" onClick={()=>void runInvAgent()} disabled={loadingAi}>✦ 运行 06</Button></div>
+            <Button variant="outline" onClick={()=>{ setFollow(null); setHealthOpen(true); }} disabled={loadingAi}>✦ 运行 06</Button></div>
           {stockFilters}
           <div className="d-note mb-4">✦ Agent 06 · 库龄预警　{ageRows.filter(r=>matchesBalance(r)&&r.age_risk==="high_90d").length} 个库存项达到 90 天预警线。</div>
           <div className="overflow-auto"><ResponsiveTable><thead><tr><th>仓库</th><th>SKU</th><th>现存</th><th>加权库龄</th><th>库龄段</th><th>风险</th><th>追溯</th></tr></thead>
@@ -854,7 +875,7 @@ export function InventoryWorkspace({
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {plans.map((p) => (
-                  <tr key={p.id} className="hover:bg-slate-50/70">
+                  <tr key={p.id} data-erp-ref={p.plan_no} className="hover:bg-slate-50/70">
                     <td className="px-4 py-3">
                       <CopyCode text={p.plan_no} />
                       {p.shipment_no && <div className="mt-0.5 font-mono text-[11px] text-[#64748B]">{p.shipment_no}</div>}
@@ -928,7 +949,7 @@ export function InventoryWorkspace({
               <div className="py-8 text-center text-[#64748B]">暂无盘点快照，点击右上角「新建盘点快照」开始盲盘</div>
             ) : (
               stocktakes.map((s) => (
-                <div key={s.id} className="rounded-xl border border-slate-200 p-4">
+                <div key={s.id} data-erp-ref={s.stocktake_no} className="rounded-xl border border-slate-200 p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <CopyCode text={s.stocktake_no} />
@@ -1007,7 +1028,7 @@ export function InventoryWorkspace({
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {txns.filter(t=>(!filters[0]||filters[0]===t.warehouse_code)&&(!filters[1]||filters[1]===t.sku_code)).map((t) => (
-                  <tr key={t.id} className="hover:bg-slate-50/70">
+                  <tr key={t.id} data-erp-ref={t.txn_no} className="hover:bg-slate-50/70">
                     <td className="px-4 py-2.5">
                       <CopyCode text={t.txn_no} />
                     </td>

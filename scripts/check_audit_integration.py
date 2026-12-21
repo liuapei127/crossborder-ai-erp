@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
+from agent_response import agent_result
 
 
 def verify(browser, url, out, width):
@@ -18,7 +19,7 @@ def verify(browser, url, out, width):
     p.set_viewport_size({"width":width, "height":940})
     with p.expect_response("**/scenarios/morning_brief", timeout=60000) as response:
         p.locator("#scenario-morning_brief button[aria-label^=运行]").click()
-    result = response.value.json()
+    result = agent_result(response.value)
     assert response.value.ok and result["model_audit"]["calls"] == 0 and not result["draft_ref"]
     with p.expect_response("**/api/ai/usage*") as report:
         p.get_by_role("button", name="模型用量与参考费用 ↓").click()

@@ -32,6 +32,13 @@ DomainKind = Literal[
     "logistics", "returns", "todos", "policy", "brief",
 ]
 
+SqlMetricKind = Literal[
+    "quantity", "revenue", "shipped",
+    "spend", "attributed_sales", "clicks", "orders",
+    "available", "on_hand", "inbound", "reserved", "damaged", "inspection_hold",
+    "profit", "cogs", "platform_fee", "refund", "ad_spend",
+]
+
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```$", re.S | re.I)
 _SHORT_SKU_RE = re.compile(r"^A\d{3}$", re.I)
 _FULL_SKU_RE = re.compile(r"^SKU-[A-Z0-9]+(?:-[A-Z0-9]+)*$", re.I)
@@ -54,7 +61,12 @@ def _dedupe_strs(values: Sequence[str]) -> list[str]:
 
 class FilterSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    field: Literal["available", "inbound", "reserved", "damaged", "inspection_hold", "cover_days", "risk_tag"]
+    field: Literal[
+        "available", "inbound", "reserved", "damaged", "inspection_hold", "cover_days", "risk_tag",
+        "on_hand", "quantity", "revenue", "shipped",
+        "spend", "attributed_sales", "clicks", "orders",
+        "profit", "cogs", "platform_fee", "refund", "ad_spend",
+    ]
     op: Literal["<", "<=", ">", ">=", "=", "!="]
     value: float | str
     unit: str | None = None
@@ -80,6 +92,8 @@ class IntentIR(BaseModel):
     group_by: list[Literal["sku", "store", "site", "warehouse", "day", "currency", "channel"]] = Field(
         default_factory=list
     )
+    sql_metrics: list[SqlMetricKind] = Field(default_factory=list, max_length=6)
+    singular_extreme: bool = False
     filters: list[FilterSpec] = Field(default_factory=list, max_length=8)
     filter_logic: Literal["and", "or"] | None = None
     # Condition / multi-goal / assumption flags.
@@ -108,7 +122,7 @@ class IntentIR(BaseModel):
                 normalized.append(item)
         return normalized
 
-    @field_validator("domains", "sites", "group_by")
+    @field_validator("domains", "sites", "group_by", "sql_metrics")
     @classmethod
     def _dedupe_literals(cls, values: list[Any]) -> list[Any]:
         return list(dict.fromkeys(values))
@@ -139,9 +153,11 @@ SYSTEM_PROMPT = """你是跨境电商 ERP 的结构化意图解析器。输入�
   * target_cover_days: 补货目标覆盖周期（如“覆盖到14天”“补到够撑三周”“补到够卖30天”“目标30天”填 14/21/30）
   * condition_threshold_days: 条件判断阈值（如“如果覆盖不足7天”填 7）
 - stock_metric: "available"|"coverage_days"|"inbound"|"average_age"|null（补货测算填 null；问“还能卖几天/覆盖几天”填 "coverage_days"）
+- sql_metrics: 仅在统计/汇总/排名/阈值筛选时映射到英文指标名（销量->quantity、销售额->revenue、已发货->shipped、广告花费->spend、归因销售->attributed_sales、点击->clicks、广告订单->orders、可用库存->available、在库->on_hand、在途->inbound、预留->reserved、次品->damaged、待检->inspection_hold、贡献利润->profit、成本->cogs、平台费->platform_fee、退款->refund、广告费->ad_spend）；单品库存覆盖或补货测算留 []
 - top_n: 1-50 的整数或 null；sort_dir: "asc"|"desc"|null；agg: "sum"|"avg"|"min"|"max"|null
-- group_by: ["sku"|"store"|"site"|"warehouse"|"day"|"currency"|"channel"]（仅在明确要求按维度汇总/分组/排名时填写；单品查询必须为 []）
-- filters: [{"field":"available|inbound|reserved|damaged|inspection_hold|cover_days|risk_tag","op":"<|<=|>|>=|=|!=","value":数字或字符串,"unit":字符串或null}]
+- singular_extreme: 仅单数极值问法（如“哪个店铺贡献利润最高 / 哪款商品卖得最好 / 可用库存最低的仓库”）填 top_n=null, sort_dir="desc"|"asc", singular_extreme=true；“销量最高的3个SKU / 前5名”或全量汇总必须为 singular_extreme=false
+- group_by: ["sku"|"store"|"site"|"warehouse"|"day"|"currency"|"channel"]（仅分组/统计/排名/“哪些SKU/哪个店铺/各仓库”时填写；单品库存/补货测算必须为 []；“美国站最近7天销量前三名”即使未写“SKU”，按产品排名默认 group_by=["sku"]）
+- filters: 用于“可用库存低于20件 / 花费超过100”等数值筛选，格式 [{"field":"上述指标或cover_days|risk_tag","op":"<|<=|>|>=|=|!=","value":数字或字符串,"unit":字符串或null}]
 - filter_logic: "and"|"or"|null
 - has_condition: 是否含“如果/若/不足则”条件；is_write_request: 是否要求创建/新建草稿/修改/删除/审批/下单/提交等写操作
 - assumptions: 仅当用户显式提出假设前提时填写，常规查询/补货测算必须为 []

@@ -123,3 +123,37 @@ ir, model_used, error_code = parse_intent_ir(
 - 明确未运行 pytest、构建、接口、数据库、服务或真实模型调用，未执行任何 Git 写操作。
 
 A_V4_SLICE1_READY
+
+---
+
+## 5. 切片 2 增量交付（IntentIR 驱动 SQL 语义校验与报错去内部名）
+
+2026-12-22 · 基线 `work/liupeiyang` / `3cb2ba6` · 仅编辑允许的 5 个文件，零重叠窗口 B 文件。
+
+### 5.1 改动文件与精确行号
+
+| 文件 | 精确行号 | 改动摘要 |
+| --- | --- | --- |
+| [backend/app/ai/registry.py](../backend/app/ai/registry.py) | L77-L82, L155 | 新增 `_TOOL_DISPLAY_NAMES`（库存查询/补货测算/销量查询/广告查询），`validate_parameters(...)` 面向用户的 `ValueError` 文案改为中文业务名称（不再暴露 `get_sku_inventory` 等内部工具名），修复 `S1-S02`；`get_replenishment_calculation` 既有报错关键词（`"冲突"`、`"目标覆盖天数"`、`"仅支持目标覆盖 30 天"`、`"7 天销量"`）100% 保留。 |
+| [backend/app/ai/copilot/intent_ir.py](../backend/app/ai/copilot/intent_ir.py) | L35-L40, L62-L72, L95-L96, L127, L156-L160 | 新增 `SqlMetricKind`（18 个指标）；扩展 `FilterSpec.field` 至 20 项；`IntentIR` 新增带默认值的 `sql_metrics`（保序去重）与 `singular_extreme: bool = False`（保持 `extra="forbid"` 与切片 1 向后兼容）；校准 `SYSTEM_PROMPT` 补充 `sql_metrics`、`group_by`、`singular_extreme` vs `top_n` 及 `filters` 引导（保持单行紧凑 JSON）。 |
+| [backend/app/ai/runtime/goals.py](../backend/app/ai/runtime/goals.py) | L735-L798, L804-L855 | 新增 `_SQL_DOMAIN_TO_VIEW`、`_SQL_VIEW_MEASURES`（直接复用 `SALES/INVENTORY/ADS/FINANCE` 视图单一事实源）与纯函数 `sql_spec_from_ir(ir, *, view_override=None)`（零文本正则、鸭子类型零循环导入）；扩展 `validate_sql_against_goal(..., ir=None)`：当 `goal is None and ir is not None` 时直接消费 `sql_spec_from_ir`（含 `allow_limit_one`），不跑 `_is_singular_extreme_query` 正则；`ir is None` 时 100% 保持 V3 原行为。 |
+| [backend/tests/test_agent10_v4_ir.py](../backend/tests/test_agent10_v4_ir.py) | L230, L266, L296, L339, L385 | 新增 5 组纯确定性无 Mock 测试：`test_v4_s2_registry_errors_use_display_names_without_internal_tool_ids`、`test_v4_s2_intent_ir_sql_metrics_singular_extreme_and_extended_filters`、`test_v4_s2_sql_spec_from_ir_and_validate_top_n_matrix`、`test_v4_s2_ir_inventory_agg_and_having_validation`、`test_v4_s2_ir_singular_extreme_vs_full_summary_a05`。 |
+
+### 5.2 供窗口 B 消费的切片 2 接口契约
+
+```python
+from app.ai.copilot.intent_ir import IntentIR, SqlMetricKind, FilterSpec
+from app.ai.runtime.goals import sql_spec_from_ir, validate_sql_against_goal
+
+spec = sql_spec_from_ir(ir, view_override=view_name)
+# keys: view, metrics, metric_aggs, dimensions, sort, limit, order_expr, having, allow_limit_one
+
+ok, reasons = validate_sql_against_goal(question, canonical_sql, view_name=view_name, ir=ir)
+```
+
+### 5.3 静态检查与未实测声明
+
+- `python ast.parse`：全部 4 个修改的 `.py` 文件通过（`AST_OK: 4`）；无循环导入（`goals.py` 仅使用鸭子类型读取 `ir`，未导入 `intent_ir.py`）。
+- 明确**未运行 pytest、构建、接口、数据库、服务或真实模型调用**，未执行任何 Git 写操作；待窗口 B 切片 2 完成后由协调者统一挂载与实测。
+
+A_V4_SLICE2_READY

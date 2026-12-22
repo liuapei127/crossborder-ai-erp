@@ -732,6 +732,70 @@ def extract_compiled_sql_spec(sql: str) -> dict[str, Any]:
     }
 
 
+_SQL_DOMAIN_TO_VIEW: dict[str, str] = {
+    "sales": "sales",
+    "ads": "ads",
+    "profit": "finance",
+    "stock": "inventory",
+}
+_SQL_VIEW_MEASURES: dict[str, frozenset[str]] = {
+    view.name: frozenset(view.measures) for view in (SALES, INVENTORY, ADS, FINANCE)
+}
+
+
+def sql_spec_from_ir(ir: Any, *, view_override: str | None = None) -> dict[str, Any]:
+    """Build a structured SQL validation spec directly from an IntentIR object (no regex parsing)."""
+    from decimal import Decimal
+
+    view: str | None = view_override
+    if view is None:
+        domains = getattr(ir, "domains", None) or ()
+        if domains:
+            view = _SQL_DOMAIN_TO_VIEW.get(domains[0])
+    if view == "inventory":
+        raw_agg = str(getattr(ir, "agg", None) or "sum").lower()
+        expected_agg = raw_agg if raw_agg in _SQL_AGG_NAMES else "sum"
+    else:
+        expected_agg = "sum"
+
+    raw_metrics = [str(m).strip().lower() for m in (getattr(ir, "sql_metrics", None) or ()) if m]
+    metrics = frozenset(raw_metrics)
+    metric_aggs = frozenset((expected_agg, m) for m in metrics)
+    dimensions = frozenset(str(d).strip().lower() for d in (getattr(ir, "group_by", None) or ()) if d)
+    limit = getattr(ir, "top_n", None)
+    sort = getattr(ir, "sort_dir", None)
+    if limit is not None and sort is None:
+        sort = "desc"
+    order_expr: str | None = None
+    if (sort is not None or limit is not None) and raw_metrics:
+        order_expr = f"{expected_agg}_{raw_metrics[0]}"
+
+    allowed_measures = _SQL_VIEW_MEASURES.get(view or "", frozenset())
+    having_items: set[tuple[str, str, str]] = set()
+    for flt in (getattr(ir, "filters", None) or ()):
+        field = str(getattr(flt, "field", "") or "").strip().lower()
+        op = str(getattr(flt, "op", "") or "").strip()
+        value = getattr(flt, "value", None)
+        if not field or field not in allowed_measures or op not in {"<", "<=", ">", ">=", "=", "!="}:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+            continue
+        having_items.add((f"{expected_agg}_{field}", op, _norm_decimal_str(str(value))))
+
+    allow_limit_one = bool(getattr(ir, "singular_extreme", False) and limit is None)
+    return {
+        "view": view,
+        "metrics": metrics,
+        "metric_aggs": metric_aggs,
+        "dimensions": dimensions,
+        "sort": sort,
+        "limit": limit,
+        "order_expr": order_expr,
+        "having": frozenset(having_items),
+        "allow_limit_one": allow_limit_one,
+    }
+
+
 def _is_singular_extreme_query(text: str) -> bool:
     """Return True for singular extreme questions (e.g. '哪个店铺贡献利润最高？', '可用库存最低的仓库')."""
     return bool(text and _SQL_SINGULAR_EXTREME_RE.search(text))
@@ -743,9 +807,12 @@ def validate_sql_against_goal(
     *,
     view_name: str | None = None,
     goal: BusinessGoal | None = None,
+    ir: Any | None = None,
 ) -> tuple[bool, list[str]]:
     """Strictly verify compiled SQL against structured user intent.
 
+    When ``ir`` is provided (and ``goal`` is None), validates directly against
+    ``sql_spec_from_ir(ir, view_override=view_name)`` without regex re-parsing.
     Rejects both missing required clauses and unauthorized model-added constraints
     (extra unrequested grouping dimensions other than server-enforced view partitions,
     extra unrequested LIMIT truncation except LIMIT 1 on singular extreme questions,
@@ -761,7 +828,18 @@ def validate_sql_against_goal(
         req_limit = goal.sql_limit
         req_order_expr = goal.sql_order_expr
         req_having = goal.sql_having
-        source_text = goal.source_clause or question
+        allow_limit_one = _is_singular_extreme_query(goal.source_clause or question)
+    elif ir is not None:
+        spec = sql_spec_from_ir(ir, view_override=view_name)
+        req_view = spec["view"]
+        req_metrics = spec["metrics"]
+        req_metric_aggs = spec["metric_aggs"]
+        req_dims = spec["dimensions"]
+        req_sort = spec["sort"]
+        req_limit = spec["limit"]
+        req_order_expr = spec["order_expr"]
+        req_having = spec["having"]
+        allow_limit_one = bool(spec["allow_limit_one"])
     else:
         spec = extract_sql_spec(question, view_override=view_name)
         req_view = spec["view"]
@@ -772,7 +850,7 @@ def validate_sql_against_goal(
         req_limit = spec["limit"]
         req_order_expr = spec["order_expr"]
         req_having = spec["having"]
-        source_text = question
+        allow_limit_one = _is_singular_extreme_query(question)
 
     compiled = extract_compiled_sql_spec(canonical_sql)
     reasons: list[str] = []
@@ -805,7 +883,6 @@ def validate_sql_against_goal(
                 )
             if req_order_expr is not None and actual_expr != req_order_expr:
                 reasons.append(f"排序依据应为 {req_order_expr}，实际为 {actual_expr}")
-    allow_limit_one = _is_singular_extreme_query(source_text)
     if req_limit is not None:
         if compiled["limit"] != req_limit:
             reasons.append(

@@ -263,7 +263,7 @@ def _budget_stopped_response(view, period: str, code: str, reason: str) -> AISce
     )
 
 
-def answer(db, user, params, question, *, logical=None):
+def answer(db, user, params, question, *, logical=None, ir=None):
     question = normalize_question(question)
     view = domain(question, user)
     active_budget = get_active_budget()
@@ -324,7 +324,7 @@ def answer(db, user, params, question, *, logical=None):
                 continue
             from app.ai.runtime.goals import validate_sql_against_goal
 
-            ok_goal, semantic_mismatch = validate_sql_against_goal(question, canonical, view_name=view.name)
+            ok_goal, semantic_mismatch = validate_sql_against_goal(question, canonical, view_name=view.name, ir=ir)
             if not ok_goal:
                 if logical is None and not attempt and model.startswith(("mock:", "qwen:")):
                     active_budget = get_active_budget()
@@ -337,6 +337,9 @@ def answer(db, user, params, question, *, logical=None):
                         )
                         continue
             break
+        query_summary = f"{model} 生成查询"
+        if logical is not None:
+            query_summary = "按结构化意图 IR 编译只读统计查询" if ir is not None else "重新编译已校验的统计结构"
         if view == INVENTORY and (threshold := _STOCK_THRESHOLD.fullmatch(question)):
             expected = f"SELECT sku, SUM(available) FROM inventory GROUP BY sku HAVING SUM(available) < {threshold[1]}"
             if ''.join(canonical.split()).lower() != ''.join(expected.split()).lower():
@@ -368,7 +371,7 @@ def answer(db, user, params, question, *, logical=None):
                     limitations=[f"语义校验未通过：{detail}。", view.note],
                     graph_trace=[
                         dict(node="authorize_view", summary=f"按当前岗位与授权范围限定{view.title}"),
-                        dict(node="nl2sql", summary="重新编译已校验的统计结构" if logical is not None else f"{model} 生成查询"),
+                        dict(node="nl2sql", summary=query_summary),
                         dict(node="validate_sql", status="fallback", summary=f"SQL 与业务目标不一致：{detail}"),
                     ],
                 )
@@ -405,7 +408,7 @@ def answer(db, user, params, question, *, logical=None):
         notes.append("已达到本轮时间预算，跳过来源明细查询，仅保留已完成汇总结果。")
     trace_steps = [
         dict(node="authorize_view", summary=f"按当前岗位与授权范围限定{view.title}"),
-        dict(node="nl2sql", summary="重新编译已校验的统计结构" if logical is not None else f"{model} 生成查询"),
+        dict(node="nl2sql", summary=query_summary),
         dict(node="validate_sql", summary="已校验单条只读聚合 SQL、字段和分组"),
         dict(node="query", summary=summary),
     ]

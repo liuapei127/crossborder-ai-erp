@@ -74,6 +74,13 @@ BUILTIN_TOOL_CAPABILITIES: dict[str, ToolCapability] = {
     ),
 }
 
+_TOOL_DISPLAY_NAMES: dict[str, str] = {
+    "get_sku_inventory": "库存查询",
+    "get_replenishment_calculation": "补货测算",
+    "get_sku_sales_metrics": "销量查询",
+    "get_ad_metrics": "广告查询",
+}
+
 
 @dataclass
 class RegisteredTool:
@@ -145,6 +152,7 @@ class ToolRegistry:
         unparseable_target: bool = False,
     ) -> int | None:
         cap = self.get_capability(name)
+        label = _TOOL_DISPLAY_NAMES.get(name, "当前查询")
 
         targets = list(
             dict.fromkeys(t for t in (target_cover_days, *extra_targets) if t is not None)
@@ -152,11 +160,11 @@ class ToolRegistry:
         if len(targets) > 1:
             if name == "get_replenishment_calculation":
                 raise ValueError("补货测算包含多个冲突的目标覆盖天数，当前仅支持目标覆盖 30 天。")
-            raise ValueError(f"工具 {name} 包含多个冲突的目标覆盖天数，请确认目标天数。")
+            raise ValueError(f"{label}包含多个冲突的目标覆盖天数，请确认目标天数。")
         if not targets and unparseable_target:
             if name == "get_replenishment_calculation":
                 raise ValueError("请明确补货测算的目标覆盖天数，当前仅支持目标覆盖 30 天。")
-            raise ValueError(f"请明确工具 {name} 的目标覆盖天数。")
+            raise ValueError(f"请明确{label}的目标覆盖天数。")
         target_days = targets[0] if targets else None
         if target_days is not None:
             if isinstance(target_days, bool) or not isinstance(target_days, int):
@@ -165,7 +173,7 @@ class ToolRegistry:
                 if cap.unsupported_target_hint:
                     raise ValueError(cap.unsupported_target_hint.format(target=target_days))
                 allowed = "、".join(str(d) for d in sorted(cap.supported_target_days))
-                raise ValueError(f"工具 {name} 仅支持目标覆盖 {allowed} 天，暂不支持 {target_days} 天。")
+                raise ValueError(f"{label}仅支持目标覆盖 {allowed} 天，暂不支持 {target_days} 天。")
 
         windows = list(
             dict.fromkeys(w for w in (sales_window_days, *extra_windows) if w is not None)
@@ -173,7 +181,7 @@ class ToolRegistry:
         if len(windows) > 1:
             if name == "get_replenishment_calculation":
                 raise ValueError("补货测算包含多个冲突的销量窗口，当前补货测算固定按近 7 天销量计算，请确认后再测算。")
-            raise ValueError(f"工具 {name} 包含多个冲突的销量窗口，请确认后再查询。")
+            raise ValueError(f"{label}包含多个冲突的销量窗口，请确认后再查询。")
         window_days = windows[0] if windows else None
         if window_days is not None:
             if isinstance(window_days, bool) or not isinstance(window_days, int):
@@ -182,23 +190,23 @@ class ToolRegistry:
                 if cap.unsupported_window_hint:
                     raise ValueError(cap.unsupported_window_hint.format(window=window_days))
                 allowed = "、".join(str(d) for d in sorted(cap.supported_sales_windows))
-                raise ValueError(f"工具 {name} 的销量窗口仅支持 {allowed} 天，暂不支持 {window_days} 天。")
+                raise ValueError(f"{label}的销量窗口仅支持 {allowed} 天，暂不支持 {window_days} 天。")
             if cap is not None and cap.sales_window_range is not None:
                 low, high = cap.sales_window_range
                 if not (low <= window_days <= high):
                     if cap.unsupported_window_hint:
                         raise ValueError(cap.unsupported_window_hint.format(window=window_days))
-                    raise ValueError(f"工具 {name} 的销量窗口仅支持 {low} 至 {high} 天，暂不支持 {window_days} 天。")
+                    raise ValueError(f"{label}的销量窗口仅支持 {low} 至 {high} 天，暂不支持 {window_days} 天。")
 
         if metric is not None and cap is not None and cap.supported_metrics:
             if metric not in cap.supported_metrics:
                 allowed = "、".join(sorted(cap.supported_metrics))
-                raise ValueError(f"工具 {name} 不支持指标 {metric}，仅支持：{allowed}。")
+                raise ValueError(f"{label}不支持指标 {metric}，仅支持：{allowed}。")
         if agg is not None and cap is not None and cap.supported_aggs:
             agg_norm = str(agg).lower()
             if agg_norm not in cap.supported_aggs:
                 allowed = "、".join(sorted(cap.supported_aggs))
-                raise ValueError(f"工具 {name} 不支持聚合方式 {agg}，仅支持：{allowed}。")
+                raise ValueError(f"{label}不支持聚合方式 {agg}，仅支持：{allowed}。")
 
         return target_days
 

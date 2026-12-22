@@ -37,6 +37,7 @@ from .conditions import parse_rule
 from .context_builder import build_planner_payload, resolve_stock_request
 from .intent_ir import IntentIR, parse_intent_ir
 from .ir_binder import bind_stock_or_restock_ir
+from .ir_sql_binder import bind_sql_ir
 from .metrics import requested_stores
 from .observations import project_observations
 from .offers import Kind as OfferKind
@@ -942,6 +943,94 @@ def _v4_restock_question(
     return " ".join(parts)
 
 
+def _apply_v4_sql_ir(
+    db: Session,
+    user,
+    params: dict,
+    q: str,
+    ir: IntentIR,
+    *,
+    budget: ExecutionBudget,
+    ir_model: str | None = None,
+    sql_runner=None,
+) -> AIScenarioResponse | None:
+    """Bind and execute a single-view SQL aggregate/ranking IntentIR without a second LLM call."""
+    try:
+        bound = bind_sql_ir(db, user, ir, question=q, params=params)
+    except PermissionError as exc:
+        return intent.local(str(exc), denied=True)
+
+    if bound.status == "fallback":
+        return None
+
+    if bound.status == "clarify":
+        reply = intent.local(bound.clarify_message, refused=bool(ir.is_write_request))
+        if ir_model:
+            reply.model_used = ir_model
+        reply.graph_trace.insert(
+            0,
+            GraphStepTrace(
+                node="v4_intent_ir",
+                status="refused" if ir.is_write_request else "clarify",
+                summary=f"V4 IntentIR(sql/{','.join(ir.domains) or 'none'}) -> {bound.clarify_message}",
+            ),
+        )
+        return reply
+
+    if budget.time_exhausted():
+        return _budget_exhausted_reply(budget, "time_budget", "已达到本轮时间预算，未启动新的查询，请稍后重试。")
+    if budget.reads_exhausted():
+        return _budget_exhausted_reply(
+            budget, "read_budget", f"已达到本轮最多 {budget.max_reads} 项只读查询上限，未启动新的查询。"
+        )
+    budget.consume_read()
+
+    scoped = dict(params)
+    for key in ("store_id", "warehouse_id", "sku_code", "sales_window_days"):
+        value = getattr(bound, key)
+        if value is not None:
+            scoped[key] = value
+
+    runner = sql_runner or nl2sql.answer
+    try:
+        result = runner(db, user, scoped, bound.question, logical=bound.logical_sql, ir=ir)
+    except PermissionError as exc:
+        return intent.local(str(exc), denied=True)
+    except ValueError as exc:
+        return intent.local(str(exc))
+
+    if not result.success or result.answer_status == "denied":
+        return result
+
+    if result.sql_result:
+        filters = {
+            k: scoped[k]
+            for k in ("store_id", "sku_code", "warehouse_id", "sales_window_days")
+            if scoped.get(k)
+        }
+        template = nl2sql.normalize_question(bound.question)
+        code = next(iter(sku_codes(template)), filters.get("sku_code"))
+        intent.remember(
+            user,
+            scoped,
+            bound.question,
+            dict(filters, sku_code=code),
+            dict(domain="sql", template=template, filters=filters, logical=result.sql_result.sql),
+        )
+
+    if ir_model and result.model_used == "validated-query":
+        result.model_used = ir_model
+    detail_parts = [f"{k}={v}" for k, v in bound.sources.items()]
+    result.graph_trace.insert(
+        0,
+        GraphStepTrace(
+            node="v4_intent_ir",
+            summary=f"V4 IntentIR(sql/{bound.view_name}) 直连编译通过（{'，'.join(detail_parts) or 'default'}）",
+        ),
+    )
+    return result
+
+
 def _apply_v4_ir(
     db: Session,
     user,
@@ -953,8 +1042,9 @@ def _apply_v4_ir(
     execute,
     budget: ExecutionBudget,
     ir_model: str | None = None,
+    sql_runner=None,
 ) -> AIScenarioResponse | None:
-    """Bind and execute a single-SKU stock/restock IntentIR under the active ExecutionBudget."""
+    """Bind and execute a Slice 1 stock/restock or Slice 2 SQL IntentIR under active ExecutionBudget."""
     try:
         bound = bind_stock_or_restock_ir(
             db,
@@ -968,7 +1058,16 @@ def _apply_v4_ir(
         return intent.local(str(exc), denied=True)
 
     if bound.status == "fallback":
-        return None
+        return _apply_v4_sql_ir(
+            db,
+            user,
+            params,
+            q,
+            ir,
+            budget=budget,
+            ir_model=ir_model,
+            sql_runner=sql_runner,
+        )
 
     if bound.status == "clarify":
         reply = intent.local(bound.clarify_message, refused=bool(ir.is_write_request))

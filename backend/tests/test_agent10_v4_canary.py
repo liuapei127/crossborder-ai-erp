@@ -229,7 +229,7 @@ def test_apply_v4_ir_denies_unauthorized_role_as_403() -> None:
         db.close()
 
 
-def test_apply_v4_ir_falls_back_for_method_and_ranking() -> None:
+def test_apply_v4_ir_falls_back_for_method_and_hypothetical() -> None:
     db = _make_catalog_session()
     user = _admin()
     budget = ExecutionBudget(seconds=10.0, max_reads=4)
@@ -251,6 +251,76 @@ def test_apply_v4_ir_falls_back_for_method_and_ranking() -> None:
             )
             assert res is None
             assert budget.reads_used == 0
+    finally:
+        db.close()
+
+
+def test_apply_v4_ir_routes_slice2_sql_top_n_and_denies_rbac_403() -> None:
+    db = _make_catalog_session()
+    admin = _admin()
+    us_ops = _us_ops()
+    captured: list[tuple[dict, str, str | None, IntentIR | None]] = []
+
+    def fake_sql(_db, _user, scoped, question, *, logical=None, ir=None):
+        captured.append((dict(scoped), question, logical, ir))
+        return _dummy_response(route="nl2sql")
+
+    try:
+        budget = ExecutionBudget(seconds=10.0, max_reads=2)
+        ir_top3 = IntentIR(
+            task_kind="fact_query",
+            domains=["sales"],
+            sites=["US"],
+            sales_window_days=7,
+            group_by=["sku"],
+            sql_metrics=["quantity"],
+            top_n=3,
+            sort_dir="desc",
+        )
+        res = _apply_v4_ir(
+            db,
+            admin,
+            {"question": "美国站最近7天销量最高的三个SKU"},
+            "美国站最近7天销量最高的三个SKU",
+            ir_top3,
+            turns=[],
+            execute=lambda *a, **kw: _dummy_response(),
+            budget=budget,
+            ir_model="qwen:qwen3.8-flash",
+            sql_runner=fake_sql,
+        )
+        assert res is not None and res.success and res.route == "nl2sql"
+        assert budget.reads_used == 1
+        assert res.graph_trace[0].node == "v4_intent_ir"
+        scoped, q_out, logical_sql, passed_ir = captured[0]
+        assert scoped["store_id"] == "store-amz-us"
+        assert scoped["sales_window_days"] == 7
+        assert logical_sql == "SELECT sku, SUM(quantity) FROM sales GROUP BY sku ORDER BY SUM(quantity) DESC LIMIT 3"
+        assert passed_ir is ir_top3
+
+        # Unauthorized finance SQL raises PermissionError -> converted to denied (403) with 0 sql executions
+        ir_profit = IntentIR(
+            task_kind="fact_query",
+            domains=["profit"],
+            group_by=["store"],
+            sql_metrics=["profit"],
+            sort_dir="desc",
+            singular_extreme=True,
+        )
+        denied = _apply_v4_ir(
+            db,
+            us_ops,
+            {"question": "哪个店铺贡献利润最高？"},
+            "哪个店铺贡献利润最高？",
+            ir_profit,
+            turns=[],
+            execute=lambda *a, **kw: _dummy_response(),
+            budget=budget,
+            sql_runner=fake_sql,
+        )
+        assert denied is not None and denied.answer_status == "denied" and denied.success is False
+        assert len(captured) == 1
+        assert budget.reads_used == 1
     finally:
         db.close()
 

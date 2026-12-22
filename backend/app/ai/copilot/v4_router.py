@@ -781,6 +781,19 @@ def try_handle(
     )
     if ir is None:
         return intent.local(deferred_denial, denied=True) if deferred_denial else None
+    if getattr(settings, "copilot_local_classifier_mode", "off") != "off":
+        try:
+            from app.ai.learning.shadow_router import observe_shadow
+
+            observe_shadow(
+                question=q,
+                actual_task_kind=ir.task_kind,
+                actual_domains=list(ir.domains),
+                trace_id=str(params.get("_trace_id") or ""),
+                model_used=ir_model or "",
+            )
+        except Exception:
+            pass
     result = apply_v4_ir(
         db,
         user,

@@ -559,6 +559,51 @@ export interface CopilotRecordList {
   supplement?: boolean;
 }
 
+export type FeedbackIssueStage = "understanding" | "retrieval" | "metric" | "explanation";
+
+export interface CopilotFeedbackRequest {
+  question: string;
+  issue_stage: FeedbackIssueStage;
+  trace_id?: string | null;
+  predicted_route?: string | null;
+  comment?: string;
+}
+
+export interface CopilotFeedbackResponse {
+  feedback: Required<CopilotFeedbackRequest> & {
+    feedback_id: string;
+    status: "pending_review";
+    submitted_by_role: string;
+    created_at: string;
+    reviewed_by: null;
+    mother_topic_id: null;
+    task_kind: null;
+    domains: string[];
+  };
+  message: string;
+}
+
+export interface LearningStatusResponse {
+  feedback_counts: Record<"total" | "pending_review" | "approved" | "rejected", number>;
+  shadow: {
+    mode?: "off" | "shadow" | "canary";
+    model_loaded?: boolean;
+    model_version?: string | null;
+    encoder?: string | null;
+    gate_passed?: boolean;
+    promotion_decision?: string | null;
+    confidence_threshold?: number | null;
+    dataset_sha256?: string | null;
+    shadow_total?: number;
+    shadow_agreed?: number;
+    shadow_agreement_rate?: number | null;
+    high_conf_total?: number;
+    high_conf_agreed?: number;
+    recent_mismatches?: Record<string, unknown>[];
+  };
+  auto_training_disabled: true;
+}
+
 export interface DiagnosticViewWhatIfRow {
   label: string;
   daily: number;
@@ -758,6 +803,16 @@ async function request(path: string, options: RequestInit) {
 
 export async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
   return (await request(path, options)).json().catch(() => ({})) as Promise<T>;
+}
+
+export function submitCopilotFeedback(body: CopilotFeedbackRequest, signal?: AbortSignal): Promise<CopilotFeedbackResponse> {
+  return apiFetch<CopilotFeedbackResponse>("/api/ai/learning/feedback", {
+    method: "POST", body: JSON.stringify(body), signal,
+  });
+}
+
+export function fetchLearningStatus(signal?: AbortSignal): Promise<LearningStatusResponse> {
+  return apiFetch<LearningStatusResponse>("/api/ai/learning/status", { method: "GET", signal });
 }
 
 export function verifyCopilotHandoff(body: HandoffVerifyRequest, signal?: AbortSignal): Promise<HandoffVerifyResponse> {

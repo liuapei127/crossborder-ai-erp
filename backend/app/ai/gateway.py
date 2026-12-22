@@ -40,6 +40,7 @@ from app.ai.agents import register_all_agents_and_tools
 from app.ai.graphs import register_all_graphs
 from app.ai.graphs.copilot_graph import sku_in_scope
 from app.ai.graphs.replenishment_graph import resume_replenishment_graph
+from app.ai.learning import feedback_store
 from app.ai.memory import check_rate_limit, clear_session_history, save_offer
 from app.ai.rag.deadline import reads
 from app.ai.rag.hybrid_rag import hybrid_rag
@@ -49,7 +50,7 @@ from app.ai.runtime.observability import emit_trace
 from app.ai.schemas import AIScenarioResponse
 from app.core.audit import write_audit_log
 from app.ai import meter, streaming
-from app.core.config import settings
+from app.core.config import BASE_DIR, settings
 from app.core.database import get_db
 from app.core.security import UserContext, get_current_user
 from app.domains.procurement.service import (
@@ -125,6 +126,28 @@ class CopilotHandoffVerifyRequest(BaseModel):
     sales_window_days: int = 7
     target_cover_days: int = Field(default=30, ge=1, le=180)
     transit_days: int = Field(default=15, ge=0, le=90)
+
+
+class CopilotFeedbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(min_length=1, max_length=500)
+    issue_stage: Literal["understanding", "retrieval", "metric", "explanation"]
+    trace_id: str | None = Field(default=None, max_length=64)
+    predicted_route: str | None = Field(default=None, max_length=64)
+    comment: str = Field(default="", max_length=400)
+
+
+class CopilotFeedbackReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["approved", "rejected"]
+    mother_topic_id: str | None = Field(default=None, max_length=48)
+    task_kind: Literal[
+        "fact_query", "method_policy", "hypothetical_calc", "diagnostic", "followup", "chat"
+    ] | None = None
+    domains: list[str] = Field(default_factory=list, max_length=5)
+    note: str = Field(default="", max_length=400)
 
 
 class DraftDecisionRequest(BaseModel):
@@ -579,6 +602,75 @@ def copilot_effect_reviews(sku_code: str | None = None, store_id: str | None = N
         raise HTTPException(403, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+def _learning_dir():
+    return getattr(settings, "copilot_learning_dir", BASE_DIR / "data" / "learning")
+
+
+def _learning_user(user: UserContext = Depends(get_current_user)) -> UserContext:
+    # Local demo's implicit administrator is not an authenticated reviewer or submitter.
+    if not user.explicit_identity:
+        raise HTTPException(401, "请先登录")
+    return user
+
+
+def _learning_reviewer(user: UserContext = Depends(_learning_user)) -> UserContext:
+    try:
+        user.require_roles(["admin", "approver"])
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    return user
+
+
+@router.post("/learning/feedback")
+def submit_copilot_feedback(body: CopilotFeedbackRequest, user: UserContext = Depends(_learning_user)):
+    try:
+        item = feedback_store.submit_feedback(_learning_dir(), user, **body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"feedback": item, "message": "已提交脱敏纠错线索，待人工复核后进入离线训练队列"}
+
+
+@router.get("/learning/feedback")
+def list_copilot_feedback(
+    status: str | None = None, limit: int = Query(default=50, ge=1, le=200),
+    _user: UserContext = Depends(_learning_reviewer),
+):
+    base_dir = _learning_dir()
+    try:
+        items = feedback_store.list_feedback(base_dir, status=status, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"counts": feedback_store.feedback_counts(base_dir), "items": items}
+
+
+@router.post("/learning/feedback/{feedback_id}/review")
+def review_copilot_feedback(
+    feedback_id: str, body: CopilotFeedbackReviewRequest, user: UserContext = Depends(_learning_reviewer),
+):
+    try:
+        item = feedback_store.review_feedback(_learning_dir(), user, feedback_id, **body.model_dump())
+    except KeyError as exc:
+        raise HTTPException(404, "纠错线索不存在") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"feedback": item}
+
+
+@router.get("/learning/status")
+def copilot_learning_status(_user: UserContext = Depends(_learning_reviewer)):
+    try:
+        from app.ai.learning.shadow_router import summarize_shadow_status
+
+        shadow = summarize_shadow_status() or {}
+    except Exception:
+        shadow = {}
+    return {
+        "feedback_counts": feedback_store.feedback_counts(_learning_dir()),
+        "shadow": shadow,
+        "auto_training_disabled": True,
+    }
 
 
 @router.delete("/chat/session/{session_id}")

@@ -85,6 +85,22 @@
 .dc-review > * + * { margin-top: 5px; }
 .dc-review .dc-warning { font-size: 12px; }
 .dc-review table { table-layout: fixed; }
+.dc-feedback, .dc-feedback-success {
+  flex: 1 0 100%;
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+.dc-feedback-success { background: #ebfaf5; color: #05624f; }
+.dc-feedback { background: #f5f7fc; color: #3a4c70; }
+.dc-feedback fieldset { flex-basis: 100%; min-width: 0; }
+.dc-feedback legend { font-weight: 600; margin-bottom: 4px; }
+.dc-feedback label { display: inline-flex; gap: 5px; align-items: center; min-height: 28px; cursor: pointer; }
+.dc-feedback input[type=radio] { width: 14px; height: 14px; accent-color: var(--chat-accent); }
+.dc-feedback input[type=text] { flex: 1 1 210px; min-width: 0; padding: 6px 9px; }
+.copilot-dialog .cp-tools .dc-feedback button[type=submit] { background: var(--chat-accent); color: white; }
+.dc-feedback button:disabled { opacity: .55; cursor: not-allowed; }
+.dc-feedback .dc-error { flex-basis: 100%; }
 @media (max-width: 600px) {
   .dc-section { padding: 12px; }
   .dc-verdict, .dc-editor { padding: 10px; }

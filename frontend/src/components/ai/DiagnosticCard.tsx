@@ -3,9 +3,9 @@ import { ArrowUpRight, ChevronDown, FileSearch, RefreshCw, ShieldCheck } from "l
 import { Badge, Button } from "@/components/ui/primitives";
 import { useWorkspace } from "@/components/ui/WorkspaceContext";
 import {
-  fetchCopilotEffectReviews, safeText, verifyCopilotHandoff,
+  fetchCopilotEffectReviews, safeText, submitCopilotFeedback, verifyCopilotHandoff,
   type AIScenarioResponse, type CopilotEffectReviewItem, type CopilotEffectReviewResponse,
-  type DiagnosticView, type HandoffVerifyResponse,
+  type CopilotFeedbackResponse, type DiagnosticView, type FeedbackIssueStage, type HandoffVerifyResponse,
 } from "@/lib/api";
 import { AIMarkdownReport } from "./AIMarkdownReport";
 import { AIPanel, CopySummaryButton } from "./AIPanel";
@@ -331,6 +331,53 @@ function ReviewActions({ view, records }: { view: DiagnosticView; records: AISce
   </section>;
 }
 
+const feedbackStages: [FeedbackIssueStage, string][] = [
+  ["understanding", "意图理解"], ["retrieval", "数据取数"], ["metric", "指标口径"], ["explanation", "结论解释"],
+];
+
+function FeedbackForm({ view, result }: { view: DiagnosticView; result: AIScenarioResponse }) {
+  const panel = useId();
+  const [open, setOpen] = useState(false);
+  const [stage, setStage] = useState<FeedbackIssueStage>();
+  const [comment, setComment] = useState("");
+  const { data, busy, error, load } = useRead<CopilotFeedbackResponse>();
+
+  if (data) return <span className="dc-feedback-success" role="status">
+    已提交脱敏线索（待人工复核，不直接改动模型或数据）
+  </span>;
+  return <>
+    <button type="button" aria-expanded={open} aria-controls={panel} onClick={() => setOpen(!open)}>
+      纠错反馈<ChevronDown size={14} />
+    </button>
+    {open && <form id={panel} className="dc-feedback dc-row" onSubmit={event => {
+      event.preventDefault();
+      if (!stage || busy) return;
+      void load(async signal => {
+        const response = await submitCopilotFeedback({
+          question: Array.from([view.subject.sku_code, view.verdict.headline].join(" ")).slice(0, 500).join(""),
+          issue_stage: stage, trace_id: result.trace_id, predicted_route: result.route, comment: comment.trim(),
+        }, signal);
+        if (!response.feedback?.feedback_id || response.feedback.status !== "pending_review") {
+          throw new Error("未收到待复核回执");
+        }
+        return response;
+      });
+    }}>
+      <fieldset className="dc-row" disabled={busy}>
+        <legend>哪个环节有误？</legend>
+        {feedbackStages.map(([value, label]) => <label key={value}>
+          <input type="radio" name={panel} value={value} required checked={stage === value}
+            onChange={() => setStage(value)} />{label}
+        </label>)}
+      </fieldset>
+      <input type="text" aria-label="纠错说明（选填）" placeholder="选填说明，请勿填写敏感信息"
+        value={comment} maxLength={400} disabled={busy} onChange={event => setComment(event.target.value)} />
+      <button type="submit" disabled={!stage || busy}>{busy ? "正在提交…" : "提交脱敏线索"}</button>
+      {error && <p className="dc-error" role="alert">提交未确认，请检查网络和登录状态后重试。</p>}
+    </form>}
+  </>;
+}
+
 export function DiagnosticCard({ result, latest, onAsk, edit, requery }: AnswerProps) {
   const [expanded, setExpanded] = useState(false);
   const panel = useId();
@@ -351,6 +398,7 @@ export function DiagnosticCard({ result, latest, onAsk, edit, requery }: AnswerP
       <CopySummaryButton text={result.summary} />
       <QueryActions edit={edit} requery={result.answer_status === "denied" ? undefined : requery} />
       {result.requires_approval && <Badge tone="amber">建议需人工复核</Badge>}
+      <FeedbackForm key={result.trace_id} view={view} result={result} />
     </div>
     {expanded && <div className="copilot-panel" id={panel}>
       <AIPanel title="本轮分析与依据" result={result} showReport={false} canApprove={false} />

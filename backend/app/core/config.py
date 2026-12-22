@@ -109,6 +109,12 @@ class Settings(BaseSettings):
     copilot_demo_router: bool = False
     copilot_v4_ir_enabled: bool = True  # set COPILOT_V4_IR_ENABLED=false to roll back to V3 router
     copilot_joint_budget_seconds: float = 5.0  # shared across ERP, retrieval and supplement
+
+    # Optional Offline Self-Training / Local Intent Shadow Router
+    copilot_local_classifier_mode: Literal["off", "shadow", "canary"] = "off"
+    copilot_local_classifier_path: str = ""
+    copilot_learning_dir: Path = BASE_DIR / "data" / "learning"
+
     milvus_uri: str = "http://127.0.0.1:19530"
     milvus_token: str = Field(default="", repr=False)
     bge_model_path: str = "BAAI/bge-large-zh-v1.5"

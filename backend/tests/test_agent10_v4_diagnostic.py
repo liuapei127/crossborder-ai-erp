@@ -1,5 +1,6 @@
-"""Stage 2. SQLite catalog, real scheduled identities and a request-local registry. No LLM."""
+"""Stages 2 and 4. SQLite catalog, real scheduled identities and a request-local registry. No LLM."""
 from dataclasses import replace
+from datetime import date
 
 import pytest
 from sqlalchemy import create_engine
@@ -13,12 +14,16 @@ from app.ai.registry import ToolRegistry
 from app.ai.runtime.audit import tool_tracker_scope
 from app.ai.runtime.budget import ExecutionBudget
 from app.core.security import scheduled_user
-from app.models.entities import Listing, Platform, Product, RolePermission, SKU, Store, User, Warehouse
+from app.models.entities import (
+    AdAutomationRule, AdCampaign, AdDailyFact, Listing, Platform, Product, RolePermission,
+    SKU, SettlementBatch, Store, User, Warehouse,
+)
 
 
 US, UK = "store-amz-us", "store-amz-uk"
 WEST, EAST = "wh-fba-us", "wh-fba-uk"
 DOMAINS = ("profit", "ads", "stock", "restock")
+RETURNS, LOGISTICS, SALES = "get_return_insights", "get_shipment_eta_risks", "get_sku_sales_metrics"
 PROFIT, ADS, STOCK, RESTOCK = (
     "get_profit_breakdown", "get_ad_metrics", "get_sku_inventory", "get_replenishment_calculation",
 )
@@ -82,6 +87,17 @@ def tools(monkeypatch):
         ]),
         RESTOCK: dict(sku_code="SKU-A100", recommended_qty=210, data_as_of="2026-12-10",
                       demand_scope={"resolved": True}, blocks=[], currency="USD", estimated_amount=1932),
+        RETURNS: dict(sample_count=3, samples=[dict(sku_code="SKU-A100", reason_category=reason)
+                                              for reason in ("quality_defect", "size_mismatch", "size_mismatch")],
+                      category_distribution={"quality_defect": 1, "size_mismatch": 2},
+                      reviews=[dict(**item, rating=2), dict(**item, rating=5)], tickets=[dict(**item)]),
+        LOGISTICS: dict(as_of="2026-12-11", items=[
+            dict(**item, warehouse_id=WEST, shipment_no="FBA-INB-17", estimated_eta="2026-12-20",
+                 is_stockout_before_eta=True, stockout_gap_days=5.6),
+        ]),
+        SALES: dict(date_range="2026-12-04 ~ 2026-12-10", items=[
+            dict(**item, recent_7d_qty=30, prev_7d_qty=50, change_pct=-40, incomplete=False),
+        ]),
     }
     registry = ToolRegistry()
     for name in data:
@@ -304,3 +320,213 @@ def test_what_if_refreshes_stock_keeps_precision_and_never_forecasts_profit(db, 
     assert _run(db, buyer, bound).answer_status == "clarify"
     data[STOCK]["items"].pop(0)
     assert _run(db, buyer, bound).answer_status == "clarify"
+
+
+@pytest.fixture
+def specialist_user(db):
+    db.get(RolePermission, "buyer").allowed_modules += ",rma,logistics,sales"
+    db.flush()
+    return scheduled_user("buyer", db)
+
+
+def _specialists(answer):
+    return {t.node: t.status for t in answer.graph_trace if t.node.startswith("specialist:")}
+
+
+@pytest.mark.parametrize("impact", ["-149.95", "-15.00"])
+def test_refund_evidence_links_agent09_reasons_even_outside_top_two(db, specialist_user, tools, impact):
+    calls, data = tools
+    data[PROFIT]["items"][0].update(contribution_profit=316.22,
+                                    effects=dict(ad_spend="-200", cogs="115", refund=impact))
+    answer = _run(db, specialist_user, _bind(db, specialist_user, domains=["profit", "restock"]))
+    assert [name for name, _ in calls] == [PROFIT, RESTOCK, RETURNS]
+    assert calls[-1][1] == dict(sku_code="SKU-A100", store_id=US)
+    assert _specialists(answer) == {"specialist:Agent 09": "ok"}
+    assert answer.answer_status == "answered" and not answer.missing_items
+    assert "历史退货样本 3 单" in answer.summary and "低分评价（1–2 星） 1 条" in answer.summary
+    assert "售后工单 1 条" in answer.summary and "尺寸不符 2 单" in answer.summary
+    finding, = answer.findings
+    assert finding.title == "P1 · 退款异常拖累" and finding.severity == "medium"
+    assert all(s in finding.detail for s in (impact, "USD", "尺寸不符", "质量缺陷", "品控"))
+    assert {e.source_id for e in answer.evidence if e.evidence_id in finding.evidence_ids} == {PROFIT, RETURNS}
+    assert all(f"[{key}]" in answer.summary for key in finding.evidence_ids)
+
+
+@pytest.mark.parametrize("eta_field", ["estimated_eta", "eta"])
+def test_critical_stock_follows_agent07_with_destination_and_window(db, specialist_user, tools, eta_field):
+    calls, data = tools
+    shipment = data[LOGISTICS]["items"][0]
+    shipment[eta_field] = shipment.pop("estimated_eta")
+    data[LOGISTICS]["items"].append(dict(shipment, warehouse_id=EAST, shipment_no="OTHER"))
+    bound = _bind(db, specialist_user, "美国站 A100 美西仓综合诊断", domains=["stock", "restock"])
+    answer = _run(db, specialist_user, bound)
+    assert [name for name, _ in calls] == [STOCK, RESTOCK, LOGISTICS]
+    assert calls[-1][1] == dict(sku_code="SKU-A100", store_id=US, warehouse_id=WEST, sales_window_days=7)
+    assert _specialists(answer) == {"specialist:Agent 07": "ok"}
+    assert answer.summary.startswith("【演示数据】建议暂缓加预算")
+    assert "FBA-INB-17 预计到仓 2026-12-20，到仓前断货缺口 5.6 天" in answer.summary
+    assert "OTHER" not in answer.summary
+    fact, = [e for e in answer.evidence if e.source_id == LOGISTICS]
+    assert fact.value == 5.6 and fact.unit == "天" and fact.as_of == "2026-12-11"
+    assert f"[{fact.evidence_id}]" in answer.summary
+
+
+def test_revenue_follows_agent04_and_compares_equal_windows(db, specialist_user, tools):
+    calls, data = tools
+    data[PROFIT]["items"][0]["effects"] = {"revenue": "-50", "refund": "-1"}
+    bound = _bind(db, specialist_user, domains=["profit", "restock"])
+    answer = _run(db, specialist_user, bound)
+    assert [name for name, _ in calls] == [PROFIT, RESTOCK, SALES]
+    assert calls[-1][1] == dict(sku_code="SKU-A100", store_id=US, days=7)
+    assert _specialists(answer) == {"specialist:Agent 04": "ok"}
+    assert all(s in answer.summary for s in ("本期销量 30 件", "上期销量 50 件", "环比 -40.00%"))
+    assert [e.value for e in answer.evidence if e.source_id == SALES] == [30, 50, -40]
+    calls.clear()
+    data[PROFIT]["items"][0]["effects"]["revenue"] = "-49.99"
+    assert not _specialists(_run(db, specialist_user, bound))
+    assert [name for name, _ in calls] == [PROFIT, RESTOCK]
+
+
+@pytest.mark.parametrize("cover,priorities", [(25, ["P1"]), (3.4, ["P0"])])
+def test_budget_utilization_limits_scale_below_stockout_priority(db, buyer, tools, cover, priorities):
+    calls, data = tools
+    data[STOCK]["items"][0].update(available=cover * 5, recent_daily_sales=5, cover_days=cover)
+    for row in data[ADS]["items"]:
+        row.update(active_days=7, budget_utilization_pct=52)
+    bound = _bind(db, buyer, domains=["ads", "stock"])
+    answer = _run(db, buyer, bound)
+    assert [name for name, _ in calls] == [ADS, STOCK]
+    assert answer.answer_status == "answered" and "预算利用率 52.00%" in answer.summary
+    assert "预算利用率未触达放量门槛，当前不优先加预算。" in answer.limitations
+    assert [r.priority for r in answer.recommendations] == priorities
+    assert answer.recommendations[0].requires_approval
+    assert answer.findings[-1].title == "P1 · 广告预算未用满"
+    assert answer.findings[-1].severity == "medium" and "85%" in answer.findings[-1].detail
+    if cover == 25:
+        assert "P0" not in answer.summary and "暂缓加预算" not in answer.summary
+        assert answer.recommendations[0].action == "不优先加预算，先排查流量、转化与高耗零转化搜索词"
+    else:
+        assert answer.findings[0].title == "P0 · 断货风险" and "暂缓加预算" in answer.limitations[0]
+
+
+@pytest.mark.parametrize("active,pct,low", [(7, 85, False), (7, None, False), (0, None, True)])
+def test_all_active_campaigns_must_be_verified_below_threshold(db, buyer, tools, active, pct, low):
+    _, data = tools
+    first, second = data[ADS]["items"]
+    first.update(active_days=7, budget_utilization_pct=52)
+    second.update(active_days=active, budget_utilization_pct=pct)
+    answer = _run(db, buyer, _bind(db, buyer, domains=["ads", "restock"]))
+    assert bool(answer.findings) is low
+
+
+def test_agent05_baseline_and_enabled_rule_share_one_ad_read(db, buyer, tools):
+    calls, data = tools
+    for model in (AdCampaign, AdDailyFact, SettlementBatch, AdAutomationRule):
+        model.__table__.create(db.connection())
+    db.add(AdCampaign(id="campaign", store_id=US, sku_id="A100", campaign_name="sample", daily_budget=10))
+    db.add(AdDailyFact(id="sample", campaign_id="campaign", store_id=US, sku_id="A100",
+                       fact_date=date(2026, 12, 9), spend=42, attributed_sales=100))
+    db.add(AdAutomationRule(id="inc", rule_code="inc", action_type="increase_budget", enabled=True,
+                            name="放量", condition_text="利用率", params_json='{"utilization_gte":55}'))
+    db.flush()
+    row = data[ADS]["items"][0]
+    data[ADS]["items"] = [dict(row, campaign_id="campaign", spend=42, attributed_sales=100)]
+    budget = ExecutionBudget(seconds=30, max_reads=2)
+    answer = _run(db, buyer, _bind(db, buyer, domains=["ads", "restock"]), budget=budget)
+    assert [name for name, _ in calls] == [ADS, RESTOCK] and budget.reads_used == 2
+    assert "预算利用率 60.00%" in answer.summary and "V2.14 SB 周额分摊" in answer.summary
+    assert not answer.findings and answer.answer_status == "answered"
+
+
+def test_auto_followups_cannot_bypass_permissions(db, buyer, tools):
+    calls, data = tools
+    data[PROFIT]["items"][0]["effects"]["revenue"] = -80
+    answer = _run(db, buyer, _bind(db, buyer))
+    assert answer.answer_status == "answered" and not answer.missing_items
+    assert [name for name, _ in calls] == [PROFIT, ADS, STOCK, RESTOCK]
+    assert _specialists(answer) == {f"specialist:Agent {i}": "skipped" for i in ("09", "07", "04")}
+    assert "无售后权限" in answer.summary and "样本 0" not in answer.summary
+    assert all(e.source_id not in {RETURNS, LOGISTICS, SALES} for e in answer.evidence)
+
+
+@pytest.mark.parametrize("limit", [4, 6, 10])
+def test_read_cap_preserves_requested_domains_and_order(db, specialist_user, tools, limit):
+    calls, data = tools
+    data[PROFIT]["items"][0]["effects"]["revenue"] = -80
+    budget = ExecutionBudget(seconds=30, max_reads=limit)
+    with tool_tracker_scope() as tracker:
+        answer = _run(db, specialist_user, _bind(db, specialist_user), budget=budget)
+    assert budget.reads_used == tracker.total_calls == min(limit, 6)
+    assert [name for name, _ in calls] == [PROFIT, ADS, STOCK, RESTOCK, RETURNS, LOGISTICS][:limit]
+    assert answer.answer_status == "answered" and not answer.missing_items
+    assert list(_specialists(answer).values()) == (["skipped"] * 3 if limit == 4 else ["ok", "ok", "skipped"])
+    assert all(s in answer.summary for s in ("暂缓加预算", "60.85", "3.4", "210 件", "读取次数已达上限"))
+    assert [e.evidence_id for e in answer.evidence] == [f"E{i+1}" for i in range(len(answer.evidence))]
+
+
+@pytest.mark.parametrize("missing", [None, {"sample_count": 0}, TimeoutError(), PermissionError()])
+def test_optional_vs_explicit_missing_and_no_duplicate_reads(db, specialist_user, tools, missing):
+    calls, data = tools
+    data[RETURNS] = missing
+    for explicit in (False, True):
+        calls.clear()
+        domains = ["profit", "restock"] + (["returns"] if explicit else [])
+        answer = _run(db, specialist_user, _bind(db, specialist_user, domains=domains))
+        assert [name for name, _ in calls] == [PROFIT, RESTOCK, RETURNS]
+        assert answer.answer_status == ("partial" if explicit else "answered")
+        assert bool(answer.missing_items) is explicit
+        assert _specialists(answer) == ({} if explicit else {"specialist:Agent 09": "skipped"})
+        assert not answer.findings and "样本 0" not in answer.summary
+
+
+def test_expired_clock_cannot_invalidate_complete_primary_evidence(db, specialist_user, tools):
+    calls, _ = tools
+    budget = ExecutionBudget(seconds=10, clock=lambda: 11 if len(calls) >= 2 else 0)
+    answer = _run(db, specialist_user, _bind(db, specialist_user, domains=["profit", "stock"]), budget=budget)
+    assert [name for name, _ in calls] == [PROFIT, STOCK]
+    assert answer.answer_status == "answered" and "时间预算耗尽" in answer.summary
+    assert _specialists(answer) == {"specialist:Agent 09": "skipped", "specialist:Agent 07": "skipped"}
+
+
+def test_what_if_for_fully_authorized_user_still_reads_only_stock(db, specialist_user, tools):
+    calls, _ = tools
+    bound = _bind(db, specialist_user, "如果预算增加 20% 呢？", last=_last(specialist_user), task_kind="followup")
+    answer = _run(db, specialist_user, replace(bound, domains=DOMAINS + ("sales", "returns", "logistics")))
+    assert [name for name, _ in calls] == [STOCK] and not _specialists(answer)
+    assert all(text in answer.summary for text in ("3.41", "3.10", "2.84"))
+    assert not answer.findings and not answer.recommendations
+
+
+def test_explicit_specialist_domains_are_ordered_and_read_once(db, specialist_user, tools):
+    calls, data = tools
+    data[PROFIT]["items"][0]["effects"]["revenue"] = -70
+    bound = _bind(db, specialist_user, domains=["sales", "returns", "profit", "logistics", "stock"])
+    answer = _run(db, specialist_user, bound)
+    assert [name for name, _ in calls] == [PROFIT, STOCK, RETURNS, LOGISTICS, SALES]
+    assert not _specialists(answer) and answer.answer_status == "answered"
+    assert [f.title for f in answer.findings] == ["P0 · 断货风险", "P1 · 退款异常拖累"]
+    assert {"returns", "tracking", "orders"} <= {r.tab for r in answer.record_list.items}
+
+
+def test_uk_profit_retains_gbp_with_missing_stock_and_restock(db, buyer, tools):
+    calls, data = tools
+    data[PROFIT]["items"][0].update(sku_code="SKU-A400", store_id=UK, currency="GBP")
+    bound = _bind(db, buyer, "英国站 A400 综合诊断", domains=["profit", "stock", "restock"])
+    answer = _run(db, buyer, bound)
+    assert all(args["store_id"] == UK and args["sku_code"] == "SKU-A400" for _, args in calls)
+    assert answer.answer_status == "partial" and "GBP" in answer.summary
+    assert "USD" not in answer.summary and "210 件" not in answer.summary
+    assert {e.currency for e in answer.evidence} == {"GBP"}
+
+
+def test_sqlite_sequential_reader_rejects_pending_writes_before_ad_enrichment(db, buyer, tools):
+    calls, data = tools
+
+    def dirty(session):
+        session.get(Store, US).store_name = "pending"
+        return {"items": []}
+
+    data[ADS] = dirty
+    with pytest.raises(RuntimeError, match="只允许读取"):
+        _run(db, buyer, _bind(db, buyer, domains=["ads", "stock"]))
+    assert [name for name, _ in calls] == [ADS] and db.dirty

@@ -1,4 +1,4 @@
-"""Unified V4 IntentIR router (Slices 1-3 + Stage 2 diagnostic & what-if).
+"""Unified V4 IntentIR router (Slices 1-3 + Stage 2 diagnostic & Stage 4 specialist).
 
 Encapsulates canary guards, zero-model SQL follow-up short-circuiting,
 single-pass IntentIR parsing, and deterministic binder dispatch for:
@@ -6,6 +6,7 @@ single-pass IntentIR parsing, and deterministic binder dispatch for:
   2. Four-domain read-only SQL aggregate/ranking/threshold queries (Slice 2: ir_sql_binder)
   3. Single-SKU sales / ads metrics (Slice 3: ir_metric_binder)
   4. Cross-specialist comprehensive diagnosis & what-if simulation (Stage 2: diagnostic)
+  5. Controlled read-only single-domain specialist delegation (Stage 4: specialist_hub)
 
 Strictly acyclic: never imports orchestrator.py.
 """
@@ -34,6 +35,7 @@ from .intent_ir import IntentIR, parse_intent_ir
 from .ir_binder import bind_stock_or_restock_ir
 from .ir_metric_binder import BoundMetricQuery, bind_metric_ir
 from .ir_sql_binder import bind_sql_ir
+from .specialist_hub import BoundSpecialistRequest, bind_specialist_ir, run_specialist
 from .metrics import requested_stores
 from .planning import sku_codes, warehouse_ids
 
@@ -422,6 +424,65 @@ def _apply_v4_diagnostic_ir(
     return result
 
 
+def _apply_v4_specialist_ir(
+    db: Session,
+    user,
+    params: dict,
+    q: str,
+    ir: IntentIR,
+    *,
+    budget: ExecutionBudget,
+    ir_model: str | None = None,
+    specialist_runner=None,
+) -> AIScenarioResponse | None:
+    """Bind and execute a Stage 4 single-domain read-only specialist IntentIR."""
+    try:
+        bound: BoundSpecialistRequest = bind_specialist_ir(
+            db, user, ir, question=q, params=params
+        )
+    except PermissionError as exc:
+        return intent.local(str(exc), denied=True)
+
+    if bound.status == "fallback":
+        return None
+
+    if bound.status == "clarify":
+        reply = intent.local(bound.clarify_message, refused=bool(ir.is_write_request))
+        if ir_model:
+            reply.model_used = ir_model
+        reply.graph_trace.insert(
+            0,
+            GraphStepTrace(
+                node="v4_intent_ir",
+                status="refused" if ir.is_write_request else "clarify",
+                summary=f"V4 IntentIR(specialist/{','.join(ir.domains) or 'none'}) -> {bound.clarify_message}",
+            ),
+        )
+        return reply
+
+    # Specialist agents perform their own synthesis; do not invoke answer_modes.review again.
+    runner = specialist_runner or run_specialist
+    try:
+        result = runner(db, user, bound, budget=budget)
+    except PermissionError as exc:
+        return intent.local(str(exc), denied=True)
+    except ValueError as exc:
+        return intent.local(str(exc))
+
+    if not result.success or result.answer_status == "denied":
+        return result
+
+    detail_parts = [f"{k}={v}" for k, v in bound.sources.items()]
+    result.graph_trace.insert(
+        0,
+        GraphStepTrace(
+            node="v4_intent_ir",
+            summary=f"V4 IntentIR(specialist/{bound.agent_id}) 核验通过（{'，'.join(detail_parts) or 'default'}）",
+        ),
+    )
+    return result
+
+
 def _is_pure_policy_ir(ir: IntentIR, params: dict) -> bool:
     """Return True when IntentIR clearly asks a conceptual/policy question with no live entity scope."""
     return (
@@ -462,8 +523,9 @@ def apply_v4_ir(
     last: dict | None = None,
     sql_runner=None,
     diagnostic_runner=None,
+    specialist_runner=None,
 ) -> AIScenarioResponse | None:
-    """Bind and execute Slice 1 (stock/restock), Slice 2 (SQL), Slice 3 (sales/ads), or Stage 2 diagnostic IntentIR."""
+    """Bind and execute Slice 1 (stock/restock), Slice 2 (SQL), Slice 3 (sales/ads), Stage 2 diagnostic, or Stage 4 specialist IntentIR."""
     if ir.is_write_request:
         msg = "此入口仅支持只读查询和补货测算，未执行写入或创建草稿。"
         reply = intent.local(msg, refused=True)
@@ -533,7 +595,7 @@ def apply_v4_ir(
         )
         if metric_resp is not None:
             return metric_resp
-        return _apply_v4_diagnostic_ir(
+        diag_resp = _apply_v4_diagnostic_ir(
             db,
             user,
             params,
@@ -543,6 +605,18 @@ def apply_v4_ir(
             budget=budget,
             ir_model=ir_model,
             diagnostic_runner=diagnostic_runner,
+        )
+        if diag_resp is not None:
+            return diag_resp
+        return _apply_v4_specialist_ir(
+            db,
+            user,
+            params,
+            q,
+            ir,
+            budget=budget,
+            ir_model=ir_model,
+            specialist_runner=specialist_runner,
         )
 
     if bound.status == "clarify":
@@ -665,6 +739,7 @@ def try_handle(
     last: dict | None = None,
     sql_followup_runner=None,
     sql_runner=None,
+    specialist_runner=None,
 ) -> AIScenarioResponse | None:
     """Default-ON V4 unified IntentIR entry (Slices 1-3 + Stage 2 diagnostic + zero-model SQL follow-up)."""
     if not (
@@ -718,6 +793,7 @@ def try_handle(
         ir_model=ir_model,
         last=last,
         sql_runner=sql_runner,
+        specialist_runner=specialist_runner,
     )
     if result is None and deferred_denial:
         return intent.local(deferred_denial, denied=True)

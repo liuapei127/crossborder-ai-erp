@@ -128,6 +128,16 @@ def _permission_error(db: Session, user: UserContext, q: str, sku: str | None) -
         return "无成本查看权，不能查询采购成本或利润。"
     if not user.can_access_module("ads") and re.search(r"广告|acos|roas", q, re.I):
         return "当前岗位无权查询广告数据。"
+    if (
+        re.search(r"供应商|供货商", q)
+        and not re.search(r"流程|制度|政策|手册|SOP|怎么|如何|区别|定义|公式|口径|什么意思", q, re.I)
+        and (
+            not user.can_access_module("procurement")
+            or not user.can_view_cost
+            or user.role not in {"admin", "buyer", "approver"}
+        )
+    ):
+        return "当前岗位无权评估或查询供应商数据。"
     if not user.can_view_money and re.search(r"金额|费用|售价|花费|销售额|单价|预算|广告|acos|roas", q, re.I):
         return "当前岗位无金额查看权。"
     for pattern, store in ((r"英国|英区|英站|英镑|gbp|uk", "store-amz-uk"),

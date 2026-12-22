@@ -1,19 +1,24 @@
 """Scope, read and explain one SKU at one store. Never issue a mutation or draft."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal, InvalidOperation
 import re
 from typing import Any, Literal
 
-from sqlalchemy import select
+from sqlalchemy import Engine, select
+from sqlalchemy.exc import TimeoutError as PoolTimeout, UnboundExecutionError
 from sqlalchemy.orm import Session
+from sqlalchemy.pool import QueuePool
 
 from app.ai import chat_history
+from app.ai.agents.sales_ads.ad_optimization.metrics import collect_ad_baseline
+from app.ai.agents.sales_ads.ad_optimization.rules_and_options import load_active_rule_config
+from app.ai.graphs.perf_runtime import _is_sqlite, run_tools_parallel
 from app.ai.memory import append_session_turn
-from app.ai.registry import tool_registry
+from app.ai.registry import ToolRegistry, tool_registry
 from app.ai.runtime.budget import ExecutionBudget
 from app.ai.runtime.goals import extract_restock_target_days, extract_sales_windows, has_unparseable_restock_target
 from app.ai.runtime.runner import verify_user_scope
@@ -55,13 +60,26 @@ class BoundDiagnosticRequest:
 _TOOLS = {
     "profit": "get_profit_breakdown", "ads": "get_ad_metrics",
     "stock": "get_sku_inventory", "restock": "get_replenishment_calculation",
+    "returns": "get_return_insights", "logistics": "get_shipment_eta_risks",
+    "sales": "get_sku_sales_metrics",
 }
-_LABELS = {"profit": "贡献利润归因", "ads": "广告投放", "stock": "FBA 库存覆盖", "restock": "补货测算"}
+_LABELS = {
+    "profit": "贡献利润归因", "ads": "广告投放", "stock": "FBA 库存覆盖", "restock": "补货测算",
+    "returns": "售后退货洞察", "logistics": "物流 ETA 风险", "sales": "销售异常归因",
+}
+_SPECIALISTS = {"returns": "Agent 09", "logistics": "Agent 07", "sales": "Agent 04"}
+_REASONS = {
+    "size_mismatch": "尺寸不符", "quality_defect": "质量缺陷", "packaging_damaged": "包装破损",
+    "not_as_described": "描述不符", "buyer_remorse": "买家退意", "unclassified": "未分类",
+}
 _REVIEW = {
     "restock": ("去采购复核", "procurement", "restock"),
     "ads": ("去广告核对", "ads", "campaigns"),
     "profit": ("去利润明细", "finance", "profit"),
     "stock": ("去分仓库存", "inventory", "balances"),
+    "returns": ("去售后核对", "rma", "returns"),
+    "logistics": ("去物流跟踪", "logistics", "tracking"),
+    "sales": ("去销售订单", "sales", "orders"),
 }
 _STOP = "建议暂缓加预算，先核实下一批货的可售日与断货缺口"
 _PROFIT_NOTE = "贡献利润未计入头程、仓储及管理费，不等同于最终净利润；广告花费已计入贡献利润，不重复扣减。"
@@ -79,11 +97,15 @@ def _allowed(user: UserContext) -> dict[str, bool]:
     money = user.can_view_money
     cost = money and user.can_view_cost
     access = user.can_access_module
+    stock = access("inventory") and (user.role == "admin" or bool(user.allowed_warehouse_ids))
     return {
         "profit": cost and (access("finance") or (user.role == "pm" and access("ai_workbench"))),
         "ads": money and access("ads"),
-        "stock": access("inventory") and (user.role == "admin" or bool(user.allowed_warehouse_ids)),
+        "stock": stock,
         "restock": cost and access("procurement") and user.role in {"admin", "buyer", "approver"},
+        "returns": access("rma") and (user.role == "admin" or bool(user.allowed_store_ids)),
+        "logistics": stock and access("logistics"),
+        "sales": access("sales"),
     }
 
 
@@ -275,6 +297,12 @@ class _Report:
     notes: list[str] = field(default_factory=list)
     critical: list[str] = field(default_factory=list)
     trace: list[GraphStepTrace] = field(default_factory=list)
+    refund_impacts: list[tuple[str, str]] = field(default_factory=list)
+    revenue_impacts: list[str] = field(default_factory=list)
+    return_reasons: list[tuple[str, str]] = field(default_factory=list)
+    ad_utilization: dict[str, Decimal] = field(default_factory=dict)
+    ad_threshold: Decimal = Decimal("85")
+    ad_utilization_low: bool = False
 
     def gap(self, text):
         if text not in self.missing:
@@ -307,6 +335,7 @@ def _profit(report, result):
         key = report.fact("profit", "贡献利润", amount, "金额", stamp, period, note, currency=cur)
         line = f"[{key}] 利润周期 {period or '待核'}，贡献利润 {amount:.2f} {cur}"
         previous = _number(row.get("prev_contribution_profit"))
+        change = _number(row.get("profit_delta"))
         if previous is not None:
             change = amount - previous
             delta = report.fact("profit", "贡献利润变化", change, "金额", stamp, period,
@@ -316,16 +345,73 @@ def _profit(report, result):
         for field_name, effect in (row.get("effects") or {}).items():
             value = _number(effect)
             if field_name in PROFIT_LABELS and value:
-                impacts.append((PROFIT_LABELS[field_name], value))
-        for label, value in sorted(impacts, key=lambda pair: -abs(pair[1]))[:2]:
+                impacts.append((field_name, value))
+        for index, (field_name, value) in enumerate(sorted(impacts, key=lambda pair: -abs(pair[1]))):
+            refund = field_name == "refund" and value < 0 and (
+                value <= -50 or (change is not None and abs(value) >= abs(change) * Decimal("0.15")))
+            revenue = field_name == "revenue" and value <= -50
+            if index >= 2 and not (refund or revenue):
+                continue
+            label = PROFIT_LABELS[field_name]
             effect_id = report.fact("profit", f"{label}对利润变化的影响", value, "金额", stamp, period,
                                     "取自同店铺、同币种的两期入账差额，费用增长按负向影响展示。", currency=cur)
             line += f"，{label}影响 {value:+.2f} {cur} [{effect_id}]"
+            if refund:
+                report.refund_impacts.append((effect_id, f"{value:+.2f} {cur}"))
+            if revenue:
+                report.revenue_impacts.append(f"{value:+.2f} {cur}")
         report.lines.append(line + "。")
+
+
+def _ad_context(db, user, bound, result):
+    """Optional Agent 05 context shares the metrics read. Keep the original SB allocation."""
+    _assert_clean(db)  # begin_nested() unconditionally flushes pending ORM changes.
+    items = [dict(item) for item in _rows(result, bound)]
+    threshold = Decimal("85")
+    if any(item.get("budget_utilization_pct") is None for item in items):
+        try:
+            # A missing optional table must not poison the caller's transaction on PostgreSQL.
+            with db.begin_nested():
+                baseline = collect_ad_baseline(db, user, store_id=bound.store_id, sku_code=bound.sku_code,
+                                               days=bound.sales_window_days)
+            groups = defaultdict(list)
+            for row in baseline["campaigns"]:
+                if (row.get("store_id") == bound.store_id and row.get("sku_code") == bound.sku_code
+                        and row.get("sales_window_days", bound.sales_window_days) == bound.sales_window_days
+                        and (not result.get("as_of") or baseline.get("as_of") == result["as_of"])):
+                    groups[row["currency"], row["attribution_window"]].append(row)
+            for item in items:
+                if item.get("budget_utilization_pct") is not None:
+                    continue
+                matches = groups[item.get("currency"), item.get("attribution_window")]
+                if item.get("campaign_id"):
+                    matches = [r for r in matches if r["campaign_id"] == item["campaign_id"]]
+                if len(matches) == 1:
+                    for key in ("active_days", "budget_utilization_pct", "daily_budget",
+                                "avg_daily_spend", "budget_binding"):
+                        item[key] = matches[0].get(key)
+        except PermissionError:
+            raise
+        except Exception:
+            pass  # Base metrics remain usable without the optional campaign baseline.
+    try:
+        with db.begin_nested():
+            rule = load_active_rule_config(db)["inc_rule"]
+        if rule:
+            configured = _number(rule[1].get("utilization_gte"))
+            if configured is not None and configured >= 0:
+                threshold = configured
+    except PermissionError:
+        raise
+    except Exception:
+        pass  # Minimal schemas may not include automation rules.
+    return dict(result, items=items, utilization_gte=threshold)
 
 
 def _ads(report, result):
     groups = defaultdict(list)
+    report.ad_threshold = result.get("utilization_gte", report.ad_threshold)
+    complete = True
     for row in _rows(result, report.bound):
         groups[row.get("currency"), row.get("attribution_window")].append(row)
     sources = "、".join(result.get("sources") or [])
@@ -335,6 +421,7 @@ def _ads(report, result):
         values = [(_number(r.get("spend")), _number(r.get("attributed_sales"))) for r in rows]
         if not cur or not window or any(None in pair for pair in values):
             report.gap("广告投放（币种、归因窗口或汇总金额不完整）")
+            complete = False
             continue
         spend, sales = (sum(column) for column in zip(*values))
         note = f"{basis}，归因窗口 {window}。同店铺、同币种、同窗口先汇总再计算 ACOS。"
@@ -350,6 +437,21 @@ def _ads(report, result):
         else:
             report.gap(f"ACOS（{cur} · {window} 归因销售额非正，无法计算）")
         report.lines.append(line)
+        for row in rows:
+            days = _number(row.get("active_days"))
+            pct = _number(row.get("budget_utilization_pct"))
+            if days == 0:
+                continue
+            if days is None or days < 0 or pct is None or pct < 0:
+                complete = False
+                continue
+            campaign = row.get("campaign_id") or "所选活动"
+            note = f"{campaign}，{window}，有日报 {days:g} 天。周期花费 /（日预算 × 周期天数）× 100%。"
+            key = report.fact("ads", "预算利用率", pct, "%", stamp, period, note, currency=cur)
+            report.ad_utilization[key] = pct
+            report.lines.append(f"[{key}] {campaign}（{cur} · {window}）预算利用率 {pct:.2f}%。")
+    report.ad_utilization_low = (complete and bool(report.ad_utilization)
+                                 and max(report.ad_utilization.values()) < report.ad_threshold)
 
 
 def _inventory_window(bound):
@@ -452,6 +554,83 @@ def _restock(report, result):
     report.lines.append(line + "，待采购复核。")
 
 
+def _returns(report, result):
+    bound = report.bound
+    period = "授权范围内历史售后样本，未限定利润入账周期"
+    stamp = result.get("as_of")
+    samples = result.get("samples") or []
+    scoped = list(_rows({"items": samples}, bound))
+    count = _number(result.get("sample_count"))
+    distribution = result.get("category_distribution") or {}
+    if samples:
+        count = len(scoped)
+        if len(scoped) != len(samples) or not distribution:
+            distribution = Counter(row.get("reason_category") for row in scoped)
+    if count and count > 0:
+        key = report.fact("returns", "退货样本数", count, "单", stamp, period, "按退货单计数，不代表退款笔数。")
+        line = f"[{key}] 历史退货样本 {count:g} 单"
+        reasons = [(label, _number(distribution.get(code))) for code, label in _REASONS.items()]
+        valid = [(label, n) for label, n in reasons if n and 0 < n <= count]
+        for label, n in sorted(valid, key=lambda pair: -pair[1])[:3]:
+            key = report.fact("returns", f"退货原因 · {label}", n, "单", stamp, period,
+                              "按售后原因分类，未关联本期退款凭证。")
+            line += f"，{label} {n:g} 单 [{key}]"
+            if label != "未分类":
+                report.return_reasons.append((key, label))
+        report.lines.append(line + "。")
+    reviews = _rows({"items": result.get("reviews")}, bound)
+    low = sum(1 for r in reviews if (rating := _number(r.get("rating"))) is not None and 1 <= rating <= 2)
+    tickets = sum(1 for _ in _rows({"items": result.get("tickets")}, bound))
+    for label, n in (("低分评价（1–2 星）", low), ("售后工单", tickets)):
+        if n:
+            key = report.fact("returns", label, n, "条", stamp, period, "仅作客诉排查线索，不重复计入退货样本。")
+            report.lines.append(f"[{key}] 历史{label} {n} 条。")
+
+
+def _logistics(report, result, user):
+    bound = report.bound
+    for row in _rows(result, bound):
+        wid = row.get("warehouse_id")
+        if wid and (not user.can_access_warehouse(wid) or (bound.warehouse_id and wid != bound.warehouse_id)):
+            continue
+        if row.get("sales_window_days", _inventory_window(bound)) != _inventory_window(bound):
+            continue
+        shipment = row.get("shipment_no")
+        eta = _date(row.get("estimated_eta") or row.get("eta"))
+        gap = _number(row.get("stockout_gap_days"))
+        if not shipment or not eta or gap is None or gap < 0:
+            continue
+        if row.get("is_stockout_before_eta", gap > 0) != (gap > 0):
+            continue
+        period = f"按近 {_inventory_window(bound)} 天销量估算，预计到仓 {eta}"
+        note = f"货件 {shipment}，目的仓现货覆盖与 ETA 比较，未计上架等待，单票缺口不可累加。"
+        key = report.fact("logistics", "到仓前断货缺口", gap, "天", result.get("as_of"), period,
+                          note, warehouse=row.get("warehouse_code") or wid)
+        report.lines.append(f"[{key}] 货件 {shipment} 预计到仓 {eta}，到仓前断货缺口 {gap:g} 天。")
+
+
+def _sales(report, result):
+    period = result.get("date_range")
+    stamp = result.get("as_of") or (_date(str(period).split("~")[-1].strip()) if period else None)
+    for row in _rows(result, report.bound):
+        recent = _number(row.get("recent_7d_qty"))
+        previous = _number(row.get("prev_7d_qty"))
+        pct = _number(row.get("change_pct"))
+        if row.get("incomplete") or recent is None or previous is None or min(recent, previous) < 0:
+            continue
+        note = f"按相邻两期各 {report.bound.sales_window_days} 天有效订单销量比较，非利润入账金额。"
+        parts = []
+        for label, value in (("本期销量", recent), ("上期销量", previous)):
+            key = report.fact("sales", label, value, "件", stamp, period, note)
+            parts.append(f"[{key}] {label} {value:g} 件")
+        if previous > 0 and pct is not None:
+            key = report.fact("sales", "销量环比", pct, "%", stamp, period, note)
+            parts.append(f"[{key}] 环比 {pct:+.2f}%")
+        else:
+            parts.append("环比无法核实")
+        report.lines.append(f"销售周期 {period or '待核'}，" + "，".join(parts) + "。")
+
+
 def _simulate(report, result, user):
     bound = report.bound
     rows = list(_fba_rows(result, bound, user))
@@ -490,35 +669,164 @@ def _simulate(report, result, user):
     return True
 
 
-def _read(report, db, user, budget, domain):
-    bound = report.bound
+_DEFAULT_REGISTRY = tool_registry
+_DEFAULT_INVOKE = ToolRegistry.invoke
+_TIMEOUT = "工具超时或连接中断"
+
+
+def _reserve(budget):
+    # Only the request thread touches the shared read counter, including batch reservations.
+    if budget.time_exhausted():
+        return "时间预算耗尽"
+    if budget.reads_exhausted() or budget.reads_used >= 6:
+        return "读取次数已达上限"
+    budget.consume_read()
+    return None
+
+
+def _read(db, user, bound, domain):
+    """Execute one reserved read. Never touch the report or the request counter here."""
     args = dict(db=db, user=user, sku_code=bound.sku_code, store_id=bound.store_id)
-    if domain in {"profit", "ads"}:
+    if domain in {"profit", "ads", "sales"}:
         args["days"] = bound.sales_window_days
         if domain == "ads":
             args["metrics_only"] = True
-    else:
+    elif domain in {"stock", "logistics", "restock"}:
         args["warehouse_id"] = bound.warehouse_id
-        if domain == "stock":
+        if domain != "restock":
             args["sales_window_days"] = _inventory_window(bound)
         else:
             user.require_scenario("smart_replenishment")
-    name = _TOOLS[domain]
-    budget.consume_read()
     try:
-        result = tool_registry.invoke(name, **args)
-    except (TimeoutError, ConnectionError):
-        report.gap(f"{_LABELS[domain]}（工具超时或连接中断）")
-        report.trace.append(GraphStepTrace(node=f"tool:{name}", status="timeout", summary=report.missing[-1]))
-        return None
-    finally:
-        verify_user_scope(db, user, load_user=scheduled_user)
+        result = tool_registry.invoke(_TOOLS[domain], **args)
+    except (TimeoutError, ConnectionError, PoolTimeout):
+        return None, _TIMEOUT
+    except (PermissionError, ValueError):
+        if domain not in _SPECIALISTS:
+            raise
+        return None, "当前授权范围无法核实记录"
     if result is None:
-        report.gap(f"{_LABELS[domain]}（工具未返回可核实的数据）")
-        report.trace.append(GraphStepTrace(node=f"tool:{name}", status="partial", summary=report.missing[-1]))
+        return None, "工具未返回可核实的数据"
+    if domain == "ads":
+        result = _ad_context(db, user, bound, result)
+    return result, None
+
+
+def _assert_clean(db):
+    if isinstance(db, Session) and (db.new or db.dirty or db.deleted):
+        raise RuntimeError("综合诊断只允许读取业务数据")
+
+
+def _check_reader(db, user):
+    _assert_clean(db)
+    verify_user_scope(db, user, load_user=scheduled_user)
+
+
+def _serial_read(db, user, bound, domain):
+    try:
+        if isinstance(db, Session):
+            with db.no_autoflush:
+                return _read(db, user, bound, domain)
+        return _read(db, user, bound, domain)
+    finally:
+        _check_reader(db, user)
+
+
+def _pooled_bind(db, domains, budget):
+    if (len(domains) < 2 or budget.time_exhausted()
+            or len(domains) > min(6, budget.max_reads) - budget.reads_used
+            or not isinstance(db, Session) or tool_registry is not _DEFAULT_REGISTRY
+            or getattr(tool_registry.invoke, "__func__", None) is not _DEFAULT_INVOKE):
         return None
-    report.trace.append(GraphStepTrace(node=f"tool:{name}", summary=f"已读取{_LABELS[domain]}"))
-    return result
+    try:
+        bind = db.get_bind()
+    except UnboundExecutionError:
+        return None
+    if (not isinstance(bind, Engine) or _is_sqlite(bind) or bind.dialect.name not in {"mysql", "postgresql"}
+            or not isinstance(bind.pool, QueuePool) or bind.pool.size() < 2):
+        return None
+    for domain in domains:
+        tool = tool_registry._tools.get(_TOOLS[domain])
+        if not tool or not (getattr(tool.fn, "__module__", None) or "").startswith("app.ai.agents."):
+            return None
+    return bind
+
+
+def _batch(db, user, bound, domains, budget):
+    bind = _pooled_bind(db, domains, budget)
+    if bind is None:
+        return {}
+    reserved = []
+    for domain in domains:
+        if _reserve(budget):
+            break
+        reserved.append(domain)
+    try:
+        # Shared ThreadPoolExecutor propagates the audit context, opens a dedicated
+        # Session(bind, autoflush=False) per reader and rejects dirty worker sessions.
+        outcomes = run_tools_parallel(
+            bind=bind, tool_names=reserved, budget=budget.time_budget,
+            executor_fn=lambda reader, domain: _read(reader, user, bound, domain),
+        )
+    finally:
+        _check_reader(db, user)
+    results = {}
+    for outcome in outcomes:
+        if outcome.error:
+            raise outcome.error
+        results[outcome.tool_name] = (None, _TIMEOUT) if outcome.status == "timeout" else outcome.result
+    return results
+
+
+def _record(report, domain, user, outcome):
+    result, error = outcome
+    before = len(report.evidence), len(report.missing)
+    if not error:
+        if domain == "stock":
+            _stock(report, result, user)
+        elif domain == "logistics":
+            _logistics(report, result, user)
+        else:
+            handlers = {"profit": _profit, "ads": _ads, "restock": _restock, "returns": _returns, "sales": _sales}
+            handlers[domain](report, result)
+        if before == (len(report.evidence), len(report.missing)):
+            error = "所选范围没有可核实的记录"
+    _tool_trace(report, domain, error)
+    return error
+
+
+def _tool_trace(report, domain, error):
+    status = "timeout" if error == _TIMEOUT else "partial" if error else "ok"
+    summary = f"{_LABELS[domain]}（{error}）" if error else f"已读取{_LABELS[domain]}"
+    report.trace.append(GraphStepTrace(node=f"tool:{_TOOLS[domain]}", status=status, summary=summary))
+
+
+def _follow_ups(report, db, user, allowed, budget):
+    triggers = {}
+    if report.refund_impacts:
+        amounts = "、".join(amount for _, amount in report.refund_impacts)
+        triggers["returns"] = (f"利润中退款影响 {amounts}，自动追查售后退货原因",
+                               "利润存在显著退款拖累，但当前岗位无售后权限，未自动补查退货原因")
+    if report.critical:
+        triggers["logistics"] = ("现货覆盖不足 7 天或售罄早于到仓，自动追查在途货件 ETA 缺口",
+                                 "当前岗位无物流或库存权限，未自动补查货件 ETA 缺口")
+    if report.revenue_impacts:
+        amounts = "、".join(report.revenue_impacts)
+        triggers["sales"] = (f"销售净收入影响 {amounts}，自动追查两期销量变化",
+                             "当前岗位无销售权限，未自动补查两期销量")
+    for domain, (reason, denied) in triggers.items():
+        if domain in report.bound.domains:
+            continue
+        error = _reserve(budget) if allowed[domain] else denied
+        if not error:
+            outcome = _serial_read(db, user, report.bound, domain)
+            error = _record(report, domain, user, outcome)
+        summary = f"证据触发：{reason}"
+        if error:
+            summary = denied if not allowed[domain] else f"未完成{_LABELS[domain]}补查（{error}）"
+            report.notes.append(summary + "。")
+        report.trace.append(GraphStepTrace(node=f"specialist:{_SPECIALISTS[domain]}",
+                                           status="skipped" if error else "ok", summary=summary))
 
 
 def _review_links(user, bound):
@@ -545,6 +853,28 @@ def _answer(report, user, status):
                                     sku_code=bound.sku_code, evidence_ids=report.critical))
         actions.append(RecommendationItem(action=_STOP, priority="P0", rationale=reason,
                                           requires_approval=True, evidence_ids=report.critical))
+    if report.ad_utilization_low:
+        ids = list(report.ad_utilization)
+        reason = (f"各活跃活动预算利用率均低于放量门槛 {report.ad_threshold:g}%，"
+                  f"最低为 {min(report.ad_utilization.values()):.2f}%。")
+        action = "不优先加预算，先排查流量、转化与高耗零转化搜索词"
+        findings.append(FindingItem(title="P1 · 广告预算未用满", severity="medium", detail=reason,
+                                    sku_code=bound.sku_code, evidence_ids=ids))
+        lines.append("P1 · 广告预算未用满。" + reason)
+        if not report.critical:
+            actions.append(RecommendationItem(action=action, priority="P1", rationale=reason,
+                                              requires_approval=True, evidence_ids=ids))
+            lines.append(action + "。")
+        report.notes.append("预算利用率未触达放量门槛，当前不优先加预算。")
+    if report.refund_impacts and report.return_reasons:
+        impacts = "、".join(amount for _, amount in report.refund_impacts)
+        reasons = "、".join(label for _, label in report.return_reasons)
+        detail = (f"退款对利润变化的影响为 {impacts}。历史退货原因包括{reasons}，尚未逐单关联本期退款。"
+                  "放量前先排查品控或页面描述。")
+        ids = [key for key, _ in report.refund_impacts + report.return_reasons]
+        findings.append(FindingItem(title="P1 · 退款异常拖累", severity="medium", detail=detail,
+                                    sku_code=bound.sku_code, evidence_ids=ids))
+        lines.append("P1 · 退款异常拖累。" + detail)
     if report.missing:
         lines.append("未核实：" + "；".join(report.missing) + "。")
     missing = list(report.missing)
@@ -588,41 +918,37 @@ def run_diagnostic(
         raise ValueError("请核对日销假设范围 (-90%, +200%]。")
     report = _Report(bound)
     status = "answered"
-    verify_user_scope(db, user, load_user=scheduled_user)
+    _check_reader(db, user)
+    authorized = [d for d in domains if allowed[d]]
+    results = _batch(db, user, bound, authorized, budget)
     stop = None
     for domain in domains:
         label = _LABELS[domain]
         if not allowed[domain]:
             report.gap(f"{label}（当前岗位无权查看）")
             continue
-        if not stop:
-            if budget.time_exhausted():
-                stop = "时间预算耗尽"
-            elif budget.reads_exhausted():
-                stop = "读取次数已达上限"
-            if stop:
-                report.trace.append(GraphStepTrace(node="budget_guard", status="partial", summary=stop))
-        if stop:
-            report.gap(f"{label}（{stop}）")
-            continue
-        result = _read(report, db, user, budget, domain)
-        if result is None:
-            continue
-        before = len(report.evidence), len(report.missing)
-        if simulation:
-            if not _simulate(report, result, user):
-                status = "clarify"
-        elif domain == "profit":
-            _profit(report, result)
-        elif domain == "ads":
-            _ads(report, result)
-        elif domain == "stock":
-            _stock(report, result, user)
+        if domain in results:
+            outcome = results[domain]
         else:
-            _restock(report, result)
-        if before == (len(report.evidence), len(report.missing)):
-            report.gap(f"{label}（所选范围没有可核实的记录）")
+            if not stop:
+                stop = _reserve(budget)
+                if stop:
+                    report.trace.append(GraphStepTrace(node="budget_guard", status="partial", summary=stop))
+            if stop:
+                report.gap(f"{label}（{stop}）")
+                continue
+            outcome = _serial_read(db, user, bound, domain)
+        if simulation:
+            result, error = outcome
+            _tool_trace(report, domain, error)
+            if not error and not _simulate(report, result, user):
+                status = "clarify"
+        else:
+            error = _record(report, domain, user, outcome)
+        if error:
+            report.gap(f"{label}（{error}）")
     if not simulation:
+        _follow_ups(report, db, user, allowed, budget)
         if "profit" in domains:
             report.notes.append(_PROFIT_NOTE)
         if "restock" in domains:

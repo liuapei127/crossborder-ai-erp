@@ -30,6 +30,7 @@ TaskKind = Literal[
 DomainKind = Literal[
     "stock", "sales", "ads", "profit", "restock",
     "logistics", "returns", "todos", "policy", "brief",
+    "supplier", "listing",
 ]
 
 SqlMetricKind = Literal[
@@ -75,7 +76,7 @@ class FilterSpec(BaseModel):
 class IntentIR(BaseModel):
     model_config = ConfigDict(extra="forbid")
     task_kind: TaskKind
-    domains: list[DomainKind] = Field(default_factory=list, max_length=4)
+    domains: list[DomainKind] = Field(default_factory=list, max_length=5)
     # Candidate references only; must be verified against DB & RBAC on the server.
     sku_codes: list[str] = Field(default_factory=list, max_length=6)
     product_names: list[str] = Field(default_factory=list, max_length=4)
@@ -140,10 +141,12 @@ SYSTEM_PROMPT = """你是跨境电商 ERP 的结构化意图解析器。输入�
   * fact_query: 查询实时 ERP 事实、库存、覆盖天数、补货测算、销量、广告、利润、统计、排名或清单（凡涉及具体 SKU/站点/仓库的补货测算或数据计算一律归为 fact_query，不要归为 hypothetical_calc）
   * method_policy: 纯问操作流程、制度、公式、口径定义（不查具体业务记录）
   * hypothetical_calc: 仅当用户自带假设数字做纯数学试算（如“假设库存140件、日销20件能卖几天”，不查 ERP 实时库存）
-  * diagnostic: 风险诊断、原因分析、经营建议或“该不该/要不要/值不值得”等决策判断；若围绕具体商品同时问 2 个及以上经营维度（如利润掉了+广告要不要加+库存够不够+补多少），填 task_kind="diagnostic"、domains 按出现顺序填齐全部涉及域、needs_decision_review=true、group_by=[]、assumptions=[]
+  * diagnostic: 风险诊断、原因分析、经营建议或“该不该/要不要/值不值得”等决策判断；若围绕具体商品同时问 2 个及以上经营维度（如利润掉了+广告要不要加+库存够不够+补多少），填 task_kind="diagnostic"、domains 按出现顺序填齐全部涉及域、needs_decision_review=true、group_by=[]、assumptions=[]；若明确请求对单一业务域做深度诊断/评估/洞察/优化（如“帮我评估供应商履约表现”、“排查 A100 在途货件 ETA 延误风险”、“做一份 A100 退货与售后洞察”、“给 A100 生成 Listing 优化建议”、“深度诊断 A100 销售异常/广告投放/库存健康/利润归因”），填 task_kind="diagnostic"、domains=[对应单域]；普通简单查数（如“A100近7天广告ACOS是多少”、“查下A100美西仓可用库存”）仍保持 task_kind="fact_query"
   * followup: 依赖上一轮对象的短追问、换站、换仓、换窗口或筛选延续（如“换英国站呢？”）；若承接上一轮综合诊断提出“如果预算增加 20% 呢？”、“如果日销涨 15% 呢？”等情景推演，填 task_kind="followup"，assumptions 仅填极简短语（如 ["预算增加20%"]），不写长句解释
   * chat: 问候、闲聊或能力咨询
-- domains: ["stock"|"sales"|"ads"|"profit"|"restock"|"logistics"|"returns"|"todos"|"policy"|"brief"]（最多 4 项）。只填最核心业务域：
+- domains: ["stock"|"sales"|"ads"|"profit"|"restock"|"logistics"|"returns"|"todos"|"policy"|"brief"|"supplier"|"listing"]（最多 5 项）。只填最核心业务域：
+  * "supplier": 供应商评估、交期/准时率/质检合格率评分、比价选商
+  * "listing": Listing 优化、标题/五点/卖点/文案优化建议
   * 单品补货测算（即使提到销量窗口或目标覆盖天数）只填 ["restock"]，不要加 "stock" 或 "sales"
   * 单品库存或可售覆盖天数查询（即使提到“按近14天销量还能卖几天”）只填 ["stock"]，不要加 "sales"
   * 仅当用户明确要求同时查询两个独立业务事项时才填多个域

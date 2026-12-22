@@ -27,6 +27,7 @@ from app.ai.runtime.audit import tool_tracker_scope
 from app.ai.runtime.budget import ExecutionBudget
 from app.ai.schemas import AIScenarioResponse, DraftRef, GraphStepTrace
 from app.core.security import MODULES, UserContext, employee_context
+from app.domains.procurement.service import decision_day
 from app.models.entities import (
     Listing,
     Platform,
@@ -144,6 +145,76 @@ def env_db():
             yield db
     finally:
         engine.dispose()
+
+
+def test_ir_data_context_only_visible_metadata_and_authorized_sites(env_db: Session):
+    admin = _make_admin(env_db)
+    us = replace(admin, role="operator", allowed_store_ids=(US,), allowed_warehouse_ids=(WEST,))
+    # An earlier-sorting UK exclusive, an archived SKU and a paused listing must
+    # not consume any of the US user's catalog slots.
+    for code, store, status, listing_status in (
+        ("A001", UK, "active", "active"),
+        ("A002", US, "archived", "active"),
+        ("A003", US, "active", "paused"),
+    ):
+        env_db.add(SKU(id=code, sku_code=f"SKU-{code}", title="不可见名称", product_id="A100",
+                       unit_cost=123.45, sale_price=678.90, status=status))
+        env_db.add(Listing(id=f"private-{code}", store_id=store, sku_id=code, asin=code,
+                           msku=code, title="不可见刊登", listing_status=listing_status))
+    env_db.commit()
+    context = v4_router.build_ir_data_context(env_db, us, max_skus=2)
+    assert context == {
+        "business_day": decision_day().isoformat(),
+        "stores": [{"site": "US", "store_code": "US", "store_name": "US", "currency": "USD"}],
+        "warehouses": [{"code": "FBA-US-ONT8", "name": "FBA-US-ONT8", "type": "fba_us"}],
+        "skus": [
+            {"sku_code": "SKU-A100", "title": "桌面双层金属收纳架", "sites": ["US"]},
+            {"sku_code": "SKU-A400", "title": "旅行收纳袋", "sites": ["US"]},
+        ],
+        "catalog_truncated": False,
+    }
+    encoded = json.dumps(context, ensure_ascii=False)
+    assert all(word not in encoded for word in (
+        UK, BRITAIN, "UK", "GBP", "SKU-A001", "不可见", "unit_cost", "sale_price", "profit",
+        "quantity", "available", "on_hand", "safety_stock", "store_id", "warehouse_id", "user_id",
+    ))
+    all_sites = v4_router.build_ir_data_context(env_db, admin)
+    assert [item["sku_code"] for item in all_sites["skus"]] == ["SKU-A001", "SKU-A100", "SKU-A400"]
+    assert set(all_sites["skus"][-1]["sites"]) == {"US", "UK"}
+    assert v4_router.build_ir_data_context(env_db, replace(admin, role="operator")) == all_sites
+    assert v4_router.build_ir_data_context(env_db, replace(us, allowed_store_ids=()))["skus"] == []
+    no_modules = v4_router.build_ir_data_context(env_db, replace(us, allowed_modules=()))
+    assert no_modules["warehouses"] == no_modules["skus"] == []
+
+
+def test_ir_catalog_limits_distinct_skus_after_site_grouping(env_db: Session):
+    admin = _make_admin(env_db)
+    env_db.add(Listing(id="extra", store_id=UK, sku_id="A100", asin="ALT", msku="ALT", title="另一站"))
+    env_db.commit()
+    full = v4_router.build_ir_data_context(env_db, admin, max_skus=2)
+    assert len(full["skus"]) == 2 and full["catalog_truncated"] is False
+    limited = v4_router.build_ir_data_context(env_db, admin, max_skus=1)
+    assert limited["catalog_truncated"] is True
+    assert limited["skus"] == [{"sku_code": "SKU-A100", "title": "桌面双层金属收纳架", "sites": ["US", "UK"]}]
+    empty = v4_router.build_ir_data_context(env_db, admin, max_skus=0)
+    assert empty["skus"] == [] and empty["catalog_truncated"] is True
+
+
+def test_ir_catalog_default_limit_and_no_autoflush(env_db: Session):
+    admin = _make_admin(env_db)
+    for number in reversed(range(39)):
+        code = f"B{number:03d}"
+        env_db.add(SKU(id=code, sku_code=f"SKU-{code}", title=code, product_id="A100",
+                       unit_cost=99, sale_price=199))
+        env_db.add(Listing(id=code, store_id=US, sku_id=code, asin=code, msku=code, title=code))
+    env_db.commit()
+    pending = env_db.get(SKU, "A100")
+    pending.title = "未提交的名字"
+    result = v4_router.build_ir_data_context(env_db, admin)
+    assert result["catalog_truncated"] is True and len(result["skus"]) == 40
+    assert result["skus"][0]["title"] == "桌面双层金属收纳架"
+    assert result["skus"][-1]["sku_code"] == "SKU-B037"
+    assert pending in env_db.dirty
 
 
 # ---------------------------------------------------------------------------
@@ -286,6 +357,23 @@ def test_bind_specialist_ir_deep_intent_domains_and_pm_workbench(env_db: Session
     assert b_pm.status == "ready" and b_pm.agent_id == "Agent 08"
 
 
+@pytest.mark.parametrize("question,domain,agent", [
+    ("追查利润去了哪里", "profit", "Agent 08"),
+    ("钱被谁吃掉了", "profit", "Agent 08"),
+    ("怎么越卖越亏", "profit", "Agent 08"),
+    ("哪块在拖后腿", "profit", "Agent 08"),
+    ("单子都去哪了", "sales", "Agent 04"),
+    ("这钱烧得值不值", "ads", "Agent 05"),
+    ("货压在仓里出不去", "stock", "Agent 06"),
+    ("销量腰斩，现在的库存还能卖几天？", "stock", "Agent 06"),
+])
+def test_colloquial_single_domain_diagnosis_trusts_ir(env_db: Session, question, domain, agent):
+    ir = intent_ir.IntentIR(task_kind="diagnostic", domains=[domain])
+    bound = bind_specialist_ir(env_db, _make_admin(env_db), ir, question=question, params={})
+    assert (bound.status, bound.agent_id) == ("ready", agent)
+    assert "sku_code" not in bound.params
+
+
 # ---------------------------------------------------------------------------
 # 3. Multi-domain / fact_query / SQL / GUIDANCE all fall back cleanly
 # ---------------------------------------------------------------------------
@@ -298,6 +386,10 @@ def test_bind_specialist_ir_deep_intent_domains_and_pm_workbench(env_db: Session
         ("A100 近7天广告ACOS是多少", dict(task_kind="fact_query", domains=["ads"])),
         ("A100 近7天广告ACOS是多少", dict(task_kind="diagnostic", domains=["ads"])),
         ("查下A100美西仓可用库存", dict(task_kind="diagnostic", domains=["stock"])),
+        ("A100 美西仓还能卖几天", dict(task_kind="diagnostic", domains=["stock"], sku_codes=["A100"])),
+        ("A100 还能卖几天？", dict(task_kind="diagnostic", domains=["stock"], stock_metric="coverage_days")),
+        ("A100 近7天销量多少", dict(task_kind="diagnostic", domains=["sales"])),
+        ("请帮我查一下美国站 SKU-A100 近14天的贡献利润是多少？", dict(task_kind="diagnostic", domains=["profit"])),
         ("按 SKU 分组评估销售异常", dict(task_kind="diagnostic", domains=["sales"], group_by=["sku"])),
         ("诊断前 3 名销售异常商品", dict(task_kind="diagnostic", domains=["sales"], top_n=3)),
         (

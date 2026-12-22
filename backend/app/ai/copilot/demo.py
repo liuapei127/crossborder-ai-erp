@@ -173,7 +173,12 @@ def resolve(db, user, state, code, last, trace):
     elif TODO_REQUEST.search(q):
         domain = 'todos'
     elif (TODAY_OVERVIEW.fullmatch(re.sub(r'\s+', '', q))
-          or re.search(r'晨报|经营早报|经营风险|最该盯|最头疼|优先关注|重点关注|最该关注', q)):
+          or re.search(
+              r'晨报|经营早报|经营风险|经营危机|经营隐患|隐患排查|全局风险|'
+              r'(?:隐藏|潜在|潜伏|未发现).{0,6}(?:危机|风险|隐患)|'
+              r'最该盯|最头疼|优先关注|重点关注|最该关注',
+              q,
+          )):
         domain = 'brief'
     elif re.search(r'经营概|生意|表现不好|[美英]国?站(?:最近)?(?:咋样|怎么样)', q):
         domain = 'sales'

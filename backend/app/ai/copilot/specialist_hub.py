@@ -26,6 +26,7 @@ from app.models.entities import Listing, SKU
 
 from .intent_ir import IntentIR
 from .ir_sql_binder import _scope
+from .phrasing import request_body
 from .planning import GUIDANCE, sku_codes
 
 
@@ -173,20 +174,15 @@ SPECIALIST_SPECS: dict[str, SpecialistSpec] = {
     ),
 }
 
-_DIRECT_DIAGNOSTIC_DOMAINS = frozenset({"supplier", "listing", "logistics", "returns"})
-_DEEP_INTENT_DOMAINS = frozenset({"sales", "ads", "stock", "profit"})
-_DEEP_DIAGNOSTIC_RE = re.compile(
-    r"深度|全面|诊断|评估|归因|异常|健康|风险|洞察|优化|排查|巡检|分析|"
-    r"为什么|为何|原因|下滑|下跌|掉了|暴跌|飙升|延误|差评|客诉|浪费|建议|怎么改善",
-    re.I,
-)
-_STRONG_DIAGNOSTIC_RE = re.compile(
-    r"诊断|评估|归因|异常|健康|优化|排查|巡检|洞察|深度|分析|风险",
-    re.I,
-)
+# Only a scope followed by one literal metric or coverage question is a clear
+# fast read. Any additional phrasing leaves the diagnostic decision to the IR.
 _SIMPLE_FACT_RE = re.compile(
-    r"^(?:查|看|查询|查看|查下|帮我查|给我查|告诉我|请问)?[^，。；？?]{0,24}"
-    r"(?:是多少|有多少|还有多少|够卖几天|能卖几天|几件|多少元|多少钱)[？?。]?$",
+    r"(?:告诉我)?(?:(?:SKU-[A-Z0-9-]{1,60}|A\d{3}|[美英]国?[站区仓]|美西仓|深圳仓|全店|"
+    r"(?:最近|近|过去)?\d+天|当前|目前|现在)的?){0,5}"
+    r"(?:(?:(?:可用|可售|在途)?库存|销量|销售额|(?:广告)?(?:ACOS|ROAS|花费|点击量)|(?:贡献)?利润)"
+    r"(?:(?:是|还有|有|还剩)?(?:多少[件单元钱]?|几件))?|"
+    r"(?:(?:可用|可售)?库存)?还?(?:能卖|够卖|能撑|覆盖)(?:几天|多少天|多久))"
+    r"[呢啊呀]?[？?。]?",
     re.I,
 )
 _FORBIDDEN_WRITE_KEYS = frozenset(
@@ -363,13 +359,9 @@ def bind_specialist_ir(
         return BoundSpecialistRequest(status="fallback")
 
     domain = ir.domains[0]
-    if domain in _DEEP_INTENT_DOMAINS:
-        stripped = (question or "").strip()
-        if not _DEEP_DIAGNOSTIC_RE.search(stripped):
-            return BoundSpecialistRequest(status="fallback")
-        if _SIMPLE_FACT_RE.match(stripped) and not _STRONG_DIAGNOSTIC_RE.search(stripped):
-            return BoundSpecialistRequest(status="fallback")
-    elif domain not in _DIRECT_DIAGNOSTIC_DOMAINS:
+    if domain in {"sales", "ads", "stock", "profit"} and _SIMPLE_FACT_RE.fullmatch(
+        re.sub(r"\s+", "", request_body(question))
+    ):
         return BoundSpecialistRequest(status="fallback")
 
     spec = SPECIALIST_SPECS[domain]

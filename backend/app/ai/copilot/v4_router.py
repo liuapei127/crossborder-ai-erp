@@ -1,12 +1,13 @@
-"""Unified V4 IntentIR router (Slices 1-3 + Stage 2 diagnostic & Stage 4 specialist).
+"""Unified V4 IntentIR router.
 
 Encapsulates canary guards, zero-model SQL follow-up short-circuiting,
 single-pass IntentIR parsing, and deterministic binder dispatch for:
   1. Single-SKU stock / replenishment (Slice 1: ir_binder)
   2. Four-domain read-only SQL aggregate/ranking/threshold queries (Slice 2: ir_sql_binder)
   3. Single-SKU sales / ads metrics (Slice 3: ir_metric_binder)
-  4. Cross-specialist comprehensive diagnosis & what-if simulation (Stage 2: diagnostic)
-  5. Controlled read-only single-domain specialist delegation (Stage 4: specialist_hub)
+  4. Global operational patrol and morning brief (Agent 11)
+  5. Cross-specialist comprehensive diagnosis & what-if simulation (Stage 2: diagnostic)
+  6. Controlled read-only single-domain specialist delegation (Stage 4: specialist_hub)
 
 Strictly acyclic: never imports orchestrator.py.
 """
@@ -14,9 +15,10 @@ Strictly acyclic: never imports orchestrator.py.
 from __future__ import annotations
 
 import re
+from typing import Any
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import case, func, select
+from sqlalchemy.orm import Session, SessionTransactionOrigin
 
 from app.ai import chat_history
 from app.ai.runtime import (
@@ -27,17 +29,36 @@ from app.ai.runtime import (
 )
 from app.ai.schemas import AIScenarioResponse, GraphStepTrace, StockMetric
 from app.core.config import settings
-from app.models.entities import Warehouse
+from app.core.security import UserContext
+from app.domains.procurement.service import decision_day
+from app.models.entities import Listing, SKU, Store, Warehouse
 
 from . import answer_modes, intent, nl2sql
 from .diagnostic import BoundDiagnosticRequest, bind_diagnostic_ir, run_diagnostic
 from .intent_ir import IntentIR, parse_intent_ir
-from .ir_binder import bind_stock_or_restock_ir
+from .ir_binder import _SITES, bind_stock_or_restock_ir
 from .ir_metric_binder import BoundMetricQuery, bind_metric_ir
-from .ir_sql_binder import bind_sql_ir
+from .ir_sql_binder import _scope, bind_sql_ir
 from .specialist_hub import BoundSpecialistRequest, bind_specialist_ir, run_specialist
 from .metrics import requested_stores
-from .planning import sku_codes, warehouse_ids
+from .planning import GUIDANCE, sku_codes, warehouse_ids
+
+_GLOBAL_BRIEF_RE = re.compile(
+    r"经营危机|经营风险|经营隐患|经营晨报|经营早报|经营概览|晨报|"
+    r"(?:隐藏|潜在|潜伏|未发现).{0,6}(?:危机|风险|隐患|问题)|"
+    r"全(?:店|局|盘|站|公司).{0,8}(?:危机|风险|隐患|巡检|排查|体检|概览)|"
+    r"隐患排查|全局风险|最该盯|最头疼|优先关注|重点关注|最该关注",
+    re.I,
+)
+_BRIEF_POLICY_RE = re.compile(
+    r"手册|知识库|制度|SOP|流程|公式|口径|定义|怎么算|如何处理|怎么处理",
+    re.I,
+)
+_PRIORITY_REPORT_RE = re.compile(
+    r"(?:处理|选出|跟进).{0,8}(?:件事|问题|项).*(?:紧急|断货|负责|指标)|"
+    r"(?:今天|经营|公司).*(?:最紧急|最值得|优先处理|优先跟进).{0,8}(?:件事|问题|项|哪些事)",
+    re.I,
+)
 
 _STRIPPED_PARAM_KEYS = frozenset(
     {
@@ -112,15 +133,74 @@ def stock_context_question(
     return " ".join(parts)
 
 
+def build_ir_data_context(db: Session, user: UserContext, *, max_skus: int = 40) -> dict[str, Any]:
+    """Project only visible identifiers. The execution binders still recheck every reference."""
+    limit = max(0, max_skus)
+    with db.no_autoflush:
+        stores = select(Store.id, Store.marketplace, Store.store_code, Store.store_name, Store.currency).where(
+            Store.status == "active", Store.marketplace.in_(_SITES)
+        )
+        if user.role != "admin" and "*" not in user.allowed_store_ids:
+            stores = stores.where(Store.id.in_(user.allowed_store_ids))
+        authorized = [
+            store for store in db.execute(stores.order_by(Store.store_code, Store.id))
+            if user.can_access_store(store.id)
+        ]
+        store_ids = [store.id for store in authorized]
+
+        warehouses = []
+        if user.role == "admin" or user.can_access_module("inventory"):
+            stmt = select(Warehouse.id, Warehouse.code, Warehouse.name, Warehouse.warehouse_type).where(
+                Warehouse.status == "active"
+            ).order_by(Warehouse.code)
+            warehouses = [
+                {"code": wh.code, "name": wh.name, "type": wh.warehouse_type}
+                for wh in db.execute(stmt) if user.can_access_warehouse(wh.id)
+            ]
+
+        skus = []
+        truncated = False
+        if store_ids and (user.role == "admin" or user.can_access_module("catalog")):
+            # Collapse multiple listings/sites before LIMIT. One extra SKU detects truncation.
+            site_flags = [func.max(case((Store.marketplace == site, 1), else_=0)) for site in _SITES]
+            catalog = (
+                select(SKU.sku_code, SKU.title, *site_flags)
+                .join(Listing, Listing.sku_id == SKU.id)
+                .join(Store, Store.id == Listing.store_id)
+                .where(SKU.status == "active", Listing.listing_status == "active", Listing.store_id.in_(store_ids))
+                .group_by(SKU.sku_code, SKU.title)
+                .order_by(SKU.sku_code)
+                .limit(limit + 1)
+            )
+            for code, title, *flags in db.execute(catalog):
+                if len(skus) == limit:
+                    truncated = True
+                    break
+                skus.append({
+                    "sku_code": code,
+                    "title": title,
+                    "sites": [site for site, present in zip(_SITES, flags) if present],
+                })
+
+    return {
+        "business_day": decision_day().isoformat(),
+        "stores": [
+            {"site": s.marketplace, "store_code": s.store_code, "store_name": s.store_name, "currency": s.currency}
+            for s in authorized
+        ],
+        "warehouses": warehouses,
+        "skus": skus,
+        "catalog_truncated": truncated,
+    }
+
+
 def _v4_turns_summary(turns: list[dict]) -> list[dict[str, str]]:
-    summary: list[dict[str, str]] = []
-    for turn in reversed(turns[:4]):
-        question = str(turn.get("question") or "").strip()
-        res = turn.get("result")
-        reply = str(getattr(res, "summary", "") or "").strip() if res is not None else ""
-        if question or reply:
-            summary.append({"question": question, "reply": reply})
-    return summary
+    """Send recent questions in chronological order. Keep answers and bindings server-side."""
+    return [
+        {"question": question[:240]}
+        for turn in reversed(turns[:4])
+        if (question := str(turn.get("question") or "").strip())
+    ]
 
 
 def _v4_restock_question(
@@ -340,6 +420,128 @@ def _apply_v4_metric_ir(
         GraphStepTrace(
             node="v4_intent_ir",
             summary=f"V4 IntentIR(metric/{bound.tool}) 核验通过（{'，'.join(detail_parts) or 'default'}）",
+        ),
+    )
+    return result
+
+
+def _is_global_brief_ir(ir: IntentIR, q: str, params: dict) -> bool:
+    """Identify global operational crisis / morning-brief IntentIRs without hijacking single-SKU diagnostics."""
+    if (
+        ir.is_write_request
+        or ir.task_kind not in {"diagnostic", "fact_query"}
+        or ir.has_condition
+        or ir.condition_threshold_days is not None
+        or ir.filters
+        or ir.group_by
+        or ir.top_n is not None
+        or ir.sql_metrics
+        or params.get("query_mode")
+        or GUIDANCE.search(q)
+        or _BRIEF_POLICY_RE.search(q)
+    ):
+        return False
+    compact = re.sub(r"\s+", "", q)
+    if _PRIORITY_REPORT_RE.search(compact):
+        return False
+    if ir.domains == ["brief"]:
+        return True
+    has_product_scope = bool(
+        ir.sku_codes or ir.product_names or sku_codes(q) or params.get("sku_code")
+    )
+    return (
+        not has_product_scope
+        and len(ir.domains) >= 2
+        and bool(_GLOBAL_BRIEF_RE.search(compact))
+    )
+
+
+def _apply_v4_brief_ir(
+    db: Session,
+    user,
+    params: dict,
+    q: str,
+    ir: IntentIR,
+    *,
+    execute,
+    budget: ExecutionBudget,
+    ir_model: str | None = None,
+) -> AIScenarioResponse | None:
+    """Bind and execute global operational crisis patrol / morning brief (Agent 11)."""
+    if not _is_global_brief_ir(ir, q, params):
+        return None
+
+    try:
+        user.require_scenario("morning_brief")
+    except PermissionError:
+        return intent.local("当前岗位无权查询经营晨报。", denied=True)
+    if not (user.can_view_cost and user.can_view_money):
+        return intent.local("经营晨报需要金额和成本权限。", denied=True)
+
+    def clarify(message: str) -> AIScenarioResponse:
+        reply = intent.local(message)
+        if ir_model:
+            reply.model_used = ir_model
+        reply.graph_trace.insert(
+            0,
+            GraphStepTrace(
+                node="v4_intent_ir",
+                status="clarify",
+                summary=f"V4 IntentIR(brief/{','.join(ir.domains) or 'brief'}) -> {message}",
+            ),
+        )
+        return reply
+
+    # Reconcile page, question and catalog candidates just like the single-domain binders.
+    # Agent 11 accepts store/SKU only. Never silently widen an unresolved filter.
+    try:
+        entities = _scope(db, user, ir, params, q, {})
+    except PermissionError as exc:
+        return intent.local(str(exc), denied=True)
+    except ValueError as exc:
+        return clarify(str(exc))
+    if ir.ambiguities or len(ir.product_names) > 1:
+        return clarify("请明确单个内部 SKU，或去掉商品条件查看全店经营晨报。")
+    if entities["warehouse_id"]:
+        return clarify("经营晨报不支持按仓库筛选，请改按店铺或商品查询。")
+    store_id = entities["store_id"]
+
+    page_days = params.get("sales_window_days")
+    if page_days is not None and type(page_days) is not int:
+        return clarify("请使用整数指定统计天数。")
+    if page_days is not None and ir.sales_window_days is not None and page_days != ir.sales_window_days:
+        return clarify("请指定一个一致的统计周期。")
+    days = page_days if page_days is not None else ir.sales_window_days
+    if days is not None and days not in (7, 14, 30):
+        return clarify("经营晨报支持近 7、14 或 30 天。")
+
+    if blocked := _check_and_consume_read(budget):
+        return blocked
+
+    clean_args = {k: v for k, v in params.items() if k not in _STRIPPED_PARAM_KEYS}
+    if store_id is not None:
+        clean_args["store_id"] = store_id
+    if entities["sku_code"]:
+        clean_args["sku_code"] = entities["sku_code"]
+    if days is not None:
+        clean_args["sales_window_days"] = days
+    clean_args["question"] = q
+
+    result = execute(db, user, clean_args, ("brief", None))
+    if not result.success or result.answer_status == "denied":
+        return result
+
+    scope_parts = []
+    if store_id:
+        scope_parts.append(f"store_id={store_id}")
+    if clean_args.get("sku_code"):
+        scope_parts.append(f"sku_code={clean_args['sku_code']}")
+    scope_parts.append(f"days={days or 7}")
+    result.graph_trace.insert(
+        0,
+        GraphStepTrace(
+            node="v4_intent_ir",
+            summary=f"V4 IntentIR(brief/Agent 11) 核验通过（{'，'.join(scope_parts)}）",
         ),
     )
     return result
@@ -595,6 +797,18 @@ def apply_v4_ir(
         )
         if metric_resp is not None:
             return metric_resp
+        brief_resp = _apply_v4_brief_ir(
+            db,
+            user,
+            params,
+            q,
+            ir,
+            execute=execute,
+            budget=budget,
+            ir_model=ir_model,
+        )
+        if brief_resp is not None:
+            return brief_resp
         diag_resp = _apply_v4_diagnostic_ir(
             db,
             user,
@@ -705,8 +919,6 @@ def _can_defer_cost_denial_for_partial_diagnostic(
     if not codes:
         return False
     if user.role != "admin" and "*" not in user.allowed_store_ids:
-        from app.models.entities import Listing, SKU
-
         for code in codes:
             listed = db.scalar(
                 select(Listing.id)
@@ -773,11 +985,26 @@ def try_handle(
         ):
             return sql_followup
 
+    if budget.reads_exhausted():
+        if deferred_denial:
+            return intent.local(deferred_denial, denied=True)
+        return _budget_exhausted_reply(
+            budget, "read_budget", f"已达到本轮最多 {budget.max_reads} 项只读查询上限，未启动新的查询。"
+        )
+    if not budget.can_ask(mark_blocked=True)[0] or db.new or db.dirty or db.deleted:
+        return intent.local(deferred_denial, denied=True) if deferred_denial else None
     loaded_turns = load_turns()
+    data_context = build_ir_data_context(db, user)
+    # As in intent.predict, release the read connection while waiting for inference.
+    # Leave explicit transactions and savepoints under the caller's control.
+    transaction = db.get_transaction()
+    if transaction and transaction.origin == SessionTransactionOrigin.AUTOBEGIN and not db.in_nested_transaction():
+        db.rollback()
     ir, ir_model, _ = parse_intent_ir(
         q,
         turns_summary=_v4_turns_summary(loaded_turns),
         page_filters=params,
+        data_context=data_context,
     )
     if ir is None:
         return intent.local(deferred_denial, denied=True) if deferred_denial else None

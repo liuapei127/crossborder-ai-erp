@@ -222,6 +222,50 @@ def test_v4_parse_intent_ir_stops_on_exhausted_budget_without_calling_model():
     assert exhausted.model_calls_used() == 0
 
 
+def test_v4_optional_data_context_keeps_legacy_payload_and_parser_guards():
+    question = "追查利润去了哪里"
+    legacy = {"question": question, "turns_summary": [], "page_filters": {}}
+    assert intent_ir._build_ir_payload(question) == legacy
+    assert intent_ir._build_ir_payload(question, data_context=None) == legacy
+    assert intent_ir._build_ir_payload(question, data_context={}) == legacy
+    exhausted = ExecutionBudget(seconds=0)
+    with budget_scope(exhausted):
+        for context in (None, {"business_day": "2026-12-11"}):
+            assert intent_ir.parse_intent_ir(question, data_context=context) == (None, None, "budget_exhausted")
+    assert exhausted.model_calls_used() == 0
+
+
+def test_v4_ir_payload_only_includes_public_typed_catalog_fields():
+    context = {
+        "business_day": "2026-12-11",
+        "role": "admin", "user_id": "u-private", "allowed_store_ids": ["*"],
+        "stores": [
+            {"site": "US", "store_id": "private", "store_code": "AMZ-US", "store_name": "美站",
+             "currency": "USD", "revenue": 2123},
+            {"site": "DE", "store_code": "unexpected"},
+        ],
+        "warehouses": [
+            {"code": "ONT8", "name": "美西仓", "type": "fba_us", "warehouse_id": "private", "on_hand": 93},
+            {"name": {"role": "admin"}}, None,
+        ],
+        "skus": [
+            {"sku_code": "SKU-A100", "title": "收纳架", "sku_id": "private", "unit_cost": 25,
+             "sale_price": 55, "profit": 123, "available": 11, "sites": ["US", "US", "DE", {"cost": 7}]},
+            {"sku_code": {"user_id": "private"}, "title": 100, "sites": "UK"},
+        ],
+        "catalog_truncated": True,
+    }
+    payload = intent_ir._build_ir_payload("收纳架还能卖几天？", data_context=context)
+    assert payload["data_context"] == {
+        "business_day": "2026-12-11",
+        "stores": [{"site": "US", "store_code": "AMZ-US", "store_name": "美站", "currency": "USD"}],
+        "warehouses": [{"code": "ONT8", "name": "美西仓", "type": "fba_us"}],
+        "skus": [{"sku_code": "SKU-A100", "title": "收纳架", "sites": ["US"]}],
+        "catalog_truncated": True,
+    }
+    assert intent_ir._sanitize_data_context({"business_day": "no", "catalog_truncated": 1, "skus": {}}) == {}
+
+
 # ---------------------------------------------------------------------------
 # 5. Stage 1 Slice 2: display names, SQL IntentIR fields, & IR SQL validator
 # ---------------------------------------------------------------------------

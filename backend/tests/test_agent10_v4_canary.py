@@ -1,6 +1,7 @@
 """Deterministic unit tests for V4 Slice 1 canary wiring in orchestrator.py (zero LLM calls)."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 
 from sqlalchemy import create_engine
@@ -80,6 +81,20 @@ def _dummy_response(route: str = "erp_cross_domain") -> AIScenarioResponse:
         confidence=0.9,
         model_used="test-harness",
     )
+
+
+def test_ir_history_keeps_recent_questions_without_past_business_results():
+    response = _dummy_response(route="diagnostic")
+    response.summary = "【演示数据】贡献利润 123.45 USD" * 30
+    turns = [
+        {"question": question, "result": response}
+        for question in (" 如果日销涨15%呢？ ", "如果预算增加20%呢？", "A100 利润与库存综合诊断", "问" * 300, "更早一轮")
+    ]
+    assert v4_router._v4_turns_summary(turns) == [
+        {"question": "问" * 240}, {"question": "A100 利润与库存综合诊断"},
+        {"question": "如果预算增加20%呢？"}, {"question": "如果日销涨15%呢？"},
+    ]
+    assert turns[0]["result"].summary == response.summary
 
 
 def test_canary_flag_off_is_noop() -> None:
@@ -832,5 +847,115 @@ def test_stage3_pure_method_policy_routes_to_knowledge_without_erp_tools() -> No
         )
         assert res_scoped is None
         assert len(calls) == 1
+    finally:
+        db.close()
+
+
+def test_ir_brief_rechecks_product_and_warehouse_candidates_before_reading() -> None:
+    def unexpected_read(*args, **kwargs):
+        raise AssertionError("无效或冲突范围不能扩大为全店晨报")
+
+    budget = ExecutionBudget(seconds=10, max_reads=2)
+    with _make_catalog_session() as db:
+        viewer = replace(_admin(), role="approver", allowed_store_ids=("store-amz-us",),
+                         allowed_warehouse_ids=("wh-fba-us",))
+        for candidates, expected in (
+            ({"product_names": ["不存在的水杯"]}, "clarify"),
+            ({"sku_codes": ["A100"], "sites": ["UK"]}, "denied"),
+            ({"warehouses": ["英国仓"]}, "denied"),
+            ({"warehouses": ["美西仓"]}, "clarify"),
+        ):
+            result = v4_router.apply_v4_ir(
+                db, viewer, {}, "看经营晨报", IntentIR(task_kind="diagnostic", domains=["brief"], **candidates),
+                turns=[], execute=unexpected_read, budget=budget,
+            )
+            assert result is not None and result.answer_status == expected
+        assert budget.reads_used == budget.model_calls_used() == 0
+
+
+def test_global_crisis_and_brief_ir_route_to_brief_without_hijacking_single_sku_diagnostic() -> None:
+    db = _make_catalog_session()
+    admin = _admin()
+    ops = _us_ops()
+    calls: list[tuple] = []
+
+    def fake_execute(_db, _user, params, forced=None):
+        calls.append((params.get("question"), params.get("store_id"), params.get("sales_window_days"), forced))
+        return _dummy_response(route="erp_cross_domain")
+
+    try:
+        # 1. Explicit brief domain -> Agent 11 morning brief
+        budget = ExecutionBudget(seconds=10.0, max_reads=4)
+        ir_brief = IntentIR(task_kind="diagnostic", domains=["brief"])
+        res_brief = v4_router.apply_v4_ir(
+            db,
+            admin,
+            {"question": "找出隐藏的经营危机"},
+            "找出隐藏的经营危机",
+            ir_brief,
+            turns=[],
+            execute=fake_execute,
+            budget=budget,
+            ir_model="qwen:qwen3.8-flash",
+        )
+        assert res_brief is not None and res_brief.answer_status == "answered"
+        assert calls[-1] == ("找出隐藏的经营危机", None, None, ("brief", None))
+        assert "brief/Agent 11" in res_brief.graph_trace[0].summary
+        assert budget.reads_used == 1
+
+        # 2. Defensive safety net: multi-domain diagnostic without SKU on global crisis phrasing -> brief
+        ir_multi_crisis = IntentIR(
+            task_kind="diagnostic",
+            domains=["stock", "sales", "profit", "ads"],
+            sites=["US"],
+            sales_window_days=14,
+        )
+        res_crisis = v4_router.apply_v4_ir(
+            db,
+            admin,
+            {"question": "找出美国站近14天隐藏的经营危机"},
+            "找出美国站近14天隐藏的经营危机",
+            ir_multi_crisis,
+            turns=[],
+            execute=fake_execute,
+            budget=budget,
+            ir_model="qwen:qwen3.8-flash",
+        )
+        assert res_crisis is not None and res_crisis.answer_status == "answered"
+        assert calls[-1] == ("找出美国站近14天隐藏的经营危机", "store-amz-us", 14, ("brief", None))
+        assert budget.reads_used == 2
+
+        # 3. Unauthorized role (no finance/cost for morning_brief) -> 403 denied with zero execution
+        before = len(calls)
+        res_denied = v4_router.apply_v4_ir(
+            db,
+            ops,
+            {"question": "找出隐藏的经营危机"},
+            "找出隐藏的经营危机",
+            ir_brief,
+            turns=[],
+            execute=fake_execute,
+            budget=budget,
+            ir_model="qwen:qwen3.8-flash",
+        )
+        assert res_denied is not None and res_denied.answer_status == "denied"
+        assert len(calls) == before
+
+        # 4. Generic single-SKU "综合诊断" without SKU still clarifies via diagnostic binder
+        ir_plain_diag = IntentIR(task_kind="diagnostic", domains=["profit", "ads", "stock", "restock"])
+        res_diag = v4_router.apply_v4_ir(
+            db,
+            admin,
+            {"question": "综合诊断"},
+            "综合诊断",
+            ir_plain_diag,
+            turns=[],
+            execute=fake_execute,
+            budget=budget,
+            ir_model="qwen:qwen3.8-flash",
+        )
+        assert res_diag is not None and res_diag.answer_status == "clarify"
+        assert "SKU" in res_diag.summary
+        assert len(calls) == before
     finally:
         db.close()

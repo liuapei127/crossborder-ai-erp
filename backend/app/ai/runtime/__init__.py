@@ -22,6 +22,12 @@ from .budget import (
     clamp_remaining_seconds,
     get_active_budget,
 )
+from .observability import (
+    append_local_trace,
+    build_trace_payload,
+    emit_trace,
+    sanitize_text,
+)
 from .runner import (
     HarnessRunner,
     PlannedOutcome,
@@ -45,12 +51,16 @@ __all__ = [
     "ToolCallTracker",
     "active_budget",
     "active_tool_tracker",
+    "append_local_trace",
     "budget_scope",
     "build_read_signature",
+    "build_trace_payload",
     "clamp_remaining_seconds",
+    "emit_trace",
     "get_active_budget",
     "get_active_tool_tracker",
     "is_fixed_condition_plan",
+    "sanitize_text",
     "tool_tracker_scope",
     "verify_user_scope",
 ]

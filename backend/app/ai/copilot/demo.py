@@ -152,12 +152,14 @@ def resolve(db, user, state, code, last, trace):
         raise ValueError('请说明要继续查询的商品和指标。')
     if last.get('topic') and re.fullmatch(r'那?(?:提交前|送审前)?(?:要|需要)?(?:准备|提交)(?:什么|啥|哪些材料)[？?]?', q):
         return '提交需要哪些材料', None, {}, last['topic'] + ' 提交材料'
-    if state.get("intent_hint") == "policy" and not code and re.search(r"手册|知识库|制度|SOP|规范|操作指南", q, re.I):
+    if state.get("intent_hint") == "policy" and not code and not re.search(
+        r"今天|昨日|昨天|本周|上周|本月|最近|近\s*\d+|当前|[英美]国?站|实际|是多少", q
+    ):
         return q, None, {}, None
     for pattern, topic in POLICIES:
         if re.search(pattern, q, re.I) and not re.search(r'多少|近\d|按制度|按规定', q):
             return topic + ' ' + q, None, {}, None
-    if re.search(r'流程|制度|政策|手册|SOP|怎么申请|如何补货|怎么补货|口径|定义|公式|怎么算|什么意思|凭证|质检|报销|年假|考勤|请假|入职|休假|薪资|补贴', q, re.I) or (not short and '是什么' in q and '最头疼' not in q):
+    if re.search(r'流程|制度|政策|手册|SOP|怎么申请|如何补货|怎么补货|口径|定义|公式|怎么算|什么意思|区别|差异|概念|含义|凭证|质检|报销|年假|考勤|请假|入职|休假|薪资|补贴', q, re.I) or (not short and '是什么' in q and '最头疼' not in q):
         return q, code, {}, None
 
     stores = requested_stores(q, state.get('store_id'))

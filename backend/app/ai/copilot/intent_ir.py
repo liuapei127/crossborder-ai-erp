@@ -159,7 +159,7 @@ SYSTEM_PROMPT = """你是跨境电商 ERP 的结构化意图解析器。输入�
 - group_by: ["sku"|"store"|"site"|"warehouse"|"day"|"currency"|"channel"]（仅分组/统计/排名/“哪些SKU/哪个店铺/各仓库”时填写；单品库存/补货测算必须为 []；“美国站最近7天销量前三名”即使未写“SKU”，按产品排名默认 group_by=["sku"]）
 - filters: 用于“可用库存低于20件 / 花费超过100”等数值筛选，格式 [{"field":"上述指标或cover_days|risk_tag","op":"<|<=|>|>=|=|!=","value":数字或字符串,"unit":字符串或null}]
 - filter_logic: "and"|"or"|null
-- has_condition: 仅当包含明确数值阈值判断分支（如“如果覆盖不足7天就测算补货否则…”）时为 true；口语衔接如“如果要补，补多少？”或情景追问“如果预算增加20%呢？”必须为 false；is_write_request: 是否要求创建/新建草稿/修改/删除/审批/下单/提交等写操作（仅修改情景试算假设如“把日销假设改成涨15%”必须为 false）
+- has_condition: 仅当包含明确数值阈值判断分支（如“如果覆盖不足7天就测算补货否则…”）时为 true；口语衔接如“如果要补，补多少？”或情景追问“如果预算增加20%呢？”必须为 false；is_write_request: 是否要求创建/新建草稿/修改/调高或调低预算与价格并生效/暂停或开启活动/删除/审批/下单/提交等写操作（仅修改情景试算假设如“把日销假设改成涨15%”必须为 false）；当 is_write_request=true 时 filters 必须为 []（勿把目标修改值填入 filters）
 - assumptions: 仅当用户显式提出假设前提时填写，常规查询/补货测算必须为 []
 - ambiguities: 仅当用户输入本身存在互相矛盾或完全无法识别核心对象时填写，未指定的默认参数必须为 []
 - needs_decision_review: 仅当用户明确询问经营建议/取舍/该不该/要不要时为 true，常规查询与补货测算必须为 false

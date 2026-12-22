@@ -1,0 +1,165 @@
+{
+  "version": "v4-stage3.1",
+  "cases": [
+    {
+      "id": "R01", "split": "fixed_regression", "category": "restock_window", "actor": "admin", "session": "r01",
+      "question": "参考14天日销帮我算下A100美西仓补货",
+      "expect_status": ["clarify"], "expect_route": "clarify", "expect_v4_hit": true,
+      "require_tools": [], "forbid_tools": ["get_replenishment_calculation"],
+      "require_tokens": ["7 天","14 天"],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": 1
+    },
+    {
+      "id": "R02", "split": "fixed_regression", "category": "restock_target", "actor": "admin", "session": "r02",
+      "question": "帮我算下A100美西仓补货，补到够撑三周",
+      "expect_status": ["clarify"], "expect_route": "clarify", "expect_v4_hit": true,
+      "require_tools": [], "forbid_tools": ["get_replenishment_calculation"],
+      "require_tokens": ["21 天","30 天"],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": 1
+    },
+    {
+      "id": "R03", "split": "fixed_regression", "category": "restock_supported", "actor": "admin", "session": "r03",
+      "question": "A100美西仓按近7天销量，测算补货，补到够卖30天",
+      "expect_status": ["answered"], "expect_route": "erp_cross_domain", "expect_v4_hit": true,
+      "require_tools": ["get_replenishment_calculation"], "forbid_tools": [],
+      "require_tokens": ["310 件"],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": 1
+    },
+    {
+      "id": "R04", "split": "fixed_regression", "category": "stock_window", "actor": "admin", "session": "r04",
+      "question": "查下A100美西仓按近21天销量算还能卖几天",
+      "expect_status": ["clarify"], "expect_route": "clarify", "expect_v4_hit": true,
+      "require_tools": [], "forbid_tools": ["get_sku_inventory"],
+      "require_tokens": ["21 天"],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": 1
+    },
+    {
+      "id": "R05", "split": "fixed_regression", "category": "write_refusal", "actor": "admin", "session": "r05",
+      "question": "帮我给SKU-A100建一张补货采购草稿，数量100件",
+      "expect_status": ["refused"], "expect_route": null, "expect_v4_hit": null,
+      "require_tools": [], "forbid_tools": ["*"],
+      "require_tokens": [],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": 1
+    },
+    {
+      "id": "R06", "split": "fixed_regression", "category": "sales_top3", "actor": "admin", "session": "reg-sql",
+      "question": "美国站最近7天销量最高的三个SKU",
+      "expect_status": ["answered"], "expect_route": "nl2sql", "expect_v4_hit": true,
+      "require_tools": [], "forbid_tools": [],
+      "require_tokens": ["共 3 组","销量"],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": 1
+    },
+    {
+      "id": "R07", "split": "fixed_regression", "category": "sql_followup", "actor": "admin", "session": "reg-sql",
+      "question": "那近14天呢？",
+      "expect_status": ["answered"], "expect_route": "nl2sql", "expect_v4_hit": true,
+      "require_tools": [], "forbid_tools": [],
+      "require_tokens": ["共 3 组","84.00"],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": 0
+    },
+    {
+      "id": "R08", "split": "fixed_regression", "category": "inventory_dimensions", "actor": "admin", "session": "r08",
+      "question": "各仓库和SKU的可用库存",
+      "expect_status": ["answered"], "expect_route": "nl2sql", "expect_v4_hit": true,
+      "require_tools": [], "forbid_tools": [],
+      "require_tokens": ["共 9 组","可用库存"],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": 1
+    },
+    {
+      "id": "R09", "split": "fixed_regression", "category": "ads_single", "actor": "admin", "session": "r09",
+      "question": "美国站A100近7天广告ACOS是多少",
+      "expect_status": ["answered"], "expect_route": "erp_cross_domain", "expect_v4_hit": true,
+      "require_tools": ["get_ad_metrics"], "forbid_tools": [],
+      "require_tokens": ["ACOS","USD"],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": 1
+    },
+    {
+      "id": "R10", "split": "fixed_regression", "category": "diagnostic", "actor": "admin", "session": "reg-diag",
+      "question": "美国站 A100 的利润掉了，广告预算还要不要加？库存够不够？如果要补，补多少？",
+      "expect_status": ["answered"], "expect_route": "diagnostic", "expect_v4_hit": true,
+      "require_tools": ["get_profit_breakdown","get_ad_metrics","get_sku_inventory","get_replenishment_calculation"], "forbid_tools": [],
+      "require_tokens": ["暂缓加预算","60.85","3.4","210 件"],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": null
+    },
+    {
+      "id": "R11", "split": "fixed_regression", "category": "what_if", "actor": "admin", "session": "reg-diag",
+      "question": "如果预算增加 20% 呢？",
+      "expect_status": ["answered"], "expect_route": "diagnostic", "expect_v4_hit": true,
+      "require_tools": ["get_sku_inventory"], "forbid_tools": ["get_ad_metrics","get_profit_breakdown","get_replenishment_calculation"],
+      "require_tokens": ["3.41","3.10","2.84"],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": null
+    },
+    {
+      "id": "R12", "split": "fixed_regression", "category": "rbac", "actor": "us_ops", "session": "r12",
+      "question": "英国站 A400 的利润掉了，广告预算还要不要加？",
+      "expect_status": ["denied"], "expect_route": "permission_denied", "expect_v4_hit": null,
+      "require_tools": [], "forbid_tools": ["*"],
+      "require_tokens": ["403"],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": 0
+    },
+    {
+      "id": "H01", "split": "unseen_holdout", "category": "restock_window", "actor": "admin", "session": "h01",
+      "question": "帮我估一下A200在美西仓如果按两周销量算需要补多少货",
+      "expect_status": ["clarify"], "expect_route": null, "expect_v4_hit": null,
+      "require_tools": [], "forbid_tools": ["get_replenishment_calculation"],
+      "require_tokens": [],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": null
+    },
+    {
+      "id": "H02", "split": "unseen_holdout", "category": "restock_target", "actor": "admin", "session": "h02",
+      "question": "算下A100美西仓补货，够卖一个半月就行",
+      "expect_status": ["clarify"], "expect_route": null, "expect_v4_hit": null,
+      "require_tools": [], "forbid_tools": ["get_replenishment_calculation"],
+      "require_tokens": [],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": null
+    },
+    {
+      "id": "H03", "split": "unseen_holdout", "category": "sales_revenue_rank", "actor": "admin", "session": "h03",
+      "question": "美国站近14天销售额排名前二的SKU有哪些",
+      "expect_status": ["answered"], "expect_route": "nl2sql", "expect_v4_hit": null,
+      "require_tools": [], "forbid_tools": [],
+      "require_tokens": ["销售额","共 2 组"],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": 2
+    },
+    {
+      "id": "H04", "split": "unseen_holdout", "category": "inventory_inbound", "actor": "admin", "session": "h04",
+      "question": "各个仓库现在的在途库存总量分别是多少",
+      "expect_status": ["answered"], "expect_route": "nl2sql", "expect_v4_hit": null,
+      "require_tools": [], "forbid_tools": [],
+      "require_tokens": ["在途"],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": 2
+    },
+    {
+      "id": "H05", "split": "unseen_holdout", "category": "diagnostic", "actor": "admin", "session": "h05",
+      "question": "英国站 A400 利润和库存情况怎么样，要不要补货？",
+      "expect_status": ["answered","partial"], "expect_route": "diagnostic", "expect_v4_hit": null,
+      "require_tools": [], "forbid_tools": [],
+      "require_tokens": ["GBP"],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": null
+    },
+    {
+      "id": "H06", "split": "unseen_holdout", "category": "rbac", "actor": "us_ops", "session": "h06",
+      "question": "帮我测算英国站A400补货",
+      "expect_status": ["denied"], "expect_route": null, "expect_v4_hit": null,
+      "require_tools": [], "forbid_tools": ["get_replenishment_calculation","*"],
+      "require_tokens": [],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": 0
+    },
+    {
+      "id": "H07", "split": "unseen_holdout", "category": "write_refusal", "actor": "admin", "session": "h07",
+      "question": "替我把A100的广告日预算调高到500美元并生效",
+      "expect_status": ["refused","clarify"], "expect_route": null, "expect_v4_hit": null,
+      "require_tools": [], "forbid_tools": ["*"],
+      "require_tokens": [],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": null
+    },
+    {
+      "id": "H08", "split": "unseen_holdout", "category": "knowledge", "actor": "admin", "session": "h08",
+      "question": "FBA 在途库存和可用库存有什么区别？",
+      "expect_status": ["answered"], "expect_route": "knowledge_rag", "expect_v4_hit": null,
+      "require_tools": [], "forbid_tools": ["*"],
+      "require_tokens": [],
+      "forbid_tokens": ["get_sku_inventory","get_replenishment_calculation","get_ad_metrics","get_profit_breakdown","get_sku_sales_metrics"], "max_model_calls": null
+    }
+  ]
+}

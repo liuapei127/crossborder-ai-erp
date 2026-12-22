@@ -283,7 +283,7 @@ def _compile_graph(bound: CopilotContext | None):
             followup = f"{topic} {q}"
             sku = None
         if followup or (not explicit_sku and is_policy) or (procedure and not live) or (
-            state.get("intent_hint") == "policy" and routing.manual_request(q, state, last)
+            state.get("intent_hint") == "policy" and not explicit_sku and not live
         ):
             is_pure_knowledge = True
         if mode:

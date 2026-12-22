@@ -422,6 +422,32 @@ def _apply_v4_diagnostic_ir(
     return result
 
 
+def _is_pure_policy_ir(ir: IntentIR, params: dict) -> bool:
+    """Return True when IntentIR clearly asks a conceptual/policy question with no live entity scope."""
+    return (
+        ir.task_kind == "method_policy"
+        and not ir.is_write_request
+        and not ir.sku_codes
+        and not ir.product_names
+        and not ir.sites
+        and not ir.warehouses
+        and ir.sales_window_days is None
+        and ir.target_cover_days is None
+        and ir.condition_threshold_days is None
+        and not ir.has_condition
+        and not ir.filters
+        and not ir.group_by
+        and not ir.sql_metrics
+        and ir.top_n is None
+        and ir.sort_dir is None
+        and ir.agg is None
+        and not ir.singular_extreme
+        and not params.get("sku_code")
+        and not params.get("store_id")
+        and not params.get("warehouse_id")
+    )
+
+
 def apply_v4_ir(
     db: Session,
     user,
@@ -438,6 +464,38 @@ def apply_v4_ir(
     diagnostic_runner=None,
 ) -> AIScenarioResponse | None:
     """Bind and execute Slice 1 (stock/restock), Slice 2 (SQL), Slice 3 (sales/ads), or Stage 2 diagnostic IntentIR."""
+    if ir.is_write_request:
+        msg = "此入口仅支持只读查询和补货测算，未执行写入或创建草稿。"
+        reply = intent.local(msg, refused=True)
+        if ir_model:
+            reply.model_used = ir_model
+        reply.graph_trace.insert(
+            0,
+            GraphStepTrace(
+                node="v4_intent_ir",
+                status="refused",
+                summary=f"V4 IntentIR({ir.task_kind}/{','.join(ir.domains) or 'none'}) -> {msg}",
+            ),
+        )
+        return reply
+
+    if _is_pure_policy_ir(ir, params):
+        if blocked := _check_and_consume_read(budget):
+            return blocked
+        result = execute(db, user, params, ("policy", None))
+        if not result.success or result.answer_status == "denied":
+            return result
+        if ir_model and result.model_used == "local-router":
+            result.model_used = ir_model
+        result.graph_trace.insert(
+            0,
+            GraphStepTrace(
+                node="v4_intent_ir",
+                summary=f"V4 IntentIR(method_policy/{','.join(ir.domains) or 'policy'}) -> 知识库口径查询",
+            ),
+        )
+        return result
+
     try:
         bound = bind_stock_or_restock_ir(
             db,

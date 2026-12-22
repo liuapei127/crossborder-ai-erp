@@ -44,6 +44,7 @@ from app.ai.rag.deadline import reads
 from app.ai.rag.hybrid_rag import hybrid_rag
 from app.ai.rag.library import catalog, current, search_library, visible
 from app.ai.registry import agent_registry, tool_registry
+from app.ai.runtime.observability import emit_trace
 from app.ai.schemas import AIScenarioResponse
 from app.core.audit import write_audit_log
 from app.ai import meter, streaming
@@ -503,6 +504,16 @@ def _execute_scenario(agent, db, user, scenario_key, params, t0):
         resp.model_audit["elapsed_ms"] = latency_ms
     streaming.preview(resp.summary)
     _record_trace(db, user=user, scenario=scenario_key, input_payload=params, response=resp, latency_ms=latency_ms)
+    try:
+        emit_trace(
+            resp.trace_id,
+            scenario=scenario_key,
+            user_role=user.role,
+            response=resp,
+            latency_ms=latency_ms,
+        )
+    except Exception:
+        pass
     return resp
 
 

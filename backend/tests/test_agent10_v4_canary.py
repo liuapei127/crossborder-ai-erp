@@ -7,7 +7,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app.ai.chat_history import scope_key
-from app.ai.copilot import v4_router
+from app.ai.copilot import intent, v4_router
 from app.ai.copilot.intent_ir import IntentIR
 from app.ai.copilot.orchestrator import _apply_v4_ir, _try_v4_ir_slice1
 from app.ai.runtime.budget import ExecutionBudget, budget_scope
@@ -237,7 +237,7 @@ def test_apply_v4_ir_falls_back_for_method_and_hypothetical() -> None:
     budget = ExecutionBudget(seconds=10.0, max_reads=4)
     try:
         for ir in (
-            IntentIR(task_kind="method_policy", domains=["restock"]),
+            IntentIR(task_kind="method_policy", domains=["restock"], sku_codes=["A100"]),
             IntentIR(task_kind="hypothetical_calc", domains=["stock"]),
             IntentIR(task_kind="fact_query", domains=["sales"], top_n=3, sort_dir="desc"),
         ):
@@ -750,5 +750,87 @@ def test_stage2_diagnostic_denies_unauthorized_store_or_domains() -> None:
         )
         assert denied_domains is not None and denied_domains.answer_status == "denied" and denied_domains.success is False
         assert called == []
+    finally:
+        db.close()
+
+
+def test_stage3_write_refusal_across_domains_and_regex_guard() -> None:
+    db = _make_catalog_session()
+    admin = _admin()
+    executed: list = []
+    try:
+        budget = ExecutionBudget(seconds=10.0, max_reads=4)
+        ir_ads_write = IntentIR(
+            task_kind="fact_query",
+            domains=["ads"],
+            sku_codes=["A100"],
+            is_write_request=True,
+        )
+        res = v4_router.apply_v4_ir(
+            db,
+            admin,
+            {"question": "把A100广告预算调高到500"},
+            "把A100广告预算调高到500",
+            ir_ads_write,
+            turns=[],
+            execute=lambda *a, **kw: executed.append((a, kw)) or _dummy_response(),
+            budget=budget,
+            ir_model="qwen:qwen3.8-flash",
+        )
+        assert res is not None
+        assert res.answer_status == "refused"
+        assert res.route == "unsupported"
+        assert res.graph_trace[0].node == "v4_intent_ir"
+        assert executed == []
+        assert budget.reads_used == 0
+
+        assert intent.WRITE.search("替我把A100的广告日预算调高到500美元并生效") is not None
+        assert intent.WRITE.search("把售价调整为19.9美元") is not None
+        assert intent.WRITE.search("把日销假设改成涨 15%") is None
+    finally:
+        db.close()
+
+
+def test_stage3_pure_method_policy_routes_to_knowledge_without_erp_tools() -> None:
+    db = _make_catalog_session()
+    admin = _admin()
+    calls: list[tuple] = []
+
+    def fake_execute(_db, _user, params, forced=None):
+        calls.append((params.get("question"), forced))
+        return _dummy_response(route="knowledge_rag")
+
+    try:
+        budget = ExecutionBudget(seconds=10.0, max_reads=4)
+        pure_policy = IntentIR(task_kind="method_policy", domains=["stock"])
+        res = v4_router.apply_v4_ir(
+            db,
+            admin,
+            {"question": "安全库存和可用库存有什么区别？"},
+            "安全库存和可用库存有什么区别？",
+            pure_policy,
+            turns=[],
+            execute=fake_execute,
+            budget=budget,
+            ir_model="qwen:qwen3.8-flash",
+        )
+        assert res is not None and res.route == "knowledge_rag"
+        assert calls == [("安全库存和可用库存有什么区别？", ("policy", None))]
+        assert res.graph_trace[0].node == "v4_intent_ir"
+        assert budget.reads_used == 1
+
+        scoped_policy = IntentIR(task_kind="method_policy", domains=["stock"], sku_codes=["A100"])
+        res_scoped = v4_router.apply_v4_ir(
+            db,
+            admin,
+            {"question": "A100的库存口径怎么算？"},
+            "A100的库存口径怎么算？",
+            scoped_policy,
+            turns=[],
+            execute=fake_execute,
+            budget=budget,
+        )
+        assert res_scoped is None
+        assert len(calls) == 1
     finally:
         db.close()

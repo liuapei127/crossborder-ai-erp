@@ -127,8 +127,9 @@ class Settings(BaseSettings):
     ai_rate_limit_per_minute: int = 60
 
     # Optional Observability
+    langfuse_enabled: bool = False
     langfuse_public_key: str = ""
-    langfuse_secret_key: str = ""
+    langfuse_secret_key: str = Field(default="", repr=False)
     langfuse_host: str = "https://cloud.langfuse.com"
 
     def model_label(self, name: str) -> str:

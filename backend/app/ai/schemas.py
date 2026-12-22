@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import Any, Literal
 from pydantic import BaseModel, Field
 
@@ -72,6 +73,13 @@ class SqlResult(BaseModel):
     details: list[CopilotRecordList] = Field(default_factory=list)
 
 
+class StockMetric(StrEnum):
+    AVAILABLE = "available"
+    COVERAGE_DAYS = "coverage_days"
+    INBOUND = "inbound"
+    AVERAGE_AGE = "average_age"
+
+
 class CopilotStock(BaseModel):
     """Only the authorized display fields for this specific record."""
     product: str
@@ -87,6 +95,9 @@ class CopilotStock(BaseModel):
     sales_through: str | None
     business_day: str
     window: int
+    # Unlike stock_levels, the display focus survives a scoped history round trip.
+    active_metric: StockMetric | None = None
+    window_source: Literal["question", "page", "previous_turn", "default", "unknown"] | None = None
 
 
 class CopilotRecord(BaseModel):

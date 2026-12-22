@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.ai import meter
 from app.ai.chat_history import scope_key
 from app.ai.llm import invoke_qwen_text
+from app.ai.runtime.budget import get_active_budget
 from app.ai.schemas import AIScenarioResponse, CopilotRecord, CopilotRecordList
 from app.core.config import settings
 from app.core.security import scheduled_user
@@ -18,7 +19,14 @@ from .offers import QUESTIONS
 from .sql_views import ADS, DIMENSIONS, FINANCE, INVENTORY, SALES, domain, scoped_source
 
 
-PREFIX = re.compile(r"^(?:NL2SQL|SQL问数|数据问数)\s*[：:]?\s*", re.I)
+PREFIX = re.compile(r"^(?:NL2SQL|SQL问数|数据问数)\s*[：:]?\s*|^SQL\s*[：:]\s*", re.I)
+
+
+class _BudgetExhausted(Exception):
+    def __init__(self, code: str, reason: str) -> None:
+        super().__init__(reason)
+        self.code = code
+        self.reason = reason
 
 
 _OTHER_INTENT = re.compile(
@@ -130,7 +138,14 @@ def generate_sql(question, view):
         prompt += "广告订单数用 SUM(orders)，点击数用 SUM(clicks)，按日期排名用 GROUP BY day 和 LIMIT。"
     if view == SALES:
         prompt += "销量用 SUM(quantity)，销售额用 SUM(revenue)，已发货件数用 SUM(shipped)。"
-    sql, model = invoke_qwen_text(prompt, question, fast=True, timeout=12, fallback_text="")
+    active_budget = get_active_budget()
+    timeout = 12.0
+    if active_budget is not None:
+        can_ask, stop_code, budget_reason = active_budget.can_ask(mark_blocked=True)
+        if not can_ask:
+            raise _BudgetExhausted(stop_code or "time_budget", budget_reason)
+        timeout = active_budget.call_timeout(cap=12.0)
+    sql, model = invoke_qwen_text(prompt, question, fast=True, timeout=timeout, fallback_text="")
     if not sql or model.startswith("deterministic-fallback"):
         if settings.channel_status in {"bailian", "bailian_demo", "mock"}:
             raise ValueError("模型暂时不可用，未执行 SQL，请稍后重试或使用普通问答。")
@@ -229,9 +244,32 @@ def _details(reader, view, source, rows):
     return result
 
 
+def _budget_stopped_response(view, period: str, code: str, reason: str) -> AIScenarioResponse:
+    return AIScenarioResponse(
+        scenario="global_copilot",
+        route="nl2sql",
+        agent_id="Agent 10",
+        owner="core",
+        answer_status="clarify",
+        summary=f"【演示数据】{reason}，未执行只读统计查询，请稍后重试。",
+        data_as_of=period,
+        model_used="local-budget",
+        confidence=0.0,
+        limitations=[f"{reason}，未启动数据库只读查询。"],
+        graph_trace=[
+            dict(node="authorize_view", summary=f"按当前岗位与授权范围限定{view.title}"),
+            dict(node="budget_guard", status="fallback", summary=f"{reason}（{code}），停止继续执行"),
+        ],
+    )
+
+
 def answer(db, user, params, question, *, logical=None):
     question = normalize_question(question)
     view = domain(question, user)
+    active_budget = get_active_budget()
+    if active_budget is not None and active_budget.time_exhausted():
+        return _budget_stopped_response(view, "未执行", "time_budget", "已达到本轮时间预算")
+    details_skipped_by_budget = False
     try:
         source, period, named_sku = scoped_source(db, user, view, question, params)
         db.rollback()  # Release the read connection while waiting for inference.
@@ -252,11 +290,19 @@ def answer(db, user, params, question, *, logical=None):
                 # This product is already bound in the source. Do not prompt for
                 # a second catalog lookup or an unsupported WHERE clause.
                 translation = "按仓库统计可用库存"
+        semantic_mismatch: list[str] = []
         for attempt in range(2):
             if logical is None:
+                active_budget = get_active_budget()
+                if active_budget is not None and active_budget.time_exhausted():
+                    return _budget_stopped_response(
+                        view, period, "time_budget", "已达到本轮时间预算，未重生成只读查询" if attempt else "已达到本轮时间预算"
+                    )
                 token = meter.phase.set("只读查询校验后重新生成" if attempt else "解析统计条件与生成只读查询")
                 try:
                     sql, model = generate_sql(translation, view)
+                except _BudgetExhausted as exc:
+                    return _budget_stopped_response(view, period, exc.code, exc.reason)
                 finally:
                     meter.phase.reset(token)
             try:
@@ -266,14 +312,38 @@ def answer(db, user, params, question, *, logical=None):
                 # or pass it to a database. Scope errors and stored queries never retry.
                 if logical is not None or attempt or not model.startswith(("mock:", "qwen:")):
                     raise
+                active_budget = get_active_budget()
+                if active_budget is not None:
+                    can_ask, stop_code, budget_reason = active_budget.can_ask(mark_blocked=True)
+                    if not can_ask:
+                        return _budget_stopped_response(
+                            view, period, stop_code or "time_budget", f"{budget_reason}，未重生成只读查询"
+                        )
                 translation = (question + "\n请按原有范围重新生成完整 SELECT，列出全部分组字段和指标，"
                                "不使用别名或 WHERE。排序与 HAVING 使用同一聚合表达式。")
                 continue
+            from app.ai.runtime.goals import validate_sql_against_goal
+
+            ok_goal, semantic_mismatch = validate_sql_against_goal(question, canonical, view_name=view.name)
+            if not ok_goal:
+                if logical is None and not attempt and model.startswith(("mock:", "qwen:")):
+                    active_budget = get_active_budget()
+                    if active_budget is None or active_budget.can_ask(mark_blocked=True)[0]:
+                        translation = (
+                            question
+                            + "\n上次生成的 SQL 与业务要求不一致："
+                            + "；".join(semantic_mismatch)
+                            + "。请重新生成完全匹配分组、指标、排序依据、方向、Top N 和筛选阈值的 SELECT。"
+                        )
+                        continue
             break
         if view == INVENTORY and (threshold := _STOCK_THRESHOLD.fullmatch(question)):
             expected = f"SELECT sku, SUM(available) FROM inventory GROUP BY sku HAVING SUM(available) < {threshold[1]}"
             if ''.join(canonical.split()).lower() != ''.join(expected.split()).lower():
                 raise ValueError("未执行查询。生成的查询与要求的 SKU 分组或库存阈值不一致。")
+        active_budget = get_active_budget()
+        if active_budget is not None and active_budget.time_exhausted():
+            return _budget_stopped_response(view, period, "time_budget", "已达到本轮时间预算")
         # Do not return data to a user whose grants changed during inference.
         with Session(db.get_bind(), autoflush=False) as reader:
             if reader.get_bind().dialect.name == "mysql":
@@ -281,8 +351,37 @@ def answer(db, user, params, question, *, logical=None):
             current = scheduled_user(user.user_id, reader)
             if scope_key(current) != scope_key(user):
                 raise PermissionError("授权已变化，请刷新后重新查询。")
+            if semantic_mismatch:
+                detail = "；".join(semantic_mismatch)
+                missing_label = f"{view.title}（{question[:40]}）"
+                return AIScenarioResponse(
+                    scenario="global_copilot",
+                    route="nl2sql",
+                    agent_id="Agent 10",
+                    owner="core",
+                    answer_status="partial",
+                    summary=f"【演示数据】{view.title}生成的查询与要求不一致（{detail}），未展示错误结果，请重新查询或明确指标与排序条件。",
+                    data_as_of=period,
+                    model_used=model,
+                    confidence=0.0,
+                    missing_items=[missing_label],
+                    limitations=[f"语义校验未通过：{detail}。", view.note],
+                    graph_trace=[
+                        dict(node="authorize_view", summary=f"按当前岗位与授权范围限定{view.title}"),
+                        dict(node="nl2sql", summary="重新编译已校验的统计结构" if logical is not None else f"{model} 生成查询"),
+                        dict(node="validate_sql", status="fallback", summary=f"SQL 与业务目标不一致：{detail}"),
+                    ],
+                )
+            active_budget = get_active_budget()
+            if active_budget is not None and active_budget.time_exhausted():
+                return _budget_stopped_response(view, period, "time_budget", "已达到本轮时间预算")
             rows = reader.execute(stmt).all()
-            details = _details(reader, view, source, rows[:MAX_ROWS])
+            active_budget = get_active_budget()
+            if active_budget is not None and active_budget.time_exhausted():
+                details = []
+                details_skipped_by_budget = True
+            else:
+                details = _details(reader, view, source, rows[:MAX_ROWS])
     except SQLAlchemyError:
         db.rollback()
         raise ValueError("只读查询未完成，请缩小查询范围后重试。") from None
@@ -302,16 +401,22 @@ def answer(db, user, params, question, *, logical=None):
         notes.append("按" + "、".join(DIMENSIONS[c] for c in view.required) + "分别汇总和排名。")
     if truncated:
         notes.append(f"结果超过 {MAX_ROWS} 行，请缩小范围。")
+    if details_skipped_by_budget:
+        notes.append("已达到本轮时间预算，跳过来源明细查询，仅保留已完成汇总结果。")
+    trace_steps = [
+        dict(node="authorize_view", summary=f"按当前岗位与授权范围限定{view.title}"),
+        dict(node="nl2sql", summary="重新编译已校验的统计结构" if logical is not None else f"{model} 生成查询"),
+        dict(node="validate_sql", summary="已校验单条只读聚合 SQL、字段和分组"),
+        dict(node="query", summary=summary),
+    ]
+    if details_skipped_by_budget:
+        trace_steps.append(dict(node="budget_guard", status="fallback", summary="时间预算耗尽，跳过来源明细查询"))
     return AIScenarioResponse(
         scenario="global_copilot", route="nl2sql", agent_id="Agent 10", owner="core",
-        answer_status="partial" if not count or truncated else "answered", summary=summary, data_as_of=period,
+        answer_status="partial" if not count or truncated or details_skipped_by_budget else "answered",
+        summary=summary, data_as_of=period,
         model_used=model, limitations=notes, sql_result=dict(sql=canonical, columns=columns, rows=values, details=details),
-        graph_trace=[
-            dict(node="authorize_view", summary=f"按当前岗位与授权范围限定{view.title}"),
-            dict(node="nl2sql", summary="重新编译已校验的统计结构" if logical is not None else f"{model} 生成查询"),
-            dict(node="validate_sql", summary="已校验单条只读聚合 SQL、字段和分组"),
-            dict(node="query", summary=summary),
-        ],
+        graph_trace=trace_steps,
         evidence=[dict(source_type="erp_table", source_id=view.name, metric=view.title,
                        time_range=period, value=count, unit="组")],
     )

@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
+from app.ai.runtime.audit import active_tool_tracker
 from app.core.security import UserContext
 
 
@@ -67,7 +68,10 @@ class ToolRegistry:
         if name not in self._tools:
             raise KeyError(f"工具不在白名单中: {name}")
         tool = self._tools[name]
-        return tool.fn(db=db, user=user, **kwargs)
+        tracker = active_tool_tracker.get()
+        if tracker is None:
+            return tool.fn(db=db, user=user, **kwargs)
+        return tracker.track(name, lambda: tool.fn(db=db, user=user, **kwargs))
 
     def list_metadata(self) -> list[dict[str, Any]]:
         return [

@@ -137,15 +137,24 @@ class AdFacts:
         self.end = db.scalar(latest)
         self.facts = defaultdict(Totals)
         self.sources = set()
-        if scoped_end and self.end is None:
+        # 单查与混查使用同一批已授权的演示活动。仅周额分摊可在无日报时提供演示截止日。
+        extras = {}
+        if (settings.demo_mode and self.end in (None, DEMO_END) and "store-amz-us" in ids
+                and currency in (None, "USD") and attribution_window in (None, "7d_click")):
+            extras = {
+                cid: DEMO_EXTRA[cid] for cid, (c, _, _) in self.campaigns.items()
+                if cid in DEMO_EXTRA and c.store_id == "store-amz-us" and c.currency == "USD"
+                and c.ad_type == cid[4:6].upper()
+            }
+        if scoped_end and self.end is None and not extras:
             self.date_range = None
             return
         self.end = self.end or DEMO_END
         self.start = self.end - timedelta(days=days - 1)
         self.date_range = f"{self.start} ~ {self.end}"
-        self._load(db, ids, currency, attribution_window)
+        self._load(db, ids, currency, attribution_window, extras)
 
-    def _load(self, db, ids, currency, attribution_window):
+    def _load(self, db, ids, currency, attribution_window, extras):
         stmt = select(AdDailyFact).where(
             AdDailyFact.store_id.in_(ids), AdDailyFact.campaign_id.in_(self.campaigns.keys()),
             AdDailyFact.fact_date.between(self.start - WEEK, self.end))
@@ -170,20 +179,16 @@ class AdFacts:
                     self.sources.add("V2.14 SP")
             self.facts[c.id, f.currency, f.attribution_window, f.fact_date].add(
                 Totals(spend, sales, f.clicks, f.orders, f.clicks * (150 + f.fact_date.weekday() * 9)))
-        if (settings.demo_mode and self.end == DEMO_END and currency in (None, "USD")
-                and attribution_window in (None, "7d_click")):
-            for cid, totals in DEMO_EXTRA.items():
-                if cid not in self.campaigns or any(k[0] == cid for k in self.facts):
-                    continue
-                c = self.campaigns[cid][0]
-                if c.store_id != "store-amz-us" or c.currency != "USD" or c.ad_type != cid[4:6].upper():
-                    continue
-                self.sources.add(f"V2.14 {c.ad_type} 周额分摊")
-                for i in range(7):
-                    day = self.end - timedelta(days=6-i)
-                    self.facts[cid, c.currency, "7d_click", day] = Totals(
-                        Decimal(split(totals[0] * 100, i, 7)) / 100, Decimal(split(totals[1] * 100, i, 7)) / 100,
-                        *(split(v, i, 7) for v in totals[2:]))
+        for cid, totals in extras.items():
+            if any(k[0] == cid for k in self.facts):
+                continue
+            c = self.campaigns[cid][0]
+            self.sources.add(f"V2.14 {c.ad_type} 周额分摊")
+            for i in range(7):
+                day = self.end - timedelta(days=6-i)
+                self.facts[cid, c.currency, "7d_click", day] = Totals(
+                    Decimal(split(totals[0] * 100, i, 7)) / 100, Decimal(split(totals[1] * 100, i, 7)) / 100,
+                    *(split(v, i, 7) for v in totals[2:]))
 
     def metric_rows(self, aggregate=False):
         groups = defaultdict(Totals)

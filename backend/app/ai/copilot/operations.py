@@ -8,8 +8,15 @@ from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import select
 
+from app.ai.copilot.conditions import ATOM
 from app.ai.copilot.metrics import requested_stores
+from app.ai.copilot.observations import stock_level
+from app.ai.copilot.phrasing import request_body
 from app.ai.copilot.planning import sku_codes, warehouse_ids
+from app.ai.copilot.product_context import ProductSet, inspection_groups, read_inventory_group
+from app.ai.copilot.stock_selection import (
+    HOLD_FIELDS, inspection_expression, inspection_predicate, stock_candidate, strip_display_suffix,
+)
 from app.ai.registry import tool_registry
 from app.ai.schemas import AIScenarioResponse, CopilotRecord, CopilotRecordList
 from app.core.security import UserContext
@@ -40,12 +47,14 @@ def reader(key, title, pattern, module, *, cost=False, scopes=""):
         @tool_registry.register(
             name="copilot_" + key, owner="core", domain=module or "core", description=title, mode="read_only"
         )
-        def read(db, user, question, sku_code=None, store_id=None, warehouse_id=None, ref_ids=None):
+        def read(db, user, question, sku_code=None, store_id=None, warehouse_id=None, ref_ids=None,
+                 inspection_set=None):
             if module:
                 user.require_module_access(module)
             if cost and not (user.can_view_cost and user.can_view_money):
                 raise PermissionError("当前岗位无成本和金额查看权限。")
-            ctx = Query(db, user, question, sku_code, store_id, warehouse_id, ref_ids=ref_ids)
+            ctx = Query(db, user, question, sku_code, store_id, warehouse_id, ref_ids=ref_ids,
+                        inspection_set=inspection_set)
             ctx.validate(spec)
             fn(ctx)
             return ctx.result(spec)
@@ -71,6 +80,9 @@ class Query:
     partial: bool = False
     product: m.SKU | None = None
     ref_ids: tuple[str, ...] | None = None
+    stock_levels: list[dict] = field(default_factory=list)
+    inspection_set: ProductSet | None = None
+    missing_items: list[str] = field(default_factory=list)
 
     @property
     def stores(self):
@@ -148,10 +160,14 @@ class Query:
             self.notes.append(f"已列出前 10 条，其余 {len(rows) - 10} 条可到对应模块查看。")
         return rows[:10]
 
-    def record(self, source, module, tab, ref_id, title, detail, *, currency=None, store=None, warehouse=None):
+    def record(self, source, module, tab, ref_id, title, detail, *, currency=None, store=None, warehouse=None,
+               balance=None):
         row = CopilotRecord(module=module, tab=tab, ref_id=ref_id, title=title, detail=detail,
                             currency=currency, store_id=store or self.store, warehouse_code=warehouse)
+        before = len(self.records)
         self.fact(source, ref_id, f"{title} · {detail}", currency=currency, row=row)
+        if balance is not None and len(self.records) > before:
+            self.stock_levels.append(stock_level(balance, inspection=True))
 
     def result(self, spec):
         if not self.lines and not self.records and not self.partial:
@@ -163,6 +179,7 @@ class Query:
         rows = [f"{i}. {row.title} · {row.detail}" for i, row in enumerate(self.records, 1)]
         return AIScenarioResponse(
             record_list=records,
+            stock_levels=self.stock_levels,
             scenario="global_copilot",
             agent_id="Agent 10",
             owner="core",
@@ -170,6 +187,7 @@ class Query:
             summary="【演示数据】" + spec.title + "\n" + "\n".join([*self.lines, *rows, *self.notes]),
             evidence=self.evidence,
             limitations=self.notes,
+            missing_items=self.missing_items,
             answer_status="partial" if self.partial else "answered",
             data_as_of=self.day.isoformat(),
             confidence=(0.55 if self.evidence else 0) if self.partial else 0.95,
@@ -178,13 +196,56 @@ class Query:
                 dict(
                     node="tool:copilot_" + spec.key,
                     status="partial" if self.partial else "ok",
-                    summary=spec.title,
+                    summary=self.missing_items[0] if self.missing_items else spec.title,
                 )
             ],
         )
 
 
-def scope(q, params, previous):
+_HOLD = r"(?:没?有|没|无)?(?:待检|次品|预留)(?:数量|库存|品|量)?(?:(?:为|是|等于|=)[零0])?"
+_WHICH = r"(?:哪些|哪几款|哪几个)(?:商品|产品|仓库|SKU)?"
+INSPECTION_FOLLOW = re.compile(
+    rf"^(?:(?:其中|(?:刚才|上轮|上次|上述)?(?:这些|那些|这批|这组)(?:商品|产品|仓库|SKU)?[里中]?)"
+    rf"[，,]?{_WHICH}(?:还|也|同时|都)*|{_WHICH}(?:还|也|同时)+)"
+    rf"{_HOLD}(?:(?:和|以及|及|或者?|、|并且|且|同时){_HOLD})*(?:呢|呀|啊|吗)?[？?。！!]*$", re.I
+)
+INSPECTION_REFRESH = re.compile(
+    r"(?:重新|再)?按(?:上次|上轮|刚才|原来)的?(?:待检|库存)?(?:筛选)?条件(?:重新|再)?(?:查|查询|筛选)(?:一遍|一下)?[。？?]?"
+)
+_QUANTITY_FOLLOW = re.compile(
+    rf"^(?:(?:其中|上述|(?:刚才|上轮|上次)?(?:这些|那些|这批|这组))(?:商品|产品|仓库|SKU)?[里中]?[，,]?"
+    rf"(?:{_WHICH})?(?:还|也|同时|都)*|{_WHICH}(?:还|也|同时)+|还有|仍有)"
+    r"(?:只看|筛选|有|没有|无|仍有)*(?=次品|待检|预留|在途|可用|可售|库存)", re.I
+)
+
+
+def inspection_quantity_reference(question):
+    """Keep explicit comparisons on a referenced set ahead of aggregate SQL."""
+    text = strip_display_suffix(request_body(question))
+    return bool(_QUANTITY_FOLLOW.match(text) and ATOM.search(text))
+
+
+def inspection_reference(question):
+    """Identify a fixed-set request before interpreting individual quantities."""
+    text = strip_display_suffix(re.sub(r"\s+", "", request_body(question)))
+    return bool(INSPECTION_FOLLOW.fullmatch(text) or inspection_quantity_reference(text))
+
+
+def inspection_refresh_question(prior):
+    """Reapply a standalone predicate, never replay a template from a nested selection."""
+    rule = prior.get("inspection_rule")
+    if (not prior.get("inspection_pairs") or not rule
+            or not (rule.get("expression") or rule.get("fields"))
+            or any(name not in HOLD_FIELDS for name in rule.get("fields", []))):
+        raise ValueError("上次没有可独立重查的完整待检筛选，请重新说明查询条件。")
+    if rule.get("expression"):
+        return "只看满足" + rule["expression"] + "的商品"
+    joiner = "或" if rule["either"] else "和"
+    zeros = rule.get("zero_fields", rule["fields"] if rule["zero"] else [])
+    return "只看" + joiner.join(("没有" if name in zeros else "有") + name for name in rule["fields"]) + "库存的商品"
+
+
+def scope(q, params, previous, *, collection=False):
     stores = requested_stores(q, params.get("store_id"))
     whs = warehouse_ids(q)
     if params.get("warehouse_id"):
@@ -193,6 +254,17 @@ def scope(q, params, previous):
     selected = (params.get("sku_code") or "").strip().upper()
     if selected and not (codes and re.search("换|那.*呢", q)):
         codes.add("SKU-" + selected if re.fullmatch(r"A\d{3}", selected) else selected)
+    if not collection and inspection_reference(q):
+        prior = previous.get("demo_scope") or {}
+        filters = prior.get("filters")
+        if (prior.get("domain") != "inspection" or not isinstance(filters, dict)
+                or not filters or not prior.get("inspection_pairs")):
+            raise ValueError("上轮待检清单缺失、已过期或不完整，请重新查询后再筛选。")
+        for key, values in (("store_id", stores), ("warehouse_id", whs), ("sku_code", codes)):
+            if filters.get(key) is not None and not isinstance(filters[key], str):
+                raise ValueError("原筛选条件已失效，请重新查询待检库存。")
+            if filters.get(key):
+                values.add(filters[key])
     if max(len(stores), len(whs), len(codes)) > 1:
         raise ValueError("请一次选择一个商品、店铺和仓库，核对文字与所选条件是否一致。")
     if re.search(r"日本|德国|加拿大|法国|澳洲|澳大利亚|[日德法加澳]站|[日德法加澳]仓", q):
@@ -237,46 +309,77 @@ def drafts(c):
     c.notes.append("不含普通待办和独立的 Listing 审核。")
 
 
+def _inspection_rows(rows, warehouse, codes, sku=None):
+    """Enforce the authorized group again on the fresh inventory response."""
+    if codes is None:
+        return [row for row in rows if (not sku or row["sku_code"] == sku)
+                and (not warehouse or row["warehouse_id"] == warehouse)]
+    scoped = [row for row in rows if row["warehouse_id"] == warehouse and row["sku_code"] in codes]
+    if not codes or {row["sku_code"] for row in scoped} != codes:
+        raise ValueError("上轮商品与仓库的对应关系已变化，请重新查询待检库存。")
+    return scoped
+
+
 @reader(
     "inspection",
     "待检与不可售库存",
-    r"待检(?:品|区|库存|数量|有|多少|几件)|(?:多少|还有|剩|库存).*待检|次品库存|预留库存|待检[？?。]?$",
+    r"待检(?:品|区|库存|数量|有|多少|几件)|(?:多少|还有|剩|库存).*待检|次品库存|预留库存|待检[？?。]?$"
+    rf"|{INSPECTION_FOLLOW.pattern}",
     "inventory",
     scopes="swp",
 )
 def inspection(c):
-    items = tool_registry.invoke(
-        "get_sku_inventory",
-        db=c.db,
-        user=c.user,
-        sku_code=c.sku,
-        warehouse_id=c.wh,
-        store_id=c.store,
-        decision_date=c.day,
-    )["items"]
+    predicate = inspection_predicate(c.q)
+    expression = inspection_expression(predicate)[1] if predicate.get("expression") else None
+    if inspection_quantity_reference(c.q) and not expression:
+        raise ValueError("无法确认本轮库存数量条件，请明确指标和数量。")
+    if inspection_reference(c.q) and not c.inspection_set:
+        raise ValueError("请重新查询待检库存后再筛选。")
+    if c.inspection_set:
+        groups = inspection_groups(c.db, c.user, c.inspection_set, c.sku, c.store, c.wh)
+    else:
+        groups = {(c.store, c.wh): None}
+    items = []
     visible = set(c.db.scalars(select(m.Listing.sku_id).where(m.Listing.store_id.in_(c.stores))))
     full_scope = not c.store and (c.user.role == "admin" or "*" in c.user.allowed_store_ids)
-    fields = [k for text, k in (("待检", "inspection_hold"), ("次品", "damaged"), ("预留", "reserved")) if text in c.q]
-    filtered = fields and re.search("哪些|哪几|仅看|只看|列出|筛选", c.q)
+    for index, ((store, warehouse), codes) in enumerate(groups.items()):
+        selection = {"sku_codes": tuple(sorted(codes))} if codes and not c.sku else {"sku_code": c.sku}
+        report, stop = read_inventory_group(
+            c.db, c.user, nested_first=index == 0, warehouse_id=warehouse,
+            store_id=store, decision_date=c.day, **selection,
+        )
+        if stop:
+            gap = f"{stop}，待检库存还有 {len(groups) - index} 组未核实。"
+            c.missing_items.append(gap)
+            c.missing(gap)
+            break
+        items.extend(_inspection_rows(report["items"], warehouse, codes, c.sku))
+
+    def quantity(row, key):
+        return f"{row[key]} 件" if row.get(key) is not None else "未知"
+
     for row in items:
         if (not full_scope and row["sku_id"] not in visible) or not c.user.can_access_warehouse(
             row["warehouse_id"]
         ):
             continue
-        if filtered:
-            positive = [row[k] > 0 for k in fields]
-            if re.search("没有|为零|为0", c.q):
-                positive = [not flag for flag in positive]
-            if not (any(positive) if "或" in c.q else all(positive)):
+        if expression:
+            row = stock_candidate(row, expression)
+            if row is None:
+                continue
+            matches, _ = expression.evaluate(row)
+            if matches is None:
+                c.missing("部分分仓缺少筛选数量，不能按零库存处理。")
+            if not matches:
                 continue
         c.record(
             "inventory_balances", "inventory", "balances", row["sku_code"],
             f"{row['warehouse_code']} · {row['sku_code']}",
-            f"待检 {row['inspection_hold']} 件，"
-            f"次品 {row['damaged']} 件，预留 {row['reserved']} 件，可用 {row['available']} 件。",
-            warehouse=row["warehouse_code"],
+            f"待检 {quantity(row, 'inspection_hold')}，次品 {quantity(row, 'damaged')}，"
+            f"预留 {quantity(row, 'reserved')}，可用 {quantity(row, 'available')}。",
+            warehouse=row["warehouse_code"], balance=row,
         )
-    if filtered and not c.records and items:
+    if expression and not c.records and items and not c.partial:
         c.fact("inventory_balances", "匹配分仓", "未找到符合条件的分仓库存。")
     if c.records:
         c.notes.append("待检和次品均不计入可用库存。")

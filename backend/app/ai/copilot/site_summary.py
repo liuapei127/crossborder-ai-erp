@@ -7,7 +7,10 @@ import re
 from sqlalchemy import select
 
 from app.ai.registry import tool_registry
+from app.ai.runtime.budget import get_active_budget
+from app.ai.runtime.runner import verify_user_scope
 from app.ai.schemas import AIScenarioResponse
+from app.core.security import scheduled_user
 from app.domains.finance_rma.profit import EXCLUDED, FORMULA, profit_of
 from app.domains.procurement.service import decision_day
 from app.models.entities import Store
@@ -71,31 +74,73 @@ def answer(db, user, q, params, period):
 
     order_tool = "get_store_order_totals"
     profit_tool = "get_profit_breakdown"
+    active_budget = get_active_budget()
+    if active_budget is not None:
+        if active_budget.time_exhausted() or active_budget.reads_exhausted():
+            stop_code = "time_budget" if active_budget.time_exhausted() else "read_budget"
+            reason = (
+                "已达到本轮时间预算，未启动站点汇总查询，请稍后重试。"
+                if stop_code == "time_budget"
+                else f"已达到本轮最多 {active_budget.max_reads} 项只读查询上限，未启动站点汇总查询。"
+            )
+            missing = ["有效订单", "贡献利润"] if with_profit else ["有效订单"]
+            return AIScenarioResponse(
+                scenario="global_copilot",
+                agent_id="Agent 10",
+                owner="core",
+                route="erp_cross_domain",
+                model_used="local-budget",
+                answer_status="clarify",
+                summary=f"【演示数据】{reason}",
+                confidence=0.0,
+                data_as_of=str(end),
+                missing_items=missing,
+                limitations=[reason],
+                graph_trace=[dict(node="budget_guard", status="fallback", summary=f"{reason}（{stop_code}）")],
+            )
+        active_budget.consume_read()
     orders = tool_registry.invoke(order_tool, db=db, user=user, start=start, end=end, store_id=sid)
     sales = defaultdict(lambda: [0, 0, Decimal(0)])
     profits = defaultdict(Decimal)
     uncertain = set()
+    profit_skipped_code: str | None = None
+    profit_skipped_reason = ""
     trace = [dict(node="tool:" + order_tool, status="ok", summary=f"{span} 按有效订单去重并汇总件数、销售额")]
     for row in orders:
         values = sales[group(row["store_id"], row["currency"])]
         for i, key in enumerate(("orders", "units", "sales")):
             values[i] += row[key]
     if with_profit:
-        ledger = tool_registry.invoke(profit_tool, db=db, user=user, days=days, as_of=end, store_id=sid)
-        for row in ledger["items"]:
-            if "本期无入账记录" in row["issues"]:
-                continue
-            key = group(row["store_id"], row["currency"])
-            profits[key] += profit_of({k: Decimal(v) for k, v in row["periods"]["current"].items()})
-            if any(issue.startswith("本期") for issue in row["issues"]):
-                uncertain.add(key)
-        trace.append(dict(node="tool:" + profit_tool, status="ok", summary=f"{span} 按同一期间汇总已入账贡献利润"))
+        active_budget = get_active_budget()
+        if active_budget is not None and (active_budget.time_exhausted() or active_budget.reads_exhausted()):
+            verify_user_scope(db, user, load_user=scheduled_user)
+            profit_skipped_code = "time_budget" if active_budget.time_exhausted() else "read_budget"
+            profit_skipped_reason = (
+                "已达到本轮时间预算，未执行贡献利润查询，仅保留已完成订单汇总。"
+                if profit_skipped_code == "time_budget"
+                else f"已达到本轮最多 {active_budget.max_reads} 项只读查询上限，未执行贡献利润查询，仅保留已完成订单汇总。"
+            )
+            trace.append(
+                dict(node="budget_guard", status="fallback", summary=f"{profit_skipped_reason}（{profit_skipped_code}）")
+            )
+        else:
+            if active_budget is not None:
+                active_budget.consume_read()
+            ledger = tool_registry.invoke(profit_tool, db=db, user=user, days=days, as_of=end, store_id=sid)
+            for row in ledger["items"]:
+                if "本期无入账记录" in row["issues"]:
+                    continue
+                key = group(row["store_id"], row["currency"])
+                profits[key] += profit_of({k: Decimal(v) for k, v in row["periods"]["current"].items()})
+                if any(issue.startswith("本期") for issue in row["issues"]):
+                    uncertain.add(key)
+            trace.append(dict(node="tool:" + profit_tool, status="ok", summary=f"{span} 按同一期间汇总已入账贡献利润"))
 
     keys = set(sales) | set(profits) | {group(s.id, s.currency) for s in stores.values()}
     headers = [dimension, "币种", "订单数", "销售件数", "销售额"] + (["贡献利润"] if with_profit else [])
     lines = [f"【演示数据】{span} · 按{dimension}统计", "", "| " + " | ".join(headers) + " |",
              "| " + " | ".join(["---"] * len(headers)) + " |"]
-    evidence, notes = [], []
+    evidence, notes, missing_items = [], [], []
     for key in sorted(keys, reverse=True):
         name, currency = key
         label = name if by_store else {"US": "美国站", "UK": "英国站"}.get(name, name)
@@ -110,7 +155,9 @@ def answer(db, user, q, params, period):
             cells.extend(["—"] * 3)
             notes.append(f"{label} {currency} 未查到有效订单。")
         if with_profit:
-            if key in profits:
+            if profit_skipped_code is not None:
+                cells.append("—")
+            elif key in profits:
                 cells.append(f"{profits[key]:.2f}" + ("（暂估）" if key in uncertain else ""))
                 evidence.append(dict(source_type="domain_tool", source_id=profit_tool, metric="贡献利润",
                                      scope=label, currency=currency, time_range=span,
@@ -121,11 +168,16 @@ def answer(db, user, q, params, period):
                 cells.append("—")
                 notes.append(f"{label} {currency} 未查到本期财务流水，无法计算利润。")
         lines.append("| " + " | ".join(cells) + " |")
+    if profit_skipped_code is not None:
+        missing_items.append("贡献利润")
+        notes.append(profit_skipped_reason)
     lines += ["", *notes, "按下单日统计有效订单，销售额按订购数量乘成交单价计算。"]
     if with_profit:
         lines.append(f"{FORMULA}。按入账日计算，未计入{'、'.join(EXCLUDED)}。")
     return AIScenarioResponse(scenario="global_copilot", agent_id="Agent 10", owner="core",
                               route="erp_cross_domain", model_used="local-verified-facts",
-                              answer_status="partial" if notes else "answered", summary="\n".join(lines),
-                              confidence=0.6 if notes else 0.95, data_as_of=str(end), limitations=notes,
+                              answer_status="partial" if (notes or missing_items) else "answered",
+                              summary="\n".join(lines),
+                              confidence=0.5 if profit_skipped_code is not None else (0.6 if notes else 0.95),
+                              data_as_of=str(end), missing_items=missing_items, limitations=notes,
                               evidence=evidence, graph_trace=trace)

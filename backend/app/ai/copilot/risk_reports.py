@@ -193,10 +193,13 @@ def balances(c):
 
 
 def replenishment(c):
+    from .restock_guard import validate_restock_constraints
+
     c.check("procurement", money=True, cost=True)
     c.user.require_scenario("smart_replenishment")
     if not c.sku:
         raise ValueError("补货量测算需要一个明确的商品。")
+    validate_restock_constraints(clause=c.q)
     p = c.query("get_replenishment_calculation", warehouse_id=c.wh)
     if p.get("blocks"):
         c.missing("；".join(p["blocks"]))

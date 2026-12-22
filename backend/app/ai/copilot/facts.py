@@ -7,7 +7,7 @@ from decimal import Decimal
 
 from app.domains.inventory.demand import arrival
 from app.domains.procurement.service import decision_day
-from app.ai.schemas import CopilotRecord, CopilotRecordList, CopilotStock
+from app.ai.schemas import CopilotRecord, CopilotRecordList, CopilotStock, StockMetric
 from .planning import LOW_COVER, SELLING_OUT, STOCK_AGE, STOCK_RISK
 
 
@@ -91,7 +91,7 @@ def sellout_note(row):
     return f"按近期销量预计 {today + timedelta(days=int(days))} 售罄。"
 
 
-def stock_display(row, age=False, *, timing_in_lead=False):
+def stock_display(row, age=False, *, timing_in_lead=False, active_metric=None, window_source=None):
     local = row.get("stock_pool") == "A_LOCAL"
     cover = None if local else row.get("cover_days")
     outlook = ""
@@ -111,7 +111,8 @@ def stock_display(row, age=False, *, timing_in_lead=False):
         cover=cover, local=local, age=row.get("avg_age_days") if age else None,
         risk=row.get("risk_tag") or "unknown", outlook=outlook,
         sales_through=row.get("sales_through"), window=row.get("sales_window_days") or 7,
-        business_day=str(decision_day()),
+        business_day=str(decision_day()), active_metric=active_metric,
+        window_source=window_source if row.get("sales_window_days") else "unknown",
     )
 
 
@@ -137,18 +138,45 @@ def stock_lead(rows, focus="available"):
         parts.append(f"其中 FBA 可售 {total(fba, 'available')}")
     transit = f"在途 {total(rows, 'inbound')}"
     parts.insert(0 if focus == "inbound" else len(parts), transit)
-    if focus == "cover" and len(fba) == 1 and fba[0].get("cover_days") is not None:
-        parts.insert(0, f"FBA 现货预计还能卖 {fba[0]['cover_days']} 天")
-    if focus == "age" and len(rows) == 1 and rows[0].get("avg_age_days") is not None:
-        parts.insert(0, f"平均库龄 {rows[0]['avg_age_days']} 天")
+    if focus == "cover":
+        if len(fba) == 1:
+            days = fba[0].get("cover_days")
+            parts.insert(0, f"FBA 现货预计还能卖 {days} 天" if days is not None else "缺少有效销量，无法估算现货覆盖天数")
+        elif all(row.get("stock_pool") == "A_LOCAL" for row in rows):
+            parts.insert(0, "国内中转，现货覆盖不适用")
+        elif len(fba) > 1:
+            parts.insert(0, "现货覆盖天数按 FBA 仓分别列示")
+    if focus == "age":
+        if len(rows) > 1:
+            parts.insert(0, "平均库龄按仓分别列示")
+        else:
+            age = rows[0].get("avg_age_days")
+            parts.insert(0, f"平均库龄 {age} 天" if age is not None else "平均库龄未知")
     timing = arrival_note(fba[0], concise=True) if focus == "timing" and len(fba) == 1 else ""
     return timing + "，".join(parts) + "。"
 
 
 AD_LIMIT = "归因销售额不等于利润。仅凭 ACOS 无法判定盈亏，历史花费不代表未来可节省金额。调整预算或否词需人工审批，本次未执行。"
 
+_STOCK_FOCUS = {
+    StockMetric.AVAILABLE: "available", StockMetric.COVERAGE_DAYS: "cover",
+    StockMetric.INBOUND: "inbound", StockMetric.AVERAGE_AGE: "age",
+}
+
 
 def bounded_summary(state, stock_summary, stock_facts):
+    status = state.get("answer_status")
+    if state.get("intent") == "permission_denied" or (state.get("success") is False and status not in {"refused", "clarify"}):
+        status = "denied"
+    missing = list(dict.fromkeys(state.get("missing_items") or []))
+    notes = list(dict.fromkeys(state.get("limitations") or []))
+    trace = list(state.get("graph_trace") or [])
+    if status in {"denied", "refused", "clarify"}:
+        # A terminal guard cannot be overridden by results from an earlier step.
+        message = {"denied": "当前授权不允许展示查询结果。", "refused": "无法执行该请求。",
+                   "clarify": "请先补充查询条件。"}[status]
+        return dict(answer_status=status, summary="【演示数据】" + message, confidence=0.0,
+                    record_list=None, evidence=[], limitations=notes, missing_items=missing, graph_trace=trace)
     outputs = state.get("tool_outputs", {})
     inv = outputs.get("get_sku_inventory")
     ad = outputs.get("get_ad_metrics")
@@ -159,9 +187,8 @@ def bounded_summary(state, stock_summary, stock_facts):
     presented = set()
     stock_notes = []
     evidence = list(state.get("evidence", []))
-    notes = []
-    partial = False
-    as_of = None
+    partial = status == "partial" or bool(missing)
+    as_of = state.get("data_as_of")
 
     def fact(source, label, value, cur=None, period=None):
         lines.append(value)
@@ -179,7 +206,11 @@ def bounded_summary(state, stock_summary, stock_facts):
     if inv is not None:
         rows = inv["items"]
         as_of = inv.get("as_of")
-        focus = (
+        metric = state.get("stock_metric")
+        window_source = state.get("stock_window_source") or "unknown"
+        if metric != StockMetric.COVERAGE_DAYS or state.get("sales_window_days") is None:
+            window_source = "default"
+        focus = _STOCK_FOCUS.get(metric) or (
             "age"
             if STOCK_AGE.search(q) or "库龄" in q
             else "timing"
@@ -187,7 +218,7 @@ def bounded_summary(state, stock_summary, stock_facts):
             else "inbound"
             if re.search("在途|来得及|到仓", q)
             else "cover"
-            if re.search("撑|够|几天|多久|多少天|断货|卖没", q) or LOW_COVER.search(q) or SELLING_OUT.search(q)
+            if re.search("撑|够|几天|多久|多少天|断货|卖没|覆盖天数|可售天数", q) or LOW_COVER.search(q) or SELLING_OUT.search(q)
             else "available"
         )
         matched = rows
@@ -223,7 +254,8 @@ def bounded_summary(state, stock_summary, stock_facts):
             records.append(CopilotRecord(module="inventory", tab="balances", ref_id=row["sku_code"],
                 store_id=state.get("store_id"),
                 warehouse_code=row["warehouse_code"], title=f"{row['sku_code']} · {row['warehouse_code']}",
-                detail=detail, stock=stock_display(row, focus == "age", timing_in_lead=timing_in_lead)))
+                detail=detail, stock=stock_display(row, focus == "age", timing_in_lead=timing_in_lead,
+                                                   active_metric=metric, window_source=window_source)))
         if focus == "timing" and any(r.get("inbound") and (not r.get("inbound_eta") or not r.get("demand_qty"))
                                      for r in rows if r.get("stock_pool") == "B_FBA"):
             partial = True
@@ -280,6 +312,7 @@ def bounded_summary(state, stock_summary, stock_facts):
         elif re.search("预算|加钱|降投|砍|值吗|烧钱|亏", q):
             lines.append("建议先复核高花费零成交词、商品成本和库存覆盖，再决定是否调预算。")
         if not ad["items"]:
+            partial = True
             notes.append("所选范围无可核对的活动报表。")
         notes.append(AD_LIMIT)
     if "get_return_insights" in outputs:
@@ -316,27 +349,35 @@ def bounded_summary(state, stock_summary, stock_facts):
             fact("get_shipment_eta_risks", shipment["shipment_no"], f"{shipment['shipment_no']} · {text}")
             records.append(CopilotRecord(module="logistics", tab="tracking", ref_id=shipment["id"],
                                          title=shipment["shipment_no"], detail=text))
-    if not lines:
+    if not lines and not partial:
         return None
+    if not lines:
+        lines.append("本轮未能完整核实请求的业务数据。")
     if len(outputs.keys() - {"get_ad_metrics", "get_sku_inventory", "get_return_insights", "get_shipment_eta_risks"}):
         partial = True
         notes.append("其他指标未纳入本次汇总，请单独查询。")
+    if missing:
+        notes.append("未完成项目为" + "、".join(missing) + "。")
+    notes = list(dict.fromkeys(notes))
     extra = {}
     if records:
         linked = {r.detail for r in records} | {f"{r.title} · {r.detail}" for r in records}
         other = [line for line in lines if line not in linked and line not in overview and line not in presented]
-        extra["record_list"] = CopilotRecordList(heading="\n".join(overview), items=records, notes=stock_notes + other + notes)
+        extra["record_list"] = CopilotRecordList(heading="\n".join(overview), items=records,
+                                                 notes=list(dict.fromkeys(stock_notes + other + notes)))
     return dict(
         **extra,
         summary="【演示数据】" + "\n".join(lines + notes),
         limitations=notes,
+        missing_items=missing,
         evidence=evidence,
         model_used="local-verified-facts",
         answer_status="partial" if partial else "answered",
         confidence=0.55 if partial else 0.95,
         data_as_of=str(as_of or decision_day()),
         graph_trace=[
-            *state["graph_trace"],
-            dict(node="synthesize_answer", status="ok", summary="按本轮授权数据计算并列示"),
+            *trace,
+            dict(node="synthesize_answer", status="partial" if partial else "ok",
+                 summary="仅列示已核实部分，仍有缺项。" if partial else "按本轮授权数据计算并列示"),
         ],
     )

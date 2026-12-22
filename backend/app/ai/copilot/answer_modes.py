@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.ai import streaming
 from app.ai.llm import invoke_qwen_text
+from app.ai.runtime.budget import get_active_budget
 from app.ai.schemas import GraphStepTrace
 from app.core.config import settings
 from . import case_metrics, checked_json
@@ -174,6 +175,22 @@ def _parse(raw, size, count, *, facts=(), constraints=(), slow_gap=False):
     return advice
 
 
+_INTERNAL_METRIC_REF = re.compile(
+    r"\bSKU-[A-Z0-9]+(?:-[A-Z0-9]+)*@[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?![\w.-])"
+)
+_SENSITIVE_FACT = re.compile(
+    r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+|\d{11,}|手机号|银行卡|身份证|密钥|https?://"
+)
+
+
+def contains_sensitive_fact(row: str) -> bool:
+    """Detect sensitive data while exempting controlled internal SKU@warehouse/store refs."""
+    if not row:
+        return False
+    sanitized = _INTERNAL_METRIC_REF.sub(" ", row)
+    return bool(_SENSITIVE_FACT.search(sanitized))
+
+
 def review(db, user, question, result, *, hypothetical=False, count=0):
     """Review authorized facts with at most one correction. Never replace amounts."""
     result.answer_mode = "decision"
@@ -185,10 +202,12 @@ def review(db, user, question, result, *, hypothetical=False, count=0):
     unavailable = "模型未返回可核验的分析，保留程序核对结果。"
     if not facts or result.answer_status != "answered":
         unavailable = "本轮证据不足，仅展示已核对的部分。"
-    elif any(re.search(r"[\w.+-]+@[\w.-]+|\d{11,}|手机号|银行卡|身份证|密钥|https?://", row) for row in facts):
+    elif any(contains_sensitive_fact(row) for row in facts):
         unavailable = "依据包含不适合发送给模型的内容，仅展示本地核对结果。"
     elif settings.channel_status not in ("bailian_demo", "bailian", "mock"):
         unavailable = "模型通道未启用，保留程序核对结果。"
+    elif (active_budget := get_active_budget()) is not None and not active_budget.can_ask(mark_blocked=True)[0]:
+        unavailable = "已达到本轮执行预算，保留程序核对结果。"
     elif not (db.new or db.dirty or db.deleted):
         streaming.preview(result.summary)
         payload = dict(
@@ -212,6 +231,8 @@ def review(db, user, question, result, *, hypothetical=False, count=0):
         )
         if issue == "account_overdue":
             unavailable = "模型服务账户受限，未取得模型回答。以下为程序核对结果。"
+        elif issue == "budget_exhausted":
+            unavailable = "已达到本轮执行预算，保留程序核对结果。"
         elif issue:
             unavailable = "模型输出未通过校验，保留程序核对结果。"
         if advice is not None:

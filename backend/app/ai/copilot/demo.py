@@ -7,7 +7,8 @@ from app.ai.copilot.metrics import PERIOD, requested_stores, scoped_metrics
 from app.ai.copilot.facts import AD_LIMIT, ad_totals
 from app.ai.copilot.planning import LOW_COVER, SELLING_OUT, STOCK, sku_codes, warehouse_ids
 from app.ai.copilot.product_context import GROUP
-from app.ai.copilot.phrasing import bare_inventory, product_subject, single_reference
+from app.ai.copilot.phrasing import bare_inventory, product_subject, request_body, single_reference
+from app.ai.copilot.stock_selection import filter_subject, structured_inventory_filter
 from app.ai.llm import invoke_qwen_text
 from app.ai.rag.followup import resolve_followup
 from app.ai.schemas import CopilotRecord, CopilotRecordList
@@ -40,13 +41,17 @@ POLICIES = (
 )
 
 
-def product(db, user, q, stores):
+def _product_name(q):
     if GROUP.search(q):
         raise ValueError("请先明确要沿用的商品清单，或指定一个内部 SKU。")
     # Keep modifiers (including colour); a failed match must not become a global query.
     if bare_inventory(q) or single_reference(q):
         return None
-    name = SELLING_OUT.split(product_subject(q), maxsplit=1)[0].rstrip("的")
+    subject = filter_subject(request_body(q)) if structured_inventory_filter(q) else q
+    name = SELLING_OUT.split(product_subject(subject), maxsplit=1)[0].rstrip("的")
+    name = re.sub(r"^(?:按仓库|按店铺|按站点|汇总|统计|分组|平均|均值|最低|最高)+", "", name)
+    if re.search(r"哪款|哪家|哪个|哪种|哪一款", name):
+        return None
     if not name or re.search(
             r'哪个|哪些|哪几款|所有|全店|全部|什么|今天|多少|怎么|本周|这周|有没有|是否|在途|断货|补货|退货|退款|物流|预算|投放|经营|待办|审批|为什么|最近|^近|^上周', name):
         return None
@@ -58,6 +63,13 @@ def product(db, user, q, stores):
         return None
     if not re.fullmatch(r'[\u4e00-\u9fffA-Za-z0-9][\u4e00-\u9fffA-Za-z0-9-]{1,95}', name):
         raise ValueError('无法确认商品名称或规格，请提供完整商品名或内部 SKU。')
+    return name
+
+
+def product(db, user, q, stores):
+    name = _product_name(q)
+    if not name:
+        return None
     if not user.can_access_module('catalog'):
         raise ValueError('请提供内部 SKU。')
     stmt = (select(SKU.sku_code, SKU.title).join(Product, Product.id == SKU.product_id)
@@ -108,6 +120,15 @@ def normalize_period(q):
                   days, q.replace('两周', '14天'))
 
 
+def _validate_restock_period(q):
+    from app.ai.copilot.restock_guard import validate_restock_constraints
+    from app.ai.runtime.goals import extract_sales_windows
+
+    target = validate_restock_constraints(clause=q)
+    if target is None and PERIOD.search(q) and not extract_sales_windows(q):
+        raise ValueError('当前补货测算固定按近 7 天销量计算，目标覆盖 30 天。请明确天数指销量统计周期还是目标覆盖天数。')
+
+
 def resolve(db, user, state, code, last, trace):
     q = state['question'].strip().replace('库纯', '库存').replace('美仓', '美国仓').replace('英仓', '英国仓')
     q = normalize_period(q)
@@ -119,9 +140,14 @@ def resolve(db, user, state, code, last, trace):
     prior = 'profit' if last.get('profit_scope') else prev.get('domain')
     if prior == 'todos' and not code and TODO_FOLLOWUP.fullmatch(q):
         return q, prev.get('sku_code'), prev, None
-    if last.get('metric_scope') and re.fullmatch(r'那?(?:最近|近|过去)?\s*\d+\s*天呢?[？?]?', q):
+    if prior != 'restock' and last.get('metric_scope') and re.fullmatch(r'那?(?:最近|近|过去)?\s*\d+\s*天呢?[？?]?', q):
         return q, code, {}, None
-    short = bool(SHORT.fullmatch(re.sub(r"\s+", "", q)) or re.fullmatch(r'那?(?:排除|不算|扣掉)(?:广告费?|退款|成本)呢?[？?]?', q))
+    compact = re.sub(r"\s+", "", q)
+    short = bool(
+        SHORT.fullmatch(compact)
+        or (prior == 'restock' and re.fullmatch(r'(?:那|那么)?(?:改成|改为|换成)(?:最近|近|过去)?\d+天[呢呀啊]?[？?。]?', compact))
+        or re.fullmatch(r'那?(?:排除|不算|扣掉)(?:广告费?|退款|成本)呢?[？?]?', q)
+    )
     if short and not prior and not last.get('topic') and not code:
         raise ValueError('请说明要继续查询的商品和指标。')
     if last.get('topic') and re.fullmatch(r'那?(?:提交前|送审前)?(?:要|需要)?(?:准备|提交)(?:什么|啥|哪些材料)[？?]?', q):
@@ -151,7 +177,7 @@ def resolve(db, user, state, code, last, trace):
         domain = 'sales'
     elif LOW_COVER.search(q) and re.search(r'哪些|哪几款|各商品', q) and not re.search(r'测算|补多少|补几件', q):
         domain = 'stock'
-    elif re.search(r'进货|补多少|补货多少|进多少|补几件|补货建议|建议补货|要不要补|需要补|补货测算|^补货$', q):
+    elif re.search(r'进货|补多少|补货多少|进多少|补几件|补货建议|建议补货|要不要补|需要补|补货测算|(?:测算|计算).{0,10}(?:补货|备货|进货)|^补货$', q):
         domain = 'restock'
     elif STOCK.search(q) or re.search(r'卖没|卖不动|剩几件|还有\d+件|什么时候到', q) or (
             '多少件' in q and not re.search(r'卖出?|销售|成交|销量|订单|出单|退款|退货|发货|入库|采购|补货', q)):
@@ -229,15 +255,17 @@ def resolve(db, user, state, code, last, trace):
             r'昨天|昨日|今天|今日|前天|截至|截止|[本这上下今去](?:个)?[周月年季]|\d{4}[-/年]|'
             r'\d+月|\d+[日号]|[一二两三四五六七八九十]+天|[\d一二三四五六七八九十两]+个?[周月]', q):
         raise ValueError('支持按最新报表倒推 1–30 天，请用“近 7 天”这样的时间范围。')
-    periods = {int(n) for n in PERIOD.findall(q)}
-    selected = state.get('sales_window_days')
-    if len(periods) > 1 or (domain in {'sales', 'ads'} and periods and selected is not None and selected not in periods):
-        raise ValueError('请指定一个一致的统计周期。')
-    days = next(iter(periods), selected if selected is not None else (prev.get('days') if short else None) or 7)
-    if not 1 <= days <= 30:
-        raise ValueError('请指定 1 至 30 天的查询周期。')
-    if domain == 'restock' and periods and days != 30:
-        raise ValueError('当前仅支持目标覆盖 30 天的测算，请确认目标天数。')
+    if domain == 'restock':
+        _validate_restock_period(q)
+        days = 7
+    else:
+        periods = {int(n) for n in PERIOD.findall(q)}
+        selected = state.get('sales_window_days')
+        if len(periods) > 1 or (domain in {'sales', 'ads'} and periods and selected is not None and selected not in periods):
+            raise ValueError('请指定一个一致的统计周期。')
+        days = next(iter(periods), selected if selected is not None else (prev.get('days') if short else None) or 7)
+        if not 1 <= days <= 30:
+            raise ValueError('请指定 1 至 30 天的查询周期。')
     if domain == 'ads' and days != 7 and (not code or not stores):
         raise ValueError('请同时指定店铺和 SKU，以按所选周期查询广告。')
     scope = dict(domain=domain, store_id=next(iter(stores), None), days=days)
@@ -421,6 +449,10 @@ def report(db, user, state, registry):
     elif scope['domain'] == 'restock':
         source = 'get_replenishment_calculation'
         user.require_scenario('smart_replenishment')
+        try:
+            _validate_restock_period(state['question'])
+        except ValueError as exc:
+            return dict(summary=str(exc), answer_status='clarify', confidence=0.0, model_used='local-router')
         plan = registry.invoke(source, warehouse_id=state.get('warehouse_id'), **args)
         as_of = plan.get('data_as_of')
         basis = '仅测算，未拟单。目标覆盖 30 天，销量窗口 7 天，运输 15 天。'

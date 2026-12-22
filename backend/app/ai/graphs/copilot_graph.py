@@ -25,7 +25,9 @@ from app.ai import meter
 from app.ai.rag import focus
 from app.ai.chat_history import plain_reply, scope_key
 from app.ai.copilot import answer_modes, conversation, demo, facts, followups, intent as routing, nl2sql, orchestrator
+from app.ai.copilot.context_builder import parse_stock_window, stock_read_goal
 from app.ai.copilot.evidence import missing_query
+from app.ai.copilot.observations import stock_level
 from app.ai.copilot.stock_selection import select_stock
 from app.ai.copilot.metrics import ADS, MetricPlan, metric_intent, metric_plan, requested_stores, scoped_metrics
 from app.ai.copilot.retrieval import lookup, merge_hits, revalidate
@@ -46,7 +48,11 @@ from app.ai.rag.followup import resolve_followup
 from app.ai.rag.hybrid_rag import POLICY_TOPICS
 from app.domains.finance_rma.profit import describe as describe_profit
 from app.ai.registry import agent_registry, tool_registry
-from app.ai.schemas import AIScenarioResponse, CopilotRecord, CopilotRecordList, EvidenceItem, FindingItem, GraphStepTrace, RecommendationItem
+from app.ai.runtime.budget import clamp_remaining_seconds, get_active_budget
+from app.ai.schemas import (
+    AIScenarioResponse, CopilotRecord, CopilotRecordList, EvidenceItem, FindingItem, GraphStepTrace,
+    RecommendationItem, StockMetric,
+)
 from app.core.config import settings
 from app.core.security import UserContext
 from app.models.entities import Listing, SKU
@@ -69,6 +75,8 @@ class CopilotState(TypedDict, total=False):
     missing_items: list[str]
     store_id: str | None
     sales_window_days: int | None
+    stock_metric: StockMetric | None
+    stock_window_source: str | None
     profit_scope: dict
     demo_scope: dict
     record_list: CopilotRecordList
@@ -154,7 +162,10 @@ def _stock_facts(row: dict, focus: str) -> str:
         'inbound': '在途 ' + quantity('inbound', '件'),
     }
     if row.get("stock_pool") == "A_LOCAL":
-        fields.pop("cover")
+        if focus == "cover":
+            fields["cover"] = "国内中转，现货覆盖不适用"
+        else:
+            fields.pop("cover")
     elif row.get("cover_days") is None:
         fields["cover"] = "缺少有效销量，无法估算现货覆盖天数"
     if row.get('inbound'):
@@ -359,6 +370,22 @@ def _compile_graph(bound: CopilotContext | None):
             return {**stop(f'你想看 {explicit_sku} 的库存、销量、广告还是利润？'), 'sku_code': explicit_sku}
         if demo_error:
             return stop(demo_error)
+        metric = state.get("stock_metric")
+        stock_days = state.get("sales_window_days")
+        window_source = state.get("stock_window_source")
+        if (stock or mode == "stock") and not joint and metric is None:
+            orig_days = stock_days
+            basis = parse_stock_window(state["question"], orig_days)
+            if basis["status"] == "ambiguous":
+                return stop("请统一本轮问题与页面选择的销量窗口，支持 7、14 或 30 天。")
+            try:
+                metric, stock_days = stock_read_goal(state["question"], orig_days)
+            except ValueError as exc:
+                return stop(str(exc))
+            if basis["status"] == "resolved":
+                window_source = basis["window_source"]
+            elif basis["status"] == "unspecified":
+                window_source = "default"
         if len(codes) > 1 or len(warehouses) > 1 or (warehouse == "wh-sz-cn" and fba_only):
             return stop("请明确本次要查询的一个 SKU 和仓库，或选择分仓查询。")
         if refers_to_doc and not topic:
@@ -369,6 +396,24 @@ def _compile_graph(bound: CopilotContext | None):
             return stop("请提供一个明确的内部 SKU，例如 SKU-A100，我会重新核对库存。")
         if stock and sku and db is not None and db.scalar(select(SKU.id).where(SKU.sku_code == sku)) is None:
             return stop("未找到对应商品，请核对内部 SKU。")
+        if (
+            (stock or mode == "stock")
+            and not joint
+            and sku
+            and len(stores) == 1
+            and db is not None
+            and warehouse != "wh-sz-cn"
+            and not re.search(r"深圳|国内|中转仓", q)
+        ):
+            target_store = next(iter(stores))
+            if not db.scalar(
+                select(Listing.id)
+                .join(SKU, SKU.id == Listing.sku_id)
+                .where(SKU.sku_code == sku, Listing.store_id == target_store)
+                .limit(1)
+            ):
+                site_name = {"store-amz-us": "美国站", "store-amz-uk": "英国站"}.get(target_store, target_store)
+                return stop(f"{sku} 在{site_name}没有刊登记录，无法按该站点核对可售库存，请核对商品和站点。")
         if domain and (stock or warehouse or domain == "mixed"):
             return stop("请分别查询库存、广告和贡献利润，每次选择一个业务主题。")
         if domain and not sku:
@@ -459,6 +504,8 @@ def _compile_graph(bound: CopilotContext | None):
             except ValueError as exc:
                 return stop(str(exc))
         return {"intent": intent, "sku_code": sku, "graph_trace": trace,
+                "stock_metric": metric, "sales_window_days": stock_days,
+                "stock_window_source": window_source,
                 "demo_ad_plan": demo_ad_plan,
                 "demo_scope": demo_scope if intent == 'erp_cross_domain' else {},
                 "store_id": store_id,
@@ -513,12 +560,20 @@ def _compile_graph(bound: CopilotContext | None):
                 args["store_id"] = state["store_id"]
         for name in tools:
             started = perf_counter()
+            active_budget = get_active_budget()
             try:
-                if started >= state["deadline"]:
+                if started >= state["deadline"] or (active_budget is not None and active_budget.time_exhausted()):
                     raise TimeoutError
                 result = tool_registry.invoke(name, db=db, user=user, **args)
             except (TimeoutError, ConnectionError):
-                trace.append({"node": f"tool:{name}", "status": "timeout", "summary": "查询超时或暂不可用"})
+                budget_hit = started >= state["deadline"] or (
+                    active_budget is not None and active_budget.time_exhausted()
+                )
+                trace.append({
+                    "node": f"tool:{name}",
+                    "status": "timeout",
+                    "summary": "已达到本轮时间预算，未启动该项工具读取" if budget_hit else "工具查询超时或暂不可用",
+                })
                 break
             if isinstance(plan, MetricPlan):
                 outputs[name] = scoped_metrics(plan, result)
@@ -599,6 +654,14 @@ def _compile_graph(bound: CopilotContext | None):
             follow_profit = mode == 'profit'
         if mode in {'restock', 'sales', 'todos', 'brief'} or (mode == 'ads' and sku and state.get('store_id')
                 and not re.search('关键词|搜索词|没出单|零转化',q)):
+            active_budget = get_active_budget()
+            if active_budget is not None and active_budget.time_exhausted():
+                return dict(
+                    intent='clarify', answer_status='clarify',
+                    summary='【演示数据】已达到本轮时间预算，未启动新的查询，请稍后重试。',
+                    graph_trace=[*trace, {"node": "budget_guard", "status": "fallback", "summary": "时间预算耗尽，停止下游读取"}],
+                    confidence=0.0, model_used='local-router',
+                )
             return demo.report(db, user, state, tool_registry)
         if mode == 'stock':
             stock_question = True
@@ -653,20 +716,57 @@ def _compile_graph(bound: CopilotContext | None):
         seen: set[str] = set()
         unique_tools = [t for t in called_tools if not (t in seen or seen.add(t))]
 
-        for tname in unique_tools:
-            if tname == "get_return_insights" and not user.can_access_module("rma"):
+        tool_labels = {
+            "get_sku_inventory": "库存数据",
+            "get_ad_metrics": "广告数据",
+            "get_sku_sales_metrics": "销量数据",
+            "get_profit_breakdown": "利润数据",
+            "get_return_insights": "退货售后数据",
+            "get_shipment_eta_risks": "物流到货风险",
+        }
+
+        def _tool_permitted(name: str) -> bool:
+            if name == "get_return_insights" and not user.can_access_module("rma"):
+                return False
+            if name == "get_profit_breakdown" and not user.can_view_cost:
+                return False
+            if name == "get_ad_metrics" and (not user.can_view_money or not user.can_access_module("ads")):
+                return False
+            return True
+
+        budget_stopped = False
+        timeout_stopped = False
+        skipped_missing: list[str] = []
+        for idx, tname in enumerate(unique_tools):
+            if not _tool_permitted(tname):
                 continue
-            if tname == "get_profit_breakdown" and not user.can_view_cost:
-                continue
-            if tname == "get_ad_metrics" and (not user.can_view_money or not user.can_access_module("ads")):
-                continue
+            active_budget = get_active_budget()
+            if active_budget is not None and active_budget.time_exhausted():
+                budget_stopped = True
+                for rem in unique_tools[idx:]:
+                    if _tool_permitted(rem):
+                        skipped_missing.append(f"{tool_labels.get(rem, rem)}（时间预算耗尽未查询）")
+                trace.append({"node": f"tool:{tname}", "status": "timeout", "summary": "已达到本轮时间预算，未启动该项工具读取"})
+                break
             kwargs = {"sku_code": sku} if sku else {}
             if tname in {"get_sku_inventory", "get_shipment_eta_risks"} and state.get("warehouse_id"):
                 kwargs["warehouse_id"] = state["warehouse_id"]
             if tname in {"get_ad_metrics", "get_sku_sales_metrics", "get_profit_breakdown",
                          "get_return_insights", "get_sku_inventory", "get_shipment_eta_risks"} and state.get("store_id"):
                 kwargs["store_id"] = state["store_id"]
-            res = tool_registry.invoke(tname, db=db, user=user, **kwargs)
+            if (tname == "get_sku_inventory" and state.get("stock_metric") == StockMetric.COVERAGE_DAYS
+                    and state.get("sales_window_days") is not None):
+                kwargs["sales_window_days"] = state["sales_window_days"]
+            try:
+                res = tool_registry.invoke(tname, db=db, user=user, **kwargs)
+            except (TimeoutError, ConnectionError):
+                timeout_stopped = True
+                skipped_missing.append(f"{tool_labels.get(tname, tname)}（查询超时或服务暂不可用）")
+                for rem in unique_tools[idx + 1 :]:
+                    if _tool_permitted(rem):
+                        skipped_missing.append(f"{tool_labels.get(rem, rem)}（前项超时未查询）")
+                trace.append({"node": f"tool:{tname}", "status": "timeout", "summary": "工具查询超时或暂不可用，已保留已完成事实"})
+                break
             if tname == "get_return_insights":
                 # Keep order identifiers and feedback excerpts out of the general synthesis prompt.
                 for sample in res.get("samples", [])[:10]:
@@ -755,10 +855,11 @@ def _compile_graph(bound: CopilotContext | None):
                     'calculation_note': '在途总量，不等于售罄前预计入库量。',
                 })
                 if it["risk_tag"] == "stockout_critical":
+                    rate = it.get("daily_sales_7d")
                     findings.append({
                         "title": f"{it['sku_code']}@{it['warehouse_code']} 即将断货（仅剩 {it['cover_days']} 天）",
                         "severity": "high",
-                        "detail": f"可用={it['available']}，日均销量={it['daily_sales_7d']}。",
+                        "detail": f"可用={it['available']}" + (f"，日均销量={rate}。" if rate is not None else "。"),
                         "sku_code": it["sku_code"],
                     })
                     recs.append({
@@ -778,7 +879,48 @@ def _compile_graph(bound: CopilotContext | None):
                 "unit": f"共 {rma.get('sample_count', 0)} 单",
             })
 
+        if (budget_stopped or timeout_stopped) and not outputs:
+            msg = (
+                "【演示数据】该项查询超时或服务暂不可用，尚未取得业务数据，请稍后重试。"
+                if timeout_stopped
+                else "【演示数据】已达到本轮时间预算，未启动新的查询，请稍后重试。"
+            )
+            return {
+                "intent": "clarify",
+                "answer_status": "clarify",
+                "summary": msg,
+                "missing_items": skipped_missing,
+                "graph_trace": trace,
+                "confidence": 0.0,
+                "model_used": "local-router",
+            }
+        extra_state: dict[str, Any] = {}
+        if budget_stopped or timeout_stopped:
+            # Verify authorization is still valid before returning retained partial facts.
+            from app.ai.runtime.runner import verify_user_scope
+            from app.core.security import scheduled_user
+
+            try:
+                verify_user_scope(db, user, load_user=scheduled_user)
+            except PermissionError:
+                return {
+                    "intent": "permission_denied",
+                    "permission_error": "【演示数据】权限拒绝（403）：授权已变化，请刷新后重新提问。",
+                    "answer_status": "denied",
+                    "sku_code": None,
+                    "evidence": [],
+                    "tool_outputs": {},
+                    "graph_trace": trace,
+                }
+            extra_state["answer_status"] = "partial"
+            extra_state["missing_items"] = skipped_missing or ["剩余业务数据（未完成查询）"]
+            extra_state["limitations"] = [
+                "工具查询超时或服务暂不可用，未完成剩余工具查询，仅保留已核实部分。"
+                if timeout_stopped
+                else "已达到本轮时间预算，未启动剩余工具查询，仅保留已完成部分。"
+            ]
         return {
+            **extra_state,
             "tool_outputs": outputs,
             "return_records": return_records,
             "evidence": evidence,
@@ -829,7 +971,10 @@ def _compile_graph(bound: CopilotContext | None):
                 lead = "ERP 试算口径（非制度原文）　" + SUPPLY_COMPONENTS + "\n\n" + lead
                 trace.append(dict(node="supply_formula", summary=SUPPLY_COMPONENTS))
             fallback = lead + extract_answer(hits)
-            if settings.rag_online_demo and not re.search(r'正式|批准|生效|公司统一|强制', state['question']):
+            active_budget = get_active_budget()
+            if settings.rag_online_demo and not re.search(r'正式|批准|生效|公司统一|强制', state['question']) and (
+                active_budget is None or active_budget.can_ask(mark_blocked=True)[0]
+            ):
                 from app.ai.rag.online_demo import answer
                 token = meter.phase.set("依据手册生成回答")
                 try:
@@ -848,6 +993,15 @@ def _compile_graph(bound: CopilotContext | None):
                             "confidence": 0.5, "graph_trace": trace}
                 return {"summary": fallback, "model_used": "local-document-extract", "confidence": 0.85,
                         "limitations": ["在线回答未通过引用检查，展示原文" if settings.rag_online_demo else "上传资料仅在本地摘录，不发送到外部模型"], "graph_trace": trace}
+            if active_budget is not None and not active_budget.can_ask(mark_blocked=True)[0]:
+                trace.append({'node': 'synthesize_answer', 'status': 'fallback', 'summary': '已达到本轮执行预算，展示本地引用原文'})
+                return {
+                    "summary": fallback,
+                    "model_used": "local-citation-fallback",
+                    "confidence": 0.85,
+                    "limitations": ["已达到本轮执行预算，直接展示授权文档摘录"],
+                    "graph_trace": trace,
+                }
             token = meter.phase.set("筛选知识库引用")
             try:
                 raw, model_used = invoke_qwen_text(
@@ -882,12 +1036,45 @@ def _compile_graph(bound: CopilotContext | None):
             }
 
         # ERP cross-domain synthesis
+        prior_status = state.get("answer_status")
+        prior_missing = list(state.get("missing_items") or [])
+        prior_limits = list(state.get("limitations") or [])
+
+        def _preserve_partial_state(payload: dict[str, Any]) -> dict[str, Any]:
+            if prior_status != "partial" and not prior_missing and not prior_limits:
+                return payload
+            merged = dict(payload)
+            if prior_status == "partial" and merged.get("answer_status") in (None, "answered"):
+                merged["answer_status"] = "partial"
+            missing = list(dict.fromkeys([*(merged.get("missing_items") or []), *prior_missing]))
+            if missing:
+                merged["missing_items"] = missing
+            limits = list(dict.fromkeys([*(merged.get("limitations") or []), *prior_limits]))
+            if limits:
+                merged["limitations"] = limits
+            if prior_status == "partial":
+                summary_text = str(merged.get("summary") or "")
+                if not any(tag in summary_text for tag in ("时间预算", "未启动", "超时", "暂不可用", "未完成")):
+                    has_timeout_note = any("超时" in str(n) for n in limits)
+                    has_budget_note = any("时间预算" in str(n) for n in limits)
+                    if has_timeout_note and has_budget_note:
+                        suffix = "工具查询超时且达到本轮时间预算，仅保留已完成部分"
+                    elif has_timeout_note:
+                        suffix = "工具查询超时，仅保留已完成部分"
+                    else:
+                        suffix = "已达到本轮时间预算，仅保留已完成部分"
+                    if missing:
+                        suffix += "，未完成：" + "、".join(missing)
+                    merged["summary"] = (summary_text + "\n" + suffix + "。").strip()
+            merged.setdefault("graph_trace", trace)
+            return merged
+
         outputs = state.get("tool_outputs", {})
         if (settings.copilot_demo_router or 'get_ad_metrics' in outputs
                 or set(outputs) in ({"get_return_insights"}, {"get_shipment_eta_risks"}, {"get_sku_inventory"})):
             verified = facts.bounded_summary(state, _stock_summary, _stock_facts)
             if verified:
-                return verified
+                return _preserve_partial_state(verified)
         findings = state.get("findings", [])
         if findings:
             fallback_lines = ["【演示数据】以下事项需要优先核对。"]
@@ -921,6 +1108,16 @@ def _compile_graph(bound: CopilotContext | None):
         prompt_parts.append('在途总量以 get_sku_inventory 的 inbound 为准。timely_inbound 仅是预计售罄前可入库的数量，'
                             '为零不能推断没有在途或没有补货计划；未查到库存时不得推断在途数量。')
 
+        active_budget = get_active_budget()
+        if active_budget is not None and not active_budget.can_ask(mark_blocked=True)[0]:
+            trace.append({"node": "synthesize_answer", "status": "fallback", "summary": "已达到本轮执行预算，保留本地规则汇总"})
+            return _preserve_partial_state({
+                "summary": fallback,
+                "model_used": "deterministic-fallback",
+                "confidence": 0.85,
+                "limitations": ["已达到本轮执行预算，未调用模型生成摘要，仅保留已核对事实"],
+                "graph_trace": trace,
+            })
         summary, model_used = invoke_qwen_text(
             "你是跨境电商 AI ERP 全局 Copilot。开头注明【演示数据】，首句直接回答问题，再给必要的依据和可执行的核对建议。"
             "只引用本轮工具数据，区分事实和推测。说明数据日期和缺项，不重复罗列，不输出内部工具名。"
@@ -928,16 +1125,17 @@ def _compile_graph(bound: CopilotContext | None):
             "\n\n".join(prompt_parts),
             fast=False,
             public_answer=True,
+            timeout=active_budget.call_timeout(cap=15.0) if active_budget is not None else None,
             fallback_text=fallback,
         )
         trace.append({"node": "synthesize_answer", "status": "ok", "summary": f"完成跨模块证据综合 ({model_used})"})
-        return {
+        return _preserve_partial_state({
             "summary": summary,
             "model_used": model_used,
             "confidence": 0.9,
             "limitations": ["演示模拟数据；仅调用授权白名单只读工具，禁止任意 SQL 与直接写库"],
             "graph_trace": trace,
-        }
+        })
 
     def route_after_classify(state: CopilotState) -> str:
         if state["intent"] in {"clarify", "unsupported", "conversation"}:
@@ -1007,7 +1205,17 @@ def _execute(db, user, params, selection=None) -> AIScenarioResponse:
     if kind and not params.get('query_mode'):
         return conversation.answer(kind)
     session_id = params.get("session_id")
-    history = get_session_history(user.user_id, user.role, session_id) if session_id else []
+    # An enum can only come from the in-process continuation after validation.
+    # Do not reload old filters after resolving the current store/warehouse.
+    metric = params.get("_stock_metric")
+    window_source = None
+    if selection and selection[0] == "stock" and params.get("sku_code") and isinstance(metric, StockMetric):
+        raw_source = params.get("_stock_window_source")
+        if raw_source in {"question", "page", "previous_turn", "default", "unknown"}:
+            window_source = raw_source
+    else:
+        metric = None
+    history = get_session_history(user.user_id, user.role, session_id) if session_id and metric is None else []
     scope = scope_key(user)
     if any(item.get("scope") != scope for item in history):
         history = []
@@ -1037,8 +1245,15 @@ def _execute(db, user, params, selection=None) -> AIScenarioResponse:
         denied = _permission_error(db, user, query, params.get("sku_code"))
         if denied:
             raise PermissionError(denied)
+        active_budget = get_active_budget()
+        if active_budget is not None and active_budget.time_exhausted():
+            return routing.local("已达到本轮时间预算，未启动新的查询，请稍后重试。")
         return routing.sql_result(db,user,params,query,follow,last.get("demo_scope"))
-    deadline = perf_counter() + settings.copilot_joint_budget_seconds
+    active_budget = get_active_budget()
+    if active_budget is not None and active_budget.time_exhausted():
+        return routing.local("已达到本轮时间预算，未启动新的查询，请稍后重试。")
+    local_seconds = clamp_remaining_seconds(settings.copilot_joint_budget_seconds, active_budget)
+    deadline = perf_counter() + local_seconds
     question = query or "为什么 SKU-A100 近期贡献利润下降？"
     graph = _shared_graph()
     final_state: CopilotState = graph.invoke({
@@ -1047,6 +1262,8 @@ def _execute(db, user, params, selection=None) -> AIScenarioResponse:
         "warehouse_id": params.get("warehouse_id"),
         "store_id": params.get("store_id"),
         "sales_window_days": params.get("sales_window_days"),
+        "stock_metric": metric,
+        "stock_window_source": window_source,
         "session_id": session_id,
         "history": history,
         "deadline": deadline,
@@ -1088,9 +1305,8 @@ def _execute(db, user, params, selection=None) -> AIScenarioResponse:
         )
     return AIScenarioResponse(
         route=final_state["intent"],
-        stock_levels=[{key: row.get(key) for key in ("sku_code", "warehouse_code", "available", "cover_days",
-                      "inbound", "on_hand", "reserved", "damaged", "inspection_hold", "avg_age_days", "daily_sales_7d")}
-                      for row in final_state.get("tool_outputs", {}).get("get_sku_inventory", {}).get("items", [])],
+        stock_levels=[stock_level(row) for row in
+                      final_state.get("tool_outputs", {}).get("get_sku_inventory", {}).get("items", [])],
         record_list=final_state.get("record_list"),
         evidence_checks=final_state.get("evidence_checks", []),
         claims=final_state.get("claims", []),

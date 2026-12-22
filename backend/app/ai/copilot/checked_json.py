@@ -7,6 +7,7 @@ from dataclasses import replace
 from pydantic import ValidationError
 
 from app.ai import chat_history, meter
+from app.ai.runtime.budget import get_active_budget
 from app.core.security import scheduled_user
 
 
@@ -56,6 +57,12 @@ def generate(db, user, *, invoke, system, payload, stage, parse, timeouts, fast_
     question = json.dumps(payload, ensure_ascii=False)
     hint = ""
     for attempt, timeout in enumerate(timeouts):
+        budget = get_active_budget()
+        if budget is not None:
+            can_ask, _, _ = budget.can_ask(mark_blocked=True)
+            if not can_ask:
+                return None, None, "budget_exhausted"
+            timeout = budget.call_timeout(cap=timeout)
         correction = ""
         if attempt and hint:
             correction = "\n上次输出未通过校验。" + hint + "请基于原始输入重答，不要解释修正过程。"

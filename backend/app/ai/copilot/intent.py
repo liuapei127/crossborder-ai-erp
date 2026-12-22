@@ -16,10 +16,12 @@ from app.core.config import settings
 from app.core.security import scheduled_user
 
 from . import business, conversation, demo, nl2sql, supply  # noqa: F401 — register read-only projections
-from .metrics import PERIOD, requested_stores
-from . import filtered_metrics
-from .operations import TOOLS, scope
+from .metrics import PERIOD, PROFIT, requested_stores
+from . import filtered_metrics, product_context
+from .context_builder import parse_stock_window
+from .operations import INSPECTION_REFRESH, TOOLS, inspection_reference, inspection_refresh_question, scope
 from .planning import STOCK_AGE, sku_codes, warehouse_ids
+from .stock_selection import inspection_predicate
 
 SOCIAL = {
     "hello": "问候或询问是否在线",
@@ -50,6 +52,9 @@ PROMPT = re.compile(r"制度|政策|凭证|流程|如何|怎么|谁|能不能|�
 SWITCH = re.compile(r"(?:那|换成?|改成|再看)?(?:最近|近|过去)?\s*(\d+)\s*天(?:的)?(?:呢|怎么样)?[？?。]?")
 NEW_SITE = re.compile(r"(?:那|换成?|改成|再看)?([英美]国?站)(?:呢|怎么样)?[？?。]?")
 NEW_PRODUCT = re.compile(r"(?:那|换成?|改成|再看)(SKU-[A-Z0-9-]+|A\d{3})呢?[？?。]?", re.I)
+_HEAD_FEE = r"头程(?:物流)?运?费"
+_INCLUSION = r"(?:算进|计入|包含|扣除|扣过)"
+_PROFIT_FEE = re.compile(rf"{_HEAD_FEE}[^。！？；;]*{_INCLUSION}|{_INCLUSION}[^。！？；;]*{_HEAD_FEE}")
 # The model may select a reader for paraphrases, but it must have a matching object.
 # Specific fields (e.g. a warehouse hold) take precedence over an inferred generic topic.
 ANCHORS = {
@@ -211,11 +216,22 @@ def operation(db, user, q, params, last, choices, label, model):
         args = scope("", params, {})
     else:
         args = scope(q, params, last)
-    if "p" in spec.scopes and not args["sku_code"] and re.search("收纳架|架子|绳|收纳袋|垫|杯", q):
-        args["sku_code"] = demo.product(db, user, q, requested_stores(q, args["store_id"]))
+    fixed_inspection = key == "inspection" and inspection_reference(q)
+    if ("p" in spec.scopes and not fixed_inspection and not sku_codes(q)
+            and (re.search("收纳架|架子|绳|收纳袋|垫|杯", q)
+                 or (key == "inspection" and inspection_predicate(q).get("expression")))):
+        named = demo.product(db, user, q, requested_stores(q, args["store_id"]))
+        if named and args["sku_code"] and named != args["sku_code"]:
+            raise ValueError("商品名称与已选 SKU 不一致，请确认要查的商品。")
+        args["sku_code"] = named or args["sku_code"]
     if refs := _prior_records(db, user, params, key, q):
         args["ref_ids"] = refs
+    if fixed_inspection:
+        if last.get("scope") != scope_key(user):
+            raise ValueError("待检清单已失效，请按当前权限重新查询。")
+        args["inspection_set"] = product_context.inspection_selection(last["demo_scope"])
     result = tool_registry.invoke("copilot_" + key, db=db, user=user, question=q, **args)
+    args.pop("inspection_set", None)
     if refs:
         result.graph_trace.insert(0, GraphStepTrace(node="resolve_records", summary=f"仅复核上轮列出的 {len(refs)} 张单据。"))
     if model and label == key:
@@ -223,8 +239,13 @@ def operation(db, user, q, params, last, choices, label, model):
     result.graph_trace.insert(
         0, GraphStepTrace(node="demo_intent", summary=key if label == key else f"按业务对象选择 {key}")
     )
-    remember(user, params, q, args, dict(domain=key, store_id=args["store_id"], template=q,
-                                        filters=args if result.record_list else None))
+    context = dict(domain=key, store_id=args["store_id"], template=q,
+                   filters=args if result.record_list else None)
+    if key == "inspection":
+        context["inspection_pairs"] = product_context.inspection_pairs(result)
+        if not fixed_inspection:
+            context["inspection_rule"] = inspection_predicate(q)
+    remember(user, params, q, args, context)
     return result
 
 
@@ -246,9 +267,29 @@ def decide(db, user, q, params, last, selection=None):
         ), {}
     if manual_request(q, params, last):
         return None, dict(intent_hint="policy")
-    if re.search("库存", q) and re.search("销量", q) and re.search("按|汇总|分组", q):
+    # A profit inclusion question belongs to metric_intent, even when the
+    # shipping reader's broad 运费/物流费 pattern would match the fee name.
+    if PROFIT.search(q) and _PROFIT_FEE.search(re.sub(r"\s+", "", q)):
+        return None, {}
+    if (re.search("库存", q) and re.search("销量", q) and re.search("按|汇总|分组", q)
+            and parse_stock_window(q)["status"] == "not_applicable"):
         return local("销量按店铺和日期统计，库存按仓库快照统计。请分开查询这两项，避免重复汇总。"), {}
     prev = last.get("demo_scope") or {}
+    if inspection_reference(q):
+        return operation(db, user, q, params, last, ["inspection"], "inspection", None), {}
+    if (TOOLS["inspection"].pattern.search(q)
+            and (not nl2sql.requested(q, params) or q.startswith(("只看", "仅看", "筛选")))
+            and not re.search(r"然后|另外|再查|再看|同时查|[；;]|汇总|分组|统计|合计|排名|排序|销量|广告|利润|待办", q)
+            and inspection_predicate(q).get("expression")):
+        return operation(db, user, q, params, last, ["inspection"], "inspection", None), {}
+    if INSPECTION_REFRESH.fullmatch(q) and (prev.get("domain") == "inspection" or "待检" in q):
+        if last.get("scope") != scope_key(user) or not prev.get("filters"):
+            raise ValueError("待检清单已失效，请重新说明查询条件。")
+        filters = prev["filters"]
+        if any(value and params.get(key) and value != params[key] for key, value in filters.items()):
+            raise ValueError("当前页面和上次待检筛选不一致，请明确查询范围。")
+        current = {**filters, **{k: v for k, v in params.items() if v is not None}}
+        return operation(db, user, inspection_refresh_question(prev), current, {}, ["inspection"], None, None), {}
     if (prev.get("domain") in TOOLS and prev.get("template") and prev.get("filters")
             and demo.TODO_FOLLOWUP.fullmatch(q)):
         filters = {**prev["filters"], **{k: v for k, v in params.items() if v is not None}}
@@ -346,6 +387,10 @@ def safe_decide(db, user, q, params, last, selection=None):
         return decide(db, user, q, params, last, selection)
     except PermissionError as exc:
         return local(str(exc), denied=True), {}
+    except (TimeoutError, ConnectionError):
+        if not (inspection_reference(q) or TOOLS["inspection"].pattern.search(q)):
+            raise
+        return local("暂时无法核实待检清单或授权，未展示库存，请稍后重试。"), {}
     except HTTPException as exc:
         if exc.status_code >= 500:
             raise

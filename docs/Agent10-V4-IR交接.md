@@ -157,3 +157,28 @@ ok, reasons = validate_sql_against_goal(question, canonical_sql, view_name=view_
 - 明确**未运行 pytest、构建、接口、数据库、服务或真实模型调用**，未执行任何 Git 写操作；待窗口 B 切片 2 完成后由协调者统一挂载与实测。
 
 A_V4_SLICE2_READY
+
+---
+
+## 6. 切片 3 增量交付（V4 统一路由器下沉、SQL 续问零模型短路与单品销量/广告接线）
+
+2026-12-22 · 基线 `work/liupeiyang` / `9198fed` · 仅编辑/新增允许的 4 个文件，零重叠窗口 B 文件。
+
+### 6.1 改动文件与精确行号
+
+| 文件 | 精确行号 | 改动摘要 |
+| --- | --- | --- |
+| [backend/app/ai/copilot/v4_router.py](../backend/app/ai/copilot/v4_router.py) | 新增（515 行）：`_try_sql_followup_short_circuit`（L140）、`_apply_v4_sql_ir`（L196）、`_apply_v4_metric_ir`（L279）、`apply_v4_ir`（L340）、`try_handle`（L455） | 抽离并内聚全部 V4 路由辅助函数，严格无环（绝不导入 `orchestrator.py`）。`try_handle` 在 `parse_intent_ir` 前新增 SQL 续问零模型短路（沿用 `intent.continue_sql` -> 复核权限/仓库 -> 预算守卫 -> `intent.sql_result` -> 头部插入 `v4_intent_ir` 轨迹，修复 `S2-Q03` 多走一次 IR 解析）；`apply_v4_ir` 按顺序串联切片 1（`bind_stock_or_restock_ir`）→ 切片 2（`bind_sql_ir`）→ 切片 3（`bind_metric_ir`）。 |
+| [backend/app/ai/copilot/orchestrator.py](../backend/app/ai/copilot/orchestrator.py) | 净减 277 行（1894 → 1617 行）；L921 兼容别名、L1127 调用 `v4_router.try_handle` | 移除已抽离的 `_v4_turns_summary`、`_v4_restock_question`、`_apply_v4_sql_ir`、`_apply_v4_ir`、`_try_v4_ir_slice1` 实现并瘦身；保留 `_apply_v4_ir = v4_router.apply_v4_ir` 与 `_try_v4_ir_slice1 = v4_router.try_handle` 兼容别名，`_dispatch` 原有守卫（开关、`acknowledgement`、`parse_rule`、`stock_followup.requested`、`_comparison`）保持不变并透传 `last=last`。 |
+| [backend/tests/test_agent10_v4_canary.py](../backend/tests/test_agent10_v4_canary.py) | L419, L471, L539 | 保留既有 8 组切片 1/2 单测，新增 3 组纯确定性无 Mock 测试：`test_slice3_sql_followup_short_circuits_without_model_call`、`test_slice3_single_sku_ads_and_sales_route_directly`、`test_slice3_metric_ir_denies_unauthorized_site_and_module`。 |
+
+### 6.2 对齐窗口 B 契约
+
+- 直接导入并调用窗口 B 约定的 `from .ir_metric_binder import BoundMetricQuery, bind_metric_ir`，处理 `PermissionError`（转 403 `denied`）、`fallback`（返回 `None` 交回 V3）、`clarify`（拒绝写操作或澄清并写入 `v4_intent_ir` 轨迹）与 `ready`（预算扣减、清理旧参数后仅透传非空 `sku_code`/`store_id`/`sales_window_days` 与 `bound.question`，调用 `execute(db, user, clean_args, (bound.domain, None))`）。
+
+### 6.3 静态检查与未实测声明
+
+- `python ast.parse`：3 个新增/修改 `.py` 文件全部通过（`AST_OK: 3`）；依赖严格无环（`v4_router.py` 不导入 `orchestrator.py`）。
+- 明确**未运行 pytest、构建、接口、数据库、服务或真实模型调用**，未执行任何 Git 写操作；待窗口 B `ir_metric_binder.py` 就绪后由协调者统一实测。
+
+A_V4_SLICE3_READY

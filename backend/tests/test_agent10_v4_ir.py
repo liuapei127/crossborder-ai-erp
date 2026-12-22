@@ -31,8 +31,8 @@ def _compile(view, sql: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def test_v4_ir_feature_flag_defaults_false():
-    assert settings.copilot_v4_ir_enabled is False
+def test_v4_ir_feature_flag_defaults_true():
+    assert settings.copilot_v4_ir_enabled is True
 
 
 # ---------------------------------------------------------------------------

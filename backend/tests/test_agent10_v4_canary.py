@@ -6,11 +6,12 @@ from datetime import date
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+from app.ai.copilot import v4_router
 from app.ai.copilot.intent_ir import IntentIR
 from app.ai.copilot.orchestrator import _apply_v4_ir, _try_v4_ir_slice1
 from app.ai.runtime.budget import ExecutionBudget, budget_scope
 from app.ai.schemas import AIScenarioResponse, StockMetric
-from app.core.config import settings
+from app.core.config import Settings, settings
 from app.core.security import MODULES, UserContext
 from app.models.entities import Listing, Platform, Product, SKU, Store, Warehouse
 
@@ -406,5 +407,190 @@ def test_apply_v4_ir_executes_valid_restock_and_stock_and_honors_read_budget() -
         assert res3.answer_status == "clarify"
         assert "上限" in res3.summary
         assert len(captured) == 2
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# Slice 3: SQL follow-up zero-model short-circuit & single-SKU sales/ads
+# ---------------------------------------------------------------------------
+
+
+def test_slice3_sql_followup_short_circuits_without_model_call(monkeypatch) -> None:
+    db = _make_catalog_session()
+    user = _admin()
+    followup_calls: list[tuple[dict, str, bool, dict | None]] = []
+    old_flag = settings.copilot_v4_ir_enabled
+    old_router = settings.copilot_demo_router
+
+    def fake_followup(_db, _user, next_params, next_q, follow, prev):
+        followup_calls.append((dict(next_params), next_q, follow, prev))
+        return _dummy_response(route="nl2sql")
+
+    last = {
+        "demo_scope": {
+            "domain": "sql",
+            "template": "美国站近7天销量前3的SKU",
+            "filters": {"store_id": "store-amz-us"},
+            "logical": "SELECT sku, SUM(quantity) FROM sales GROUP BY sku ORDER BY SUM(quantity) DESC LIMIT 3",
+        }
+    }
+    budget = ExecutionBudget(seconds=10.0, max_reads=2)
+    try:
+        settings.copilot_v4_ir_enabled = True
+        settings.copilot_demo_router = True
+        monkeypatch.setattr(Settings, "channel_status", property(lambda _self: "bailian_demo"))
+        res = v4_router.try_handle(
+            db,
+            user,
+            {"question": "那近14天呢？", "session_id": "s-sql"},
+            "那近14天呢？",
+            lambda: [],
+            lambda *a, **kw: _dummy_response(),
+            lambda *a, **kw: None,
+            budget,
+            last=last,
+            sql_followup_runner=fake_followup,
+        )
+        assert res is not None and res.success and res.route == "nl2sql"
+        assert len(followup_calls) == 1
+        next_params, next_q, follow, prev = followup_calls[0]
+        assert "近14天" in next_q
+        assert follow is True
+        assert next_params["store_id"] == "store-amz-us"
+        assert prev["logical"] == last["demo_scope"]["logical"]
+        assert budget.reads_used == 1
+        assert budget.model_calls_used() == 0
+        assert res.graph_trace[0].node == "v4_intent_ir"
+    finally:
+        settings.copilot_v4_ir_enabled = old_flag
+        settings.copilot_demo_router = old_router
+        db.close()
+
+
+def test_slice3_single_sku_ads_and_sales_route_directly() -> None:
+    db = _make_catalog_session()
+    user = _admin()
+    captured: list[tuple[dict, tuple]] = []
+
+    def fake_execute(_db, _user, args, selection):
+        captured.append((dict(args), selection))
+        return _dummy_response()
+
+    try:
+        budget = ExecutionBudget(seconds=10.0, max_reads=2)
+        ir_ads = IntentIR(
+            task_kind="fact_query",
+            domains=["ads"],
+            sku_codes=["A100"],
+            sites=["US"],
+            sales_window_days=7,
+        )
+        res_ads = v4_router.apply_v4_ir(
+            db,
+            user,
+            {"question": "美国站A100近7天广告花费", "session_id": "s-m1"},
+            "美国站A100近7天广告花费",
+            ir_ads,
+            turns=[],
+            execute=fake_execute,
+            budget=budget,
+            ir_model="qwen:qwen3.8-flash",
+        )
+        assert res_ads is not None and res_ads.success
+        assert budget.reads_used == 1
+        assert res_ads.graph_trace[0].node == "v4_intent_ir"
+        args_ads, sel_ads = captured[0]
+        assert sel_ads == ("ads", None)
+        assert args_ads["sku_code"] == "SKU-A100"
+        assert args_ads["store_id"] == "store-amz-us"
+        assert args_ads["sales_window_days"] == 7
+
+        ir_sales = IntentIR(
+            task_kind="fact_query",
+            domains=["sales"],
+            sku_codes=["A100"],
+            sites=["US"],
+            sales_window_days=14,
+        )
+        res_sales = v4_router.apply_v4_ir(
+            db,
+            user,
+            {"question": "美国站A100近14天销量", "session_id": "s-m1"},
+            "美国站A100近14天销量",
+            ir_sales,
+            turns=[],
+            execute=fake_execute,
+            budget=budget,
+            ir_model="qwen:qwen3.8-flash",
+        )
+        assert res_sales is not None and res_sales.success
+        assert budget.reads_used == 2
+        assert res_sales.graph_trace[0].node == "v4_intent_ir"
+        args_sales, sel_sales = captured[1]
+        assert sel_sales == ("sales", None)
+        assert args_sales["sku_code"] == "SKU-A100"
+        assert args_sales["store_id"] == "store-amz-us"
+        assert args_sales["sales_window_days"] == 14
+    finally:
+        db.close()
+
+
+def test_slice3_metric_ir_denies_unauthorized_site_and_module() -> None:
+    db = _make_catalog_session()
+    us_ops = _us_ops()
+    no_ads_user = UserContext(
+        "no-ads-1",
+        "viewer",
+        "只读访客",
+        "viewer",
+        allowed_store_ids=("store-amz-us",),
+        allowed_warehouse_ids=("wh-fba-us",),
+        allowed_modules=("inventory", "sales", "catalog", "ai_workbench"),
+        allowed_actions=(),
+        explicit_identity=True,
+    )
+    executed: list[tuple] = []
+    budget = ExecutionBudget(seconds=10.0, max_reads=2)
+    try:
+        ir_uk_ads = IntentIR(
+            task_kind="fact_query",
+            domains=["ads"],
+            sku_codes=["A100"],
+            sites=["UK"],
+            sales_window_days=7,
+        )
+        denied_site = v4_router.apply_v4_ir(
+            db,
+            us_ops,
+            {"question": "英国站A100近7天广告"},
+            "英国站A100近7天广告",
+            ir_uk_ads,
+            turns=[],
+            execute=lambda *a, **kw: executed.append((a, kw)) or _dummy_response(),
+            budget=budget,
+        )
+        assert denied_site is not None and denied_site.answer_status == "denied" and denied_site.success is False
+
+        ir_us_ads = IntentIR(
+            task_kind="fact_query",
+            domains=["ads"],
+            sku_codes=["A100"],
+            sites=["US"],
+            sales_window_days=7,
+        )
+        denied_mod = v4_router.apply_v4_ir(
+            db,
+            no_ads_user,
+            {"question": "美国站A100近7天广告"},
+            "美国站A100近7天广告",
+            ir_us_ads,
+            turns=[],
+            execute=lambda *a, **kw: executed.append((a, kw)) or _dummy_response(),
+            budget=budget,
+        )
+        assert denied_mod is not None and denied_mod.answer_status == "denied" and denied_mod.success is False
+        assert executed == []
+        assert budget.reads_used == 0
     finally:
         db.close()

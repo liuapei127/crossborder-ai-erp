@@ -32,12 +32,9 @@ from app.domains.catalog.service import CatalogScope
 from app.domains.procurement import markets
 from app.models.entities import Listing, SKU, Store, Warehouse
 
-from . import answer_modes, business_analysis, case_advice, conversation, intent, long_term, nl2sql, offers, site_summary, stock_followup
+from . import answer_modes, business_analysis, case_advice, conversation, intent, long_term, nl2sql, offers, site_summary, stock_followup, v4_router
 from .conditions import parse_rule
 from .context_builder import build_planner_payload, resolve_stock_request
-from .intent_ir import IntentIR, parse_intent_ir
-from .ir_binder import bind_stock_or_restock_ir
-from .ir_sql_binder import bind_sql_ir
 from .metrics import requested_stores
 from .observations import project_observations
 from .offers import Kind as OfferKind
@@ -921,283 +918,8 @@ def _budget_exhausted_reply(
     return reply
 
 
-def _v4_turns_summary(turns: list[dict]) -> list[dict[str, str]]:
-    summary: list[dict[str, str]] = []
-    for turn in reversed(turns[:4]):
-        question = str(turn.get("question") or "").strip()
-        res = turn.get("result")
-        reply = str(getattr(res, "summary", "") or "").strip() if res is not None else ""
-        if question or reply:
-            summary.append({"question": question, "reply": reply})
-    return summary
-
-
-def _v4_restock_question(
-    sku_code: str,
-    store_id: str | None,
-    warehouse_code: str | None,
-) -> str:
-    site = {"store-amz-us": "美国站", "store-amz-uk": "英国站"}.get(store_id or "", "")
-    parts = [part for part in (site, sku_code, warehouse_code) if part]
-    parts.append("测算补货")
-    return " ".join(parts)
-
-
-def _apply_v4_sql_ir(
-    db: Session,
-    user,
-    params: dict,
-    q: str,
-    ir: IntentIR,
-    *,
-    budget: ExecutionBudget,
-    ir_model: str | None = None,
-    sql_runner=None,
-) -> AIScenarioResponse | None:
-    """Bind and execute a single-view SQL aggregate/ranking IntentIR without a second LLM call."""
-    try:
-        bound = bind_sql_ir(db, user, ir, question=q, params=params)
-    except PermissionError as exc:
-        return intent.local(str(exc), denied=True)
-
-    if bound.status == "fallback":
-        return None
-
-    if bound.status == "clarify":
-        reply = intent.local(bound.clarify_message, refused=bool(ir.is_write_request))
-        if ir_model:
-            reply.model_used = ir_model
-        reply.graph_trace.insert(
-            0,
-            GraphStepTrace(
-                node="v4_intent_ir",
-                status="refused" if ir.is_write_request else "clarify",
-                summary=f"V4 IntentIR(sql/{','.join(ir.domains) or 'none'}) -> {bound.clarify_message}",
-            ),
-        )
-        return reply
-
-    if budget.time_exhausted():
-        return _budget_exhausted_reply(budget, "time_budget", "已达到本轮时间预算，未启动新的查询，请稍后重试。")
-    if budget.reads_exhausted():
-        return _budget_exhausted_reply(
-            budget, "read_budget", f"已达到本轮最多 {budget.max_reads} 项只读查询上限，未启动新的查询。"
-        )
-    budget.consume_read()
-
-    scoped = dict(params)
-    for key in ("store_id", "warehouse_id", "sku_code", "sales_window_days"):
-        value = getattr(bound, key)
-        if value is not None:
-            scoped[key] = value
-
-    runner = sql_runner or nl2sql.answer
-    try:
-        result = runner(db, user, scoped, bound.question, logical=bound.logical_sql, ir=ir)
-    except PermissionError as exc:
-        return intent.local(str(exc), denied=True)
-    except ValueError as exc:
-        return intent.local(str(exc))
-
-    if not result.success or result.answer_status == "denied":
-        return result
-
-    if result.sql_result:
-        filters = {
-            k: scoped[k]
-            for k in ("store_id", "sku_code", "warehouse_id", "sales_window_days")
-            if scoped.get(k)
-        }
-        template = nl2sql.normalize_question(bound.question)
-        code = next(iter(sku_codes(template)), filters.get("sku_code"))
-        intent.remember(
-            user,
-            scoped,
-            bound.question,
-            dict(filters, sku_code=code),
-            dict(domain="sql", template=template, filters=filters, logical=result.sql_result.sql),
-        )
-
-    if ir_model and result.model_used == "validated-query":
-        result.model_used = ir_model
-    detail_parts = [f"{k}={v}" for k, v in bound.sources.items()]
-    result.graph_trace.insert(
-        0,
-        GraphStepTrace(
-            node="v4_intent_ir",
-            summary=f"V4 IntentIR(sql/{bound.view_name}) 直连编译通过（{'，'.join(detail_parts) or 'default'}）",
-        ),
-    )
-    return result
-
-
-def _apply_v4_ir(
-    db: Session,
-    user,
-    params: dict,
-    q: str,
-    ir: IntentIR,
-    *,
-    turns: list[dict],
-    execute,
-    budget: ExecutionBudget,
-    ir_model: str | None = None,
-    sql_runner=None,
-) -> AIScenarioResponse | None:
-    """Bind and execute a Slice 1 stock/restock or Slice 2 SQL IntentIR under active ExecutionBudget."""
-    try:
-        bound = bind_stock_or_restock_ir(
-            db,
-            user,
-            ir,
-            question=q,
-            params=params,
-            turns=turns,
-        )
-    except PermissionError as exc:
-        return intent.local(str(exc), denied=True)
-
-    if bound.status == "fallback":
-        return _apply_v4_sql_ir(
-            db,
-            user,
-            params,
-            q,
-            ir,
-            budget=budget,
-            ir_model=ir_model,
-            sql_runner=sql_runner,
-        )
-
-    if bound.status == "clarify":
-        reply = intent.local(bound.clarify_message, refused=bool(ir.is_write_request))
-        if ir_model:
-            reply.model_used = ir_model
-        reply.graph_trace.insert(
-            0,
-            GraphStepTrace(
-                node="v4_intent_ir",
-                status="refused" if ir.is_write_request else "clarify",
-                summary=f"V4 IntentIR({ir.task_kind}/{','.join(ir.domains) or 'none'}) -> {bound.clarify_message}",
-            ),
-        )
-        return reply
-
-    if budget.time_exhausted():
-        return _budget_exhausted_reply(budget, "time_budget", "已达到本轮时间预算，未启动新的查询，请稍后重试。")
-    if budget.reads_exhausted():
-        return _budget_exhausted_reply(
-            budget, "read_budget", f"已达到本轮最多 {budget.max_reads} 项只读查询上限，未启动新的查询。"
-        )
-    budget.consume_read()
-
-    warehouse_code = None
-    if bound.warehouse_id:
-        wh = db.get(Warehouse, bound.warehouse_id)
-        warehouse_code = wh.code if wh else None
-
-    clean_args = {
-        k: v
-        for k, v in params.items()
-        if k
-        not in {
-            "question",
-            "sku_code",
-            "store_id",
-            "warehouse_id",
-            "active_metric",
-            "_stock_metric",
-            "_stock_window_source",
-            "sales_window_days",
-            "target_cover_days",
-        }
-    }
-    clean_args["sku_code"] = bound.sku_code
-    if bound.store_id is not None:
-        clean_args["store_id"] = bound.store_id
-    if bound.warehouse_id is not None:
-        clean_args["warehouse_id"] = bound.warehouse_id
-
-    if bound.tool == "get_replenishment_calculation":
-        clean_args["question"] = _v4_restock_question(
-            bound.sku_code, bound.store_id, warehouse_code
-        )
-        result = execute(db, user, clean_args, ("restock", None))
-    else:
-        metric = bound.stock_metric or StockMetric.AVAILABLE
-        clean_args["_stock_metric"] = metric
-        if bound.sales_window_days is not None:
-            clean_args["sales_window_days"] = bound.sales_window_days
-        raw_window_src = bound.sources.get("sales_window_days")
-        if raw_window_src == "ir":
-            clean_args["_stock_window_source"] = "question"
-        elif raw_window_src in {"page", "previous_turn"}:
-            clean_args["_stock_window_source"] = raw_window_src
-        elif metric == StockMetric.COVERAGE_DAYS:
-            clean_args["_stock_window_source"] = "default"
-        clean_args["question"] = _stock_context_question(
-            q, bound.sku_code, bound.store_id, warehouse_code, active_metric=metric
-        )
-        result = execute(db, user, clean_args, ("stock", None))
-
-    if not result.success or result.answer_status == "denied":
-        return result
-
-    detail_parts = [f"{k}={v}" for k, v in bound.sources.items()]
-    result.graph_trace.insert(
-        0,
-        GraphStepTrace(
-            node="v4_intent_ir",
-            summary=f"V4 IntentIR({ir.task_kind}/{bound.tool}) 核验通过（{'，'.join(detail_parts) or 'default'}）",
-        ),
-    )
-    return result
-
-
-def _try_v4_ir_slice1(
-    db: Session,
-    user,
-    params: dict,
-    q: str,
-    load_turns,
-    execute,
-    permission_error,
-    budget: ExecutionBudget,
-) -> AIScenarioResponse | None:
-    """Default-OFF V4 Slice 1 canary entry for single-SKU stock/restock via IntentIR."""
-    if not (
-        settings.copilot_v4_ir_enabled
-        and settings.copilot_demo_router
-        and user.explicit_identity
-        and settings.channel_status in ("bailian_demo", "mock", "bailian")
-    ):
-        return None
-    if len(q) > 1200 or intent.WRITE.search(q.rstrip("。！! ")):
-        return None
-    if denial := permission_error(db, user, q, params.get("sku_code")):
-        return intent.local(denial, denied=True)
-    if any(not user.can_access_warehouse(w) for w in warehouse_ids(q)):
-        return intent.local("当前岗位无权查询该仓库。", denied=True)
-
-    loaded_turns = load_turns()
-    ir, ir_model, _ = parse_intent_ir(
-        q,
-        turns_summary=_v4_turns_summary(loaded_turns),
-        page_filters=params,
-    )
-    if ir is None:
-        return None
-    return _apply_v4_ir(
-        db,
-        user,
-        params,
-        q,
-        ir,
-        turns=loaded_turns,
-        execute=execute,
-        budget=budget,
-        ir_model=ir_model,
-    )
+_apply_v4_ir = v4_router.apply_v4_ir
+_try_v4_ir_slice1 = v4_router.try_handle
 
 
 def _execute_budgeted(db, user, params, execute, selection, budget: ExecutionBudget):
@@ -1402,7 +1124,7 @@ def _dispatch(db, user, params, execute, permission_error):
         except ValueError:
             skip_v4 = True
         if not skip_v4 and not stock_followup.requested(q) and not _comparison(q):
-            v4_result = _try_v4_ir_slice1(
+            v4_result = v4_router.try_handle(
                 db,
                 user,
                 params,
@@ -1411,6 +1133,7 @@ def _dispatch(db, user, params, execute, permission_error):
                 execute,
                 permission_error,
                 request_budget,
+                last=last,
             )
             if v4_result is not None:
                 return v4_result

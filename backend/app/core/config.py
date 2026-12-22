@@ -107,7 +107,7 @@ class Settings(BaseSettings):
     rag_lookup_timeout_seconds: float = Field(5, gt=0, le=60)
     copilot_joint_enabled: bool | None = None  # unset: local demo/test only
     copilot_demo_router: bool = False
-    copilot_v4_ir_enabled: bool = False
+    copilot_v4_ir_enabled: bool = True  # set COPILOT_V4_IR_ENABLED=false to roll back to V3 router
     copilot_joint_budget_seconds: float = 5.0  # shared across ERP, retrieval and supplement
     milvus_uri: str = "http://127.0.0.1:19530"
     milvus_token: str = Field(default="", repr=False)

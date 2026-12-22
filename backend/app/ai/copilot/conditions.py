@@ -52,17 +52,23 @@ TRIM = " \t\n,，。；;？?!！:："
 
 def condition_in(q):
     stock = re.search(r"库存|可用|可售|覆盖|补货|在途|库龄|待检|预留|日均销量", q)
+    if not stock:
+        return False
+    # Natural-language multi-part diagnosis like "库存够不够？如果要补，补多少？" has no numeric predicate.
+    if (
+        re.search(r"如果(?:要|需要|准备)?补(?:货)?[，,\s]*补多少", q)
+        and not ATOM.search(q)
+        and not OTHERWISE.search(q)
+    ):
+        return False
     return bool(
-        stock
-        and (
-            (
-                IF.search(q)
-                and (THEN.search(q) or OTHERWISE.search(q) or re.search(r"测算|补多少|建议补货|[，,]查", q))
-            )
-            or (
-                (re.search(r"就|则|才|那么", q) or OTHERWISE.search(q))
-                and re.search(rf"(?:{OP})\s*[\d零一二两三四五六七八九十]", q)
-            )
+        (
+            IF.search(q)
+            and (THEN.search(q) or OTHERWISE.search(q) or re.search(r"测算|补多少|建议补货|[，,]查", q))
+        )
+        or (
+            (re.search(r"就|则|才|那么", q) or OTHERWISE.search(q))
+            and re.search(rf"(?:{OP})\s*[\d零一二两三四五六七八九十]", q)
         )
     )
 

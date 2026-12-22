@@ -6,6 +6,7 @@ from datetime import date
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+from app.ai.chat_history import scope_key
 from app.ai.copilot import v4_router
 from app.ai.copilot.intent_ir import IntentIR
 from app.ai.copilot.orchestrator import _apply_v4_ir, _try_v4_ir_slice1
@@ -592,5 +593,162 @@ def test_slice3_metric_ir_denies_unauthorized_site_and_module() -> None:
         assert denied_mod is not None and denied_mod.answer_status == "denied" and denied_mod.success is False
         assert executed == []
         assert budget.reads_used == 0
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Cross-specialist comprehensive diagnostic & what-if simulation
+# ---------------------------------------------------------------------------
+
+
+def test_stage2_comprehensive_diagnostic_routes_to_runner() -> None:
+    db = _make_catalog_session()
+    admin = _admin()
+    captured: list = []
+
+    def fake_diagnostic(_db, _user, bound, *, params, budget):
+        captured.append(bound)
+        return _dummy_response(route="diagnostic")
+
+    try:
+        budget = ExecutionBudget(seconds=10.0, max_reads=6)
+        ir = IntentIR(
+            task_kind="diagnostic",
+            domains=["profit", "ads", "stock", "restock"],
+            sku_codes=["A100"],
+            sites=["US"],
+            needs_decision_review=True,
+        )
+        res = v4_router.apply_v4_ir(
+            db,
+            admin,
+            {"question": "美国站 A100 的利润掉了，广告预算还要不要加？库存够不够？如果要补，补多少？"},
+            "美国站 A100 的利润掉了，广告预算还要不要加？库存够不够？如果要补，补多少？",
+            ir,
+            turns=[],
+            execute=lambda *a, **kw: _dummy_response(),
+            budget=budget,
+            ir_model="qwen:qwen3.8-flash",
+            diagnostic_runner=fake_diagnostic,
+        )
+        assert res is not None and res.success and res.route == "diagnostic"
+        assert len(captured) == 1
+        bound = captured[0]
+        assert bound.kind == "comprehensive"
+        assert bound.sku_code == "SKU-A100"
+        assert bound.store_id == "store-amz-us"
+        assert res.graph_trace[0].node == "v4_intent_ir"
+    finally:
+        db.close()
+
+
+def test_stage2_what_if_followup_inherits_diagnostic_scope() -> None:
+    db = _make_catalog_session()
+    admin = _admin()
+    captured: list = []
+
+    def fake_diagnostic(_db, _user, bound, *, params, budget):
+        captured.append(bound)
+        return _dummy_response(route="diagnostic")
+
+    last = {
+        "scope": scope_key(admin),
+        "demo_scope": {
+            "domain": "diagnostic",
+            "sku_code": "SKU-A100",
+            "store_id": "store-amz-us",
+            "days": 7,
+        },
+    }
+    try:
+        budget = ExecutionBudget(seconds=10.0, max_reads=4)
+        ir = IntentIR(task_kind="followup", assumptions=["预算增加20%"])
+        res = v4_router.apply_v4_ir(
+            db,
+            admin,
+            {"question": "如果预算增加 20% 呢？", "session_id": "s-diag"},
+            "如果预算增加 20% 呢？",
+            ir,
+            turns=[],
+            execute=lambda *a, **kw: _dummy_response(),
+            budget=budget,
+            last=last,
+            diagnostic_runner=fake_diagnostic,
+        )
+        assert res is not None and res.success and res.route == "diagnostic"
+        assert len(captured) == 1
+        bound = captured[0]
+        assert bound.kind == "what_if"
+        assert bound.sku_code == "SKU-A100"
+        assert bound.store_id == "store-amz-us"
+        assert bound.budget_change_pct == 20.0
+        assert res.graph_trace[0].node == "v4_intent_ir"
+    finally:
+        db.close()
+
+
+def test_stage2_diagnostic_denies_unauthorized_store_or_domains() -> None:
+    db = _make_catalog_session()
+    us_ops = _us_ops()
+    no_domain_user = UserContext(
+        "viewer-1",
+        "viewer",
+        "受限访客",
+        "viewer",
+        allowed_store_ids=("store-amz-us",),
+        allowed_warehouse_ids=("wh-fba-us",),
+        allowed_modules=("catalog", "ai_workbench"),
+        allowed_actions=(),
+        explicit_identity=True,
+    )
+    called: list = []
+
+    def fake_diagnostic(_db, _user, bound, *, params, budget):
+        called.append(bound)
+        return _dummy_response(route="diagnostic")
+
+    try:
+        budget = ExecutionBudget(seconds=10.0, max_reads=4)
+        ir_uk = IntentIR(
+            task_kind="diagnostic",
+            domains=["profit", "ads", "stock"],
+            sku_codes=["A100"],
+            sites=["UK"],
+            needs_decision_review=True,
+        )
+        denied_store = v4_router.apply_v4_ir(
+            db,
+            us_ops,
+            {"question": "英国站 A100 综合诊断"},
+            "英国站 A100 综合诊断",
+            ir_uk,
+            turns=[],
+            execute=lambda *a, **kw: _dummy_response(),
+            budget=budget,
+            diagnostic_runner=fake_diagnostic,
+        )
+        assert denied_store is not None and denied_store.answer_status == "denied" and denied_store.success is False
+
+        ir_us = IntentIR(
+            task_kind="diagnostic",
+            domains=["profit", "ads", "stock", "restock"],
+            sku_codes=["A100"],
+            sites=["US"],
+            needs_decision_review=True,
+        )
+        denied_domains = v4_router.apply_v4_ir(
+            db,
+            no_domain_user,
+            {"question": "美国站 A100 综合诊断"},
+            "美国站 A100 综合诊断",
+            ir_us,
+            turns=[],
+            execute=lambda *a, **kw: _dummy_response(),
+            budget=budget,
+            diagnostic_runner=fake_diagnostic,
+        )
+        assert denied_domains is not None and denied_domains.answer_status == "denied" and denied_domains.success is False
+        assert called == []
     finally:
         db.close()

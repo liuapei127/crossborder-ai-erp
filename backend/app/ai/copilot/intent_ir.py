@@ -140,8 +140,8 @@ SYSTEM_PROMPT = """你是跨境电商 ERP 的结构化意图解析器。输入�
   * fact_query: 查询实时 ERP 事实、库存、覆盖天数、补货测算、销量、广告、利润、统计、排名或清单（凡涉及具体 SKU/站点/仓库的补货测算或数据计算一律归为 fact_query，不要归为 hypothetical_calc）
   * method_policy: 纯问操作流程、制度、公式、口径定义（不查具体业务记录）
   * hypothetical_calc: 仅当用户自带假设数字做纯数学试算（如“假设库存140件、日销20件能卖几天”，不查 ERP 实时库存）
-  * diagnostic: 风险诊断、原因分析、经营建议或“该不该/要不要/值不值得”等决策判断
-  * followup: 依赖上一轮对象的短追问、换站、换仓、换窗口或筛选延续（如“换英国站呢？”）
+  * diagnostic: 风险诊断、原因分析、经营建议或“该不该/要不要/值不值得”等决策判断；若围绕具体商品同时问 2 个及以上经营维度（如利润掉了+广告要不要加+库存够不够+补多少），填 task_kind="diagnostic"、domains 按出现顺序填齐全部涉及域、needs_decision_review=true、group_by=[]、assumptions=[]
+  * followup: 依赖上一轮对象的短追问、换站、换仓、换窗口或筛选延续（如“换英国站呢？”）；若承接上一轮综合诊断提出“如果预算增加 20% 呢？”、“如果日销涨 15% 呢？”等情景推演，填 task_kind="followup"，assumptions 仅填极简短语（如 ["预算增加20%"]），不写长句解释
   * chat: 问候、闲聊或能力咨询
 - domains: ["stock"|"sales"|"ads"|"profit"|"restock"|"logistics"|"returns"|"todos"|"policy"|"brief"]（最多 4 项）。只填最核心业务域：
   * 单品补货测算（即使提到销量窗口或目标覆盖天数）只填 ["restock"]，不要加 "stock" 或 "sales"
@@ -159,7 +159,7 @@ SYSTEM_PROMPT = """你是跨境电商 ERP 的结构化意图解析器。输入�
 - group_by: ["sku"|"store"|"site"|"warehouse"|"day"|"currency"|"channel"]（仅分组/统计/排名/“哪些SKU/哪个店铺/各仓库”时填写；单品库存/补货测算必须为 []；“美国站最近7天销量前三名”即使未写“SKU”，按产品排名默认 group_by=["sku"]）
 - filters: 用于“可用库存低于20件 / 花费超过100”等数值筛选，格式 [{"field":"上述指标或cover_days|risk_tag","op":"<|<=|>|>=|=|!=","value":数字或字符串,"unit":字符串或null}]
 - filter_logic: "and"|"or"|null
-- has_condition: 是否含“如果/若/不足则”条件；is_write_request: 是否要求创建/新建草稿/修改/删除/审批/下单/提交等写操作
+- has_condition: 仅当包含明确数值阈值判断分支（如“如果覆盖不足7天就测算补货否则…”）时为 true；口语衔接如“如果要补，补多少？”或情景追问“如果预算增加20%呢？”必须为 false；is_write_request: 是否要求创建/新建草稿/修改/删除/审批/下单/提交等写操作（仅修改情景试算假设如“把日销假设改成涨15%”必须为 false）
 - assumptions: 仅当用户显式提出假设前提时填写，常规查询/补货测算必须为 []
 - ambiguities: 仅当用户输入本身存在互相矛盾或完全无法识别核心对象时填写，未指定的默认参数必须为 []
 - needs_decision_review: 仅当用户明确询问经营建议/取舍/该不该/要不要时为 true，常规查询与补货测算必须为 false

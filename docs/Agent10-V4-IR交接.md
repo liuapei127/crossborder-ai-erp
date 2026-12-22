@@ -182,3 +182,26 @@ A_V4_SLICE2_READY
 - 明确**未运行 pytest、构建、接口、数据库、服务或真实模型调用**，未执行任何 Git 写操作；待窗口 B `ir_metric_binder.py` 就绪后由协调者统一实测。
 
 A_V4_SLICE3_READY
+
+---
+
+## 7. 阶段 2 增量交付（跨专员综合经营诊断与情景推演接线）
+
+2026-12-22 · 基线 `work/liupeiyang` / `d42cc08` · 仅编辑允许的 5 个文件，零重叠窗口 B 文件。
+
+### 7.1 改动文件与精确行号
+
+| 文件 | 精确行号 | 改动摘要 |
+| --- | --- | --- |
+| [backend/app/ai/copilot/intent_ir.py](../backend/app/ai/copilot/intent_ir.py) | L143-L144 | 在 `SYSTEM_PROMPT` 补充两条简洁规则（不破坏单行紧凑 JSON 与阶段 1 解析）：① 围绕具体商品同时询问 2 个及以上经营维度时填 `task_kind="diagnostic"`、`domains` 按顺序填齐、`needs_decision_review=true`、`group_by=[]`、`assumptions=[]`；② 承接上一轮综合诊断提出情景追问（如“如果预算增加 20% 呢？”、“如果日销涨 15% 呢？”）时填 `task_kind="followup"`、`assumptions` 仅填极简短语。 |
+| [backend/app/ai/copilot/v4_router.py](../backend/app/ai/copilot/v4_router.py) | L29, L342-L418, L421-L483, L610 | 导入 `answer_modes` 与 `.diagnostic`（`BoundDiagnosticRequest`、`bind_diagnostic_ir`、`run_diagnostic`）；新增 `_apply_v4_diagnostic_ir(...)`（不重复 `consume_read()`，`comprehensive` 且 `answered`、有证据、未注入 `diagnostic_runner` 且通道开启时受预算守卫按需调用 `answer_modes.review`，预算不足保留确定性事实并记录 `decision_review` fallback，头部插入 `v4_intent_ir` 轨迹）；`apply_v4_ir` 新增可选 `last`/`diagnostic_runner` 参数并在三级绑定均 `fallback` 后调用 `_apply_v4_diagnostic_ir`；`try_handle` 透传 `last=last`。 |
+| [backend/app/ai/copilot/answer_modes.py](../backend/app/ai/copilot/answer_modes.py) | L60, L85 | `classify(result)` 对 `result.route == "diagnostic"` 返回 `"decision"`；`DIAGNOSTIC_SOURCES` 新增 `"what_if_simulation"`。 |
+| [backend/tests/test_agent10_v4_canary.py](../backend/tests/test_agent10_v4_canary.py) | L605, L646, L691 | 新增 3 组纯确定性无 Mock 测试：`test_stage2_comprehensive_diagnostic_routes_to_runner`、`test_stage2_what_if_followup_inherits_diagnostic_scope`、`test_stage2_diagnostic_denies_unauthorized_store_or_domains`。 |
+
+### 7.2 兼容性与静态核对
+
+- **`conditions.parse_rule` 兼容检查**：核对 `backend/app/ai/copilot/conditions.py` 第 52–65 行 `condition_in(q)`，要求命中 `r"库存|可用|可售|覆盖|补货|在途|库龄|待检|预留|日均销量"`；`"如果预算增加 20% 呢？"` 不含这些库存词，安全返回 `False`（不会被 `orchestrator.py` 的 `parse_rule` 守卫误拦）。
+- **静态检查**：4 个修改的 `.py` 文件均通过 Python `ast.parse`（`AST_OK: 4`）；依赖严格无环（`v4_router.py` 不导入 `orchestrator.py`）。
+- **未实测声明**：明确**未运行 pytest、构建、接口、数据库、服务或真实模型调用**，未执行任何 Git 写操作；待窗口 B `diagnostic.py` 交付后由协调者统筹实测。
+
+A_V4_STAGE2_READY

@@ -57,7 +57,7 @@ def classify(result):
         return None
     if result.route in ("knowledge_rag", "joint"):
         return "knowledge"
-    if result.profit_analysis or result.executive_brief:
+    if result.route == "diagnostic" or result.profit_analysis or result.executive_brief:
         return "decision"
     if result.sql_result or result.copilot_plan or result.copilot_parts or result.route == "nl2sql":
         return "query"
@@ -82,6 +82,7 @@ TRADEOFFS = {"有限预算补货", "供应商分单", "投放与可售库存"}
 DIAGNOSTIC_SOURCES = {
     "get_sku_inventory", "get_sku_sales_metrics", "get_ad_metrics", "get_profit_breakdown",
     "get_return_insights", "get_shipment_eta_risks", "get_replenishment_calculation",
+    "what_if_simulation",
 }
 
 
@@ -179,7 +180,7 @@ _INTERNAL_METRIC_REF = re.compile(
     r"\bSKU-[A-Z0-9]+(?:-[A-Z0-9]+)*@[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?![\w.-])"
 )
 _SENSITIVE_FACT = re.compile(
-    r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+|\d{11,}|手机号|银行卡|身份证|密钥|https?://"
+    r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+|(?<!\.)(?<!\d)\d{11,}|手机号|银行卡|身份证|密钥|https?://"
 )
 
 

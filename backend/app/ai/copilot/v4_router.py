@@ -1,16 +1,20 @@
-"""Unified V4 IntentIR router (Slices 1-3).
+"""Unified V4 IntentIR router (Slices 1-3 + Stage 2 diagnostic & what-if).
 
 Encapsulates canary guards, zero-model SQL follow-up short-circuiting,
 single-pass IntentIR parsing, and deterministic binder dispatch for:
   1. Single-SKU stock / replenishment (Slice 1: ir_binder)
   2. Four-domain read-only SQL aggregate/ranking/threshold queries (Slice 2: ir_sql_binder)
   3. Single-SKU sales / ads metrics (Slice 3: ir_metric_binder)
+  4. Cross-specialist comprehensive diagnosis & what-if simulation (Stage 2: diagnostic)
 
 Strictly acyclic: never imports orchestrator.py.
 """
 
 from __future__ import annotations
 
+import re
+
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.ai import chat_history
@@ -24,11 +28,13 @@ from app.ai.schemas import AIScenarioResponse, GraphStepTrace, StockMetric
 from app.core.config import settings
 from app.models.entities import Warehouse
 
-from . import intent, nl2sql
+from . import answer_modes, intent, nl2sql
+from .diagnostic import BoundDiagnosticRequest, bind_diagnostic_ir, run_diagnostic
 from .intent_ir import IntentIR, parse_intent_ir
 from .ir_binder import bind_stock_or_restock_ir
 from .ir_metric_binder import BoundMetricQuery, bind_metric_ir
 from .ir_sql_binder import bind_sql_ir
+from .metrics import requested_stores
 from .planning import sku_codes, warehouse_ids
 
 _STRIPPED_PARAM_KEYS = frozenset(
@@ -337,6 +343,85 @@ def _apply_v4_metric_ir(
     return result
 
 
+def _apply_v4_diagnostic_ir(
+    db: Session,
+    user,
+    params: dict,
+    q: str,
+    ir: IntentIR,
+    *,
+    last: dict | None = None,
+    budget: ExecutionBudget,
+    ir_model: str | None = None,
+    diagnostic_runner=None,
+) -> AIScenarioResponse | None:
+    """Bind and execute a Stage 2 comprehensive diagnostic or what-if simulation IntentIR."""
+    try:
+        bound: BoundDiagnosticRequest = bind_diagnostic_ir(
+            db, user, ir, question=q, params=params, last=last
+        )
+    except PermissionError as exc:
+        return intent.local(str(exc), denied=True)
+
+    if bound.status == "fallback":
+        return None
+
+    if bound.status == "clarify":
+        reply = intent.local(bound.clarify_message, refused=bool(ir.is_write_request))
+        if ir_model:
+            reply.model_used = ir_model
+        reply.graph_trace.insert(
+            0,
+            GraphStepTrace(
+                node="v4_intent_ir",
+                status="refused" if ir.is_write_request else "clarify",
+                summary=f"V4 IntentIR(diagnostic/{','.join(ir.domains) or 'none'}) -> {bound.clarify_message}",
+            ),
+        )
+        return reply
+
+    # run_diagnostic manages per-tool budget checks and consume_read() internally.
+    runner = diagnostic_runner or run_diagnostic
+    try:
+        result = runner(db, user, bound, params=params, budget=budget)
+    except PermissionError as exc:
+        return intent.local(str(exc), denied=True)
+    except ValueError as exc:
+        return intent.local(str(exc))
+
+    if not result.success or result.answer_status == "denied":
+        return result
+
+    if (
+        bound.kind == "comprehensive"
+        and result.success
+        and result.answer_status == "answered"
+        and result.evidence
+        and diagnostic_runner is None
+        and settings.channel_status in ("bailian_demo", "bailian", "mock")
+    ):
+        can_ask, _, _ = budget.can_ask(mark_blocked=True)
+        if can_ask:
+            result = answer_modes.review(db, user, q, result)
+        else:
+            result.graph_trace.append(
+                GraphStepTrace(
+                    node="decision_review",
+                    status="fallback",
+                    summary="已达到本轮执行预算，跳过经营建议复核并保留已核对事实",
+                )
+            )
+
+    result.graph_trace.insert(
+        0,
+        GraphStepTrace(
+            node="v4_intent_ir",
+            summary=f"V4 IntentIR(diagnostic/{bound.kind}) 核验通过（{','.join(bound.domains) or 'what_if'}）",
+        ),
+    )
+    return result
+
+
 def apply_v4_ir(
     db: Session,
     user,
@@ -348,9 +433,11 @@ def apply_v4_ir(
     execute,
     budget: ExecutionBudget,
     ir_model: str | None = None,
+    last: dict | None = None,
     sql_runner=None,
+    diagnostic_runner=None,
 ) -> AIScenarioResponse | None:
-    """Bind and execute Slice 1 (stock/restock), Slice 2 (SQL), or Slice 3 (sales/ads) IntentIR."""
+    """Bind and execute Slice 1 (stock/restock), Slice 2 (SQL), Slice 3 (sales/ads), or Stage 2 diagnostic IntentIR."""
     try:
         bound = bind_stock_or_restock_ir(
             db,
@@ -376,7 +463,7 @@ def apply_v4_ir(
         )
         if sql_resp is not None:
             return sql_resp
-        return _apply_v4_metric_ir(
+        metric_resp = _apply_v4_metric_ir(
             db,
             user,
             params,
@@ -385,6 +472,19 @@ def apply_v4_ir(
             execute=execute,
             budget=budget,
             ir_model=ir_model,
+        )
+        if metric_resp is not None:
+            return metric_resp
+        return _apply_v4_diagnostic_ir(
+            db,
+            user,
+            params,
+            q,
+            ir,
+            last=last,
+            budget=budget,
+            ir_model=ir_model,
+            diagnostic_runner=diagnostic_runner,
         )
 
     if bound.status == "clarify":
@@ -452,6 +552,48 @@ def apply_v4_ir(
     return result
 
 
+def _can_defer_cost_denial_for_partial_diagnostic(
+    db: Session,
+    user,
+    q: str,
+    params: dict,
+    denial: str,
+) -> bool:
+    """Allow partial-permission multi-domain diagnosis only when store/warehouse/SKU scope is fully authorized."""
+    if denial != "无成本查看权，不能查询采购成本或利润。":
+        return False
+    stores = requested_stores(q, params.get("store_id"))
+    if any(not user.can_access_store(s) for s in stores):
+        return False
+    if any(not user.can_access_warehouse(w) for w in warehouse_ids(q)):
+        return False
+    codes = set(sku_codes(q))
+    if params.get("sku_code"):
+        codes.add(str(params["sku_code"]).strip().upper())
+    if not codes:
+        return False
+    if user.role != "admin" and "*" not in user.allowed_store_ids:
+        from app.models.entities import Listing, SKU
+
+        for code in codes:
+            listed = db.scalar(
+                select(Listing.id)
+                .join(SKU, SKU.id == Listing.sku_id)
+                .where(SKU.sku_code == code, Listing.store_id.in_(user.allowed_store_ids))
+                .limit(1)
+            )
+            if listed is None:
+                return False
+    has_other_authorized_domain = (
+        bool(re.search(r"库存|在途|补货", q)) and user.can_access_module("inventory")
+    ) or (
+        bool(re.search(r"广告|预算|acos|roas", q, re.I))
+        and user.can_access_module("ads")
+        and user.can_view_money
+    )
+    return has_other_authorized_domain
+
+
 def try_handle(
     db: Session,
     user,
@@ -466,7 +608,7 @@ def try_handle(
     sql_followup_runner=None,
     sql_runner=None,
 ) -> AIScenarioResponse | None:
-    """Default-OFF V4 unified IntentIR entry (Slices 1-3 + zero-model SQL follow-up)."""
+    """Default-ON V4 unified IntentIR entry (Slices 1-3 + Stage 2 diagnostic + zero-model SQL follow-up)."""
     if not (
         settings.copilot_v4_ir_enabled
         and settings.copilot_demo_router
@@ -476,22 +618,27 @@ def try_handle(
         return None
     if len(q) > 1200 or intent.WRITE.search(q.rstrip("。！! ")):
         return None
-    if denial := permission_error(db, user, q, params.get("sku_code")):
-        return intent.local(denial, denied=True)
     if any(not user.can_access_warehouse(w) for w in warehouse_ids(q)):
         return intent.local("当前岗位无权查询该仓库。", denied=True)
+    deferred_denial: str | None = None
+    if denial := permission_error(db, user, q, params.get("sku_code")):
+        if _can_defer_cost_denial_for_partial_diagnostic(db, user, q, params, denial):
+            deferred_denial = denial
+        else:
+            return intent.local(denial, denied=True)
 
-    if sql_followup := _try_sql_followup_short_circuit(
-        db,
-        user,
-        params,
-        q,
-        permission_error,
-        budget,
-        last,
-        sql_followup_runner=sql_followup_runner,
-    ):
-        return sql_followup
+    if deferred_denial is None:
+        if sql_followup := _try_sql_followup_short_circuit(
+            db,
+            user,
+            params,
+            q,
+            permission_error,
+            budget,
+            last,
+            sql_followup_runner=sql_followup_runner,
+        ):
+            return sql_followup
 
     loaded_turns = load_turns()
     ir, ir_model, _ = parse_intent_ir(
@@ -500,8 +647,8 @@ def try_handle(
         page_filters=params,
     )
     if ir is None:
-        return None
-    return apply_v4_ir(
+        return intent.local(deferred_denial, denied=True) if deferred_denial else None
+    result = apply_v4_ir(
         db,
         user,
         params,
@@ -511,5 +658,9 @@ def try_handle(
         execute=execute,
         budget=budget,
         ir_model=ir_model,
+        last=last,
         sql_runner=sql_runner,
     )
+    if result is None and deferred_denial:
+        return intent.local(deferred_denial, denied=True)
+    return result

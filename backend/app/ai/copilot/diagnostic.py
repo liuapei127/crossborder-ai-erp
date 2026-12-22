@@ -303,6 +303,8 @@ class _Report:
     ad_utilization: dict[str, Decimal] = field(default_factory=dict)
     ad_threshold: Decimal = Decimal("85")
     ad_utilization_low: bool = False
+    restock_handoff: dict[str, Any] | None = None
+    what_if_view: dict[str, Any] | None = None
 
     def gap(self, text):
         if text not in self.missing:
@@ -547,6 +549,8 @@ def _restock(report, result):
     key = report.fact("restock", "补货建议量", qty, "件", stamp, period, _RESTOCK_NOTE)
     line = f"[{key}] 补货测算截至 {stamp or '待核'}，建议采购 {qty:g} 件"
     amount, currency = _number(result.get("estimated_amount")), result.get("currency")
+    report.restock_handoff = dict(plan_hash=result.get("plan_hash"), recommended_qty=float(qty),
+                                  estimated_amount=float(amount) if amount is not None else None, currency=currency)
     if amount is not None and currency:
         money = report.fact("restock", "预计采购金额", amount, "金额", stamp, period,
                             "按补货工具的采购成本口径估算，尚未下单。", currency=currency)
@@ -656,6 +660,7 @@ def _simulate(report, result, user):
         "", "| 日销假设 | 日销（件） | 覆盖（天） | 较基准（天） | 依据 |",
         "|---|---:|---:|---:|---|",
     ])
+    scenarios = []
     for change in bound.sales_uplift_pcts:
         factor = 1 + Decimal(str(change)) / 100
         new_daily = daily * factor
@@ -664,6 +669,10 @@ def _simulate(report, result, user):
         key = report.fact("simulation", f"日销{label}的覆盖天数", round(cover, 2), "天", today, period,
                           f"可用库存 /（基准日销 × {factor}），与基准相差 {cover - base:+.2f} 天。", warehouse=wh)
         report.lines.append(f"| {label} | {new_daily:.2f} | {cover:.2f} | {cover - base:+.2f} | [{key}] |")
+        scenarios.append(dict(label=label, daily=float(round(new_daily, 2)), cover_days=float(round(cover, 2)),
+                              delta_days=float(round(cover - base, 2)), evidence_id=key))
+    report.what_if_view = dict(budget_change_pct=pct, warehouse=wh, available=float(available),
+                               base_daily=float(round(daily, 4)), rows=scenarios, note=_SIM_NOTE)
     report.lines.extend(["", "可继续修改假设，例如“把日销假设改成涨 15%”。"])
     report.notes.append(_SIM_NOTE)
     return True
@@ -840,6 +849,39 @@ def _review_links(user, bound):
     return CopilotRecordList(heading="业务复核入口", items=items, supplement=True) if items else None
 
 
+def _diagnostic_view(report, user, data_as_of):
+    """Project the existing evidence into the UI without re-reading any business data."""
+    bound = report.bound
+    simulation = bound.kind == "what_if"
+    refund_drag = bool(report.refund_impacts and report.return_reasons)
+    headline = "日销与覆盖天数情景试算完成" if simulation else "已完成跨模块综合经营诊断"
+    if report.critical:
+        headline = _STOP
+    elif report.ad_utilization_low:
+        headline = "广告预算未用满，不优先加预算，建议先排查流量与转化"
+    subject = dict(sku_code=bound.sku_code, store_id=bound.store_id, warehouse_id=bound.warehouse_id)
+    handoff = None
+    if report.evidence and (report.restock_handoff is not None or "restock" in bound.domains):
+        snapshot = report.restock_handoff or {}
+        handoff = dict(**subject, plan_hash=snapshot.get("plan_hash"), recommended_qty=snapshot.get("recommended_qty"),
+                       estimated_amount=snapshot.get("estimated_amount"), currency=snapshot.get("currency"),
+                       sales_window_days=7, target_cover_days=30, can_verify_restock=_allowed(user)["restock"])
+    domains = {agent: domain for domain, agent in _SPECIALISTS.items()}
+    specialists = []
+    for step in report.trace:
+        if step.node.startswith("specialist:"):
+            agent = step.node.removeprefix("specialist:")
+            specialists.append(dict(agent_id=agent, domain=domains[agent], summary=step.summary,
+                                    status="ok" if step.status == "ok" else "skipped"))
+    return dict(
+        kind=bound.kind, subject=dict(**subject, days=bound.sales_window_days, data_as_of=data_as_of),
+        verdict=dict(headline=headline, stop_scaling=bool(report.critical), refund_drag=refund_drag,
+                     budget_underutilized=report.ad_utilization_low,
+                     priority="P0" if report.critical else "P1" if report.ad_utilization_low or refund_drag else "info"),
+        what_if=report.what_if_view if simulation else None, handoff=handoff, specialists_triggered=specialists,
+    )
+
+
 def _answer(report, user, status):
     bound = report.bound
     simulation = bound.kind == "what_if"
@@ -884,6 +926,7 @@ def _answer(report, user, status):
     if simulation and status == "answered":
         missing.extend(["增量订单转化弹性", "单件广告前边际贡献"])
     stamps = sorted({e.as_of for e in report.evidence if e.as_of})
+    data_as_of = "、".join(stamps) or "待核实"
     suggestions = []
     if report.evidence and _allowed(user)["stock"]:
         suggestions = ["如果预算增加 20% 呢？", "对比日销涨 10% 和 25%", "把日销假设改成涨 15%"]
@@ -891,7 +934,7 @@ def _answer(report, user, status):
         scenario="global_copilot", agent_id="Agent 10", owner="core", route="diagnostic",
         answer_mode="decision", answer_status=status, summary="\n".join([*lines, *report.notes]),
         evidence=report.evidence, findings=findings, recommendations=actions, missing_items=missing,
-        limitations=limits, data_as_of="、".join(stamps) or "待核实",
+        limitations=limits, data_as_of=data_as_of, diagnostic_view=_diagnostic_view(report, user, data_as_of),
         confidence=0.9 if status == "answered" else 0.5 if report.evidence else 0,
         model_used="local-diagnostic", graph_trace=report.trace, follow_up_questions=suggestions,
         record_list=_review_links(user, bound) if report.evidence else None,

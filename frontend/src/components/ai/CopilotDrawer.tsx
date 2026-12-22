@@ -12,6 +12,7 @@ import { JointReply, jointView, QueryActions } from "./CopilotEvidence";
 import { AIPanel, CopySummaryButton } from "./AIPanel";
 import { SqlResult } from "./SqlQuery";
 import { CopilotRecords } from "./CopilotRecords";
+import { DiagnosticCard } from "./DiagnosticCard";
 import { WorkspaceContext, type Navigate } from "@/components/ui/WorkspaceContext";
 import { ExecutionDetails, TaskPlan } from "./ExecutionDetails";
 import "./copilot.css";
@@ -161,9 +162,10 @@ function Starters({ profile, onAsk }: { profile: UserProfile | null; onAsk: (que
   );
 }
 
-type AnswerProps = {
+export type AnswerProps = {
   result: AIScenarioResponse;
   latest: boolean;
+  onAsk?: (question: string) => void;
   edit: () => void;
   requery?: () => void;
 };
@@ -184,6 +186,16 @@ function AnswerMode({ result }: { result: AIScenarioResponse }) {
     : (audit.channel === "mock" ? "模拟调用 " : "模型调用 ") + audit.calls + " 次";
   return <span className="cp-mode">{modeTitles[mode]}{source && " · " + source}
     {audit && audit.calls > 0 && !audit.adopted && " · 采用本地结果"}</span>;
+}
+
+function SpecialistBadge({ result }: { result: AIScenarioResponse }) {
+  const step = result.graph_trace?.find(entry => /^specialist:Agent \d+$/.test(entry.node));
+  if (!step) return null;
+  const agent = step.node.slice("specialist:".length);
+  const name = step.summary?.split(agent)[1]?.match(/^\s*[（(]([^）)]+)[）)]/)?.[1];
+  return <div className="cp-specialist">
+    <Badge tone="indigo"><Sparkles size={13} />专员调度 · {agent}{name && " " + name}</Badge>
+  </div>;
 }
 
 function RelatedRecords({ result }: { result: AIScenarioResponse }) {
@@ -242,6 +254,9 @@ function Answer(props: AnswerProps) {
       <div className="cp-tools"><QueryActions edit={props.edit} requery={props.requery} /></div>
     </>;
   }
+  if (props.result.route === "diagnostic" && props.result.diagnostic_view) {
+    return <DiagnosticCard key={props.result.trace_id} {...props} />;
+  }
   return <ReportAnswer {...props} />;
 }
 
@@ -274,6 +289,7 @@ const ReportAnswer = memo(function ReportAnswer({ result, latest, edit, requery 
 
   return (
     <>
+      {result.route === "specialist" && <SpecialistBadge result={result} />}
       <div ref={bubble} className="cp-bubble" data-folded={folded}>
         {result.record_list?.items.length && !result.record_list.supplement
           ? <CopilotRecords list={result.record_list} />
@@ -393,11 +409,12 @@ const ChatLog = memo(function ChatLog({ turns, onEdit, onAsk }: {
                 </div>
               )}
               {turn.status === "answered" && <>
-                <Answer result={turn.result} latest={turn === latest}
+                <Answer result={turn.result} latest={turn === latest} onAsk={onAsk}
                 edit={() => onEdit(turn.question === turn.result.summary ? "" : turn.question)}
                 requery={turn === latest && turn.question !== turn.result.summary
                   ? () => onAsk(turn.question) : undefined} />
                 {turn.result.answer_status === "partial" && turn.result.route !== "joint" &&
+                  !(turn.result.route === "diagnostic" && turn.result.diagnostic_view) &&
                   !!turn.result.missing_items?.length && <p className="cp-execution">
                     尚未核对　{turn.result.missing_items.join("、")}
                   </p>}

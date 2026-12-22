@@ -559,7 +559,124 @@ export interface CopilotRecordList {
   supplement?: boolean;
 }
 
+export interface DiagnosticViewWhatIfRow {
+  label: string;
+  daily: number;
+  cover_days: number;
+  delta_days: number;
+  evidence_id: string;
+}
+
+export interface DiagnosticView {
+  kind: "comprehensive" | "what_if";
+  subject: {
+    sku_code: string;
+    store_id: string;
+    warehouse_id: string | null;
+    days: number;
+    data_as_of: string;
+  };
+  verdict: {
+    headline: string;
+    priority: "P0" | "P1" | "info";
+    stop_scaling: boolean;
+    budget_underutilized: boolean;
+    refund_drag: boolean;
+  };
+  what_if: {
+    budget_change_pct: number | null;
+    warehouse: string;
+    available: number;
+    base_daily: number;
+    rows: DiagnosticViewWhatIfRow[];
+    note: string;
+  } | null;
+  handoff: {
+    plan_hash: string | null;
+    recommended_qty: number | null;
+    estimated_amount: number | null;
+    currency: string | null;
+    sku_code: string;
+    store_id: string;
+    warehouse_id: string | null;
+    sales_window_days: number;
+    target_cover_days: number;
+    can_verify_restock: boolean;
+  } | null;
+  specialists_triggered: {
+    agent_id: string;
+    domain: string;
+    status: "ok" | "skipped";
+    summary: string;
+  }[];
+}
+
+export interface HandoffVerifyRequest {
+  sku_code: string;
+  store_id?: string | null;
+  warehouse_id?: string | null;
+  expected_plan_hash?: string | null;
+  expected_qty?: number | null;
+  sales_window_days?: number;
+  target_cover_days?: number;
+  transit_days?: number;
+}
+
+export interface HandoffVerifyResponse {
+  sku_code: string;
+  store_id: string | null;
+  warehouse_id: string | null;
+  sales_window_days: number;
+  target_cover_days: number;
+  transit_days: number;
+  expected_plan_hash: string | null;
+  live_plan_hash: string;
+  expected_qty: number | null;
+  live_qty: number;
+  qty_delta: number | null;
+  hash_changed: boolean;
+  qty_changed: boolean;
+  changed: boolean;
+  requires_reconfirm: boolean;
+  blocks: string[];
+  diff_notes: string[];
+  estimated_amount: number | null;
+  currency: string | null;
+  data_as_of: string | null;
+  decision_date: string | null;
+  read_only: boolean;
+}
+
+export interface CopilotEffectReviewItem {
+  draft_id: string;
+  domain: "ads" | "procurement";
+  action_type: string;
+  title: string;
+  sku_code: string | null;
+  store_id: string | null;
+  warehouse_id?: string | null;
+  currency: string | null;
+  status: "comparable" | "observing" | "pending_receipt" | "insufficient_data";
+  effective_date: string;
+  approved_by: string | null;
+  executed_ref_id: string | null;
+  change_summary: string;
+  before_metrics: Record<string, unknown>;
+  after_metrics: Record<string, unknown>;
+  delta_notes: string[];
+  observation_note: string;
+  confounders: string[];
+}
+
+export interface CopilotEffectReviewResponse {
+  as_of: string;
+  counts: { total: number; ads: number; procurement: number };
+  caveats: string[];
+  items: CopilotEffectReviewItem[];
+}
+
 export interface AIScenarioResponse {
+  diagnostic_view?: DiagnosticView | null;
   copilot_plan?: {
     id: number; title: string; after: number[]; note: string; result_index: number | null;
     condition?: {
@@ -641,6 +758,22 @@ async function request(path: string, options: RequestInit) {
 
 export async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
   return (await request(path, options)).json().catch(() => ({})) as Promise<T>;
+}
+
+export function verifyCopilotHandoff(body: HandoffVerifyRequest, signal?: AbortSignal): Promise<HandoffVerifyResponse> {
+  return apiFetch<HandoffVerifyResponse>("/api/ai/copilot/handoff/verify", {
+    method: "POST", body: JSON.stringify(body), signal,
+  });
+}
+
+export function fetchCopilotEffectReviews(
+  params: { sku_code?: string; store_id?: string; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<CopilotEffectReviewResponse> {
+  const query = new URLSearchParams({ limit: String(params.limit ?? 10) });
+  if (params.sku_code !== undefined) query.set("sku_code", params.sku_code);
+  if (params.store_id !== undefined) query.set("store_id", params.store_id);
+  return apiFetch<CopilotEffectReviewResponse>(`/api/ai/copilot/effect-reviews?${query}`, { method: "GET", signal });
 }
 
 export type AgentProgress = { status: string; text: string };

@@ -166,6 +166,7 @@ class AIScenarioResponse(BaseModel):
     ad_analysis: dict[str, Any] | None = None
     supplier_analysis: dict[str, Any] | None = None
     logistics_analysis: dict[str, Any] | None = None
+    diagnostic_view: dict[str, Any] | None = None
     decision: dict[str, Any] | None = None
     route: str | None = None
     answer_status: Literal["answered", "partial", "clarify", "refused", "denied"] | None = None

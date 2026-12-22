@@ -22,7 +22,7 @@ from typing import Annotated, Literal
 import uuid
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import desc, select, update
 from sqlalchemy.orm import Session
 
@@ -34,6 +34,7 @@ from app.domains.procurement import adoption
 from app.domains.procurement.supplier_evaluation.contracts import parse_supplier_request
 from app.ai.agents.inventory.eta_investigation.contracts import parse_logistics_request, validate_logistics_extra
 from app.ai import chat_history
+from app.ai.copilot.effect_review import collect_copilot_effect_reviews, verify_handoff_plan
 from app.ai.agents.finance_rma.profit_contracts import ProfitInput, parse_profit_request, validate_question
 from app.ai.agents import register_all_agents_and_tools
 from app.ai.graphs import register_all_graphs
@@ -111,6 +112,19 @@ class ChatRequest(BaseModel):
     store_id: str | None = None
     sales_window_days: int | None = Field(default=None, ge=1, le=30)
     session_id: str | None = Field(default=None, max_length=64)
+
+
+class CopilotHandoffVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    sku_code: str = Field(min_length=1, max_length=64)
+    store_id: str | None = Field(default=None, min_length=1, max_length=40)
+    warehouse_id: str | None = Field(default=None, min_length=1, max_length=40)
+    expected_plan_hash: str | None = Field(default=None, min_length=1, max_length=64)
+    expected_qty: int | None = Field(default=None, ge=0)
+    sales_window_days: int = 7
+    target_cover_days: int = Field(default=30, ge=1, le=180)
+    transit_days: int = Field(default=15, ge=0, le=90)
 
 
 class DraftDecisionRequest(BaseModel):
@@ -542,6 +556,29 @@ def ai_copilot_chat(
         user=user,
         accept=accept,
     )
+
+
+@router.post("/copilot/handoff/verify")
+def verify_copilot_handoff(body: CopilotHandoffVerifyRequest, db: Session = Depends(get_db),
+                            user: UserContext = Depends(get_current_user)):
+    try:
+        return verify_handoff_plan(db, user, **body.model_dump())
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/copilot/effect-reviews")
+def copilot_effect_reviews(sku_code: str | None = None, store_id: str | None = None,
+                           limit: int = Query(default=20, ge=1, le=50), db: Session = Depends(get_db),
+                           user: UserContext = Depends(get_current_user)):
+    try:
+        return collect_copilot_effect_reviews(db, user, sku_code=sku_code, store_id=store_id, limit=limit)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.delete("/chat/session/{session_id}")

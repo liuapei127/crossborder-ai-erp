@@ -22,7 +22,7 @@ CASE_BANK = Path(__file__).with_name("agent10_cases.json")
 SPLITS = {"fixed_regression": 12, "unseen_holdout": 8}
 CALL_KINDS = ("rule_direct", "real_model_ok", "real_model_fail", "fallback")
 L1_TEST_SUITES = tuple(f"tests/test_agent10_{suffix}.py" for suffix in (
-    "v4_ir", "v4_binder", "v4_sql_binder", "v4_metric_binder", "v4_diagnostic", "v4_specialist", "v4_canary",
+    "v4_ir", "v4_binder", "v4_sql_binder", "v4_metric_binder", "v4_diagnostic", "v4_specialist", "v4_closed_loop", "v4_canary",
     "observability", "eval_gate", "p0_sql", "p0_restock", "p1_exec", "p1_stock",
     "context_builder", "observations",
 ))

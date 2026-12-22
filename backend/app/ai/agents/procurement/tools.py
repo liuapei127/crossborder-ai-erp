@@ -11,7 +11,7 @@ from datetime import date, timedelta
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.ai.registry import agent_registry, tool_registry
+from app.ai.registry import BUILTIN_TOOL_CAPABILITIES, agent_registry, tool_registry
 from app.ai.schemas import AIScenarioResponse
 from app.core.security import UserContext
 from app.domains.procurement import decision
@@ -88,6 +88,7 @@ def get_supplier_scorecard(
     domain="procurement",
     mode="calc",
     description="运行确定性智能补货公式，计算日均销量、覆盖天数、有效在途与建议采购量",
+    capability=BUILTIN_TOOL_CAPABILITIES["get_replenishment_calculation"],
 )
 def get_replenishment_calculation(
     db: Session,

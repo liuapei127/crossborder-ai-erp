@@ -338,8 +338,11 @@ def run_ai_scenario(
         params.pop("asin", None)
         params.pop("msku", None)
         params.pop("version_label", None)
-    if scenario_key == "global_copilot" and "sales_window_days" not in body.model_fields_set:
-        params.pop("sales_window_days", None)
+    if scenario_key == "global_copilot":
+        if "sales_window_days" not in body.model_fields_set:
+            params.pop("sales_window_days", None)
+        if "target_cover_days" not in body.model_fields_set:
+            params.pop("target_cover_days", None)
     # Keep omission distinct from an explicit 0 so a linked REP can supply its saved transit time.
     if "transit_days" not in body.model_fields_set:
         params.pop("transit_days", None)

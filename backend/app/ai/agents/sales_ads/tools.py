@@ -12,7 +12,7 @@ from decimal import Decimal
 from sqlalchemy.orm import Session
 
 from app.ai.llm import invoke_qwen_text  # noqa: F401 - legacy module export
-from app.ai.registry import agent_registry, tool_registry
+from app.ai.registry import BUILTIN_TOOL_CAPABILITIES, agent_registry, tool_registry
 from app.ai.schemas import AIScenarioResponse
 from app.core.security import UserContext
 from app.domains.sales_ads import service as svc
@@ -23,6 +23,7 @@ from app.domains.sales_ads import service as svc
     owner="sales_ads",
     domain="sales_ads",
     description="按店铺和 SKU 比较相邻等长窗口的销量与日趋势，默认每期 7 天",
+    capability=BUILTIN_TOOL_CAPABILITIES["get_sku_sales_metrics"],
 )
 def get_sku_sales_metrics(db: Session, user: UserContext, sku_code: str | None = None,
                           store_id: str | None = None, *, days=7, as_of=None) -> dict:
@@ -63,6 +64,7 @@ def get_store_order_totals(db: Session, user: UserContext, *, start, end, store_
     domain="sales_ads",
     mode="calc",
     description="按店铺/SKU/币种/归因窗口先聚合 spend 与 attributed_sales，再计算 ACOS 与 ROAS（含近7天对比前7天）",
+    capability=BUILTIN_TOOL_CAPABILITIES["get_ad_metrics"],
 )
 def get_ad_metrics(db: Session, user: UserContext, sku_code: str | None = None, store_id: str | None = None,
                    *, metrics_only: bool = False, include_coverage: bool = False, days: int = 7, aggregate: bool = False,

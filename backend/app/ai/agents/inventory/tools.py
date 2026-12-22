@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.ai.llm import invoke_qwen_text
-from app.ai.registry import agent_registry, tool_registry
+from app.ai.registry import BUILTIN_TOOL_CAPABILITIES, agent_registry, tool_registry
 from app.ai.schemas import AIScenarioResponse, EvidenceItem, FindingItem, GraphStepTrace, RecommendationItem
 from app.core.security import UserContext
 from app.domains.inventory import operations as ops
@@ -18,6 +18,7 @@ from app.models.entities import SKU, InventoryBalance, Listing, ReturnOrder, Sto
 @tool_registry.register(
     name="get_sku_inventory", owner="inventory", domain="inventory",
     description="按仓库权限区分国内中转、FBA 可售与在途，查询库存覆盖、待检和退货",
+    capability=BUILTIN_TOOL_CAPABILITIES["get_sku_inventory"],
 )
 def get_sku_inventory(
     db: Session, user: UserContext, sku_code: str | None = None, warehouse_id: str | None = None,
